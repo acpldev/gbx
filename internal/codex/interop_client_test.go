@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grokbuildx/gbx/internal/oauthproxy"
 	"github.com/grokbuildx/gbx/internal/process"
 	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/grokbuildx/gbx/internal/provider"
 )
 
 func isolatedCodexClient(t *testing.T) (string, func(...string) string) {
@@ -220,4 +224,96 @@ func assertCodexThreadID(t *testing.T, output, expected string) {
 		}
 	}
 	t.Fatal("resume did not report a thread ID")
+}
+
+func TestRealCodexWorksWithStrictXaiResponsesUpstream(t *testing.T) {
+	home, run := isolatedCodexClient(t)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if inc, ok := body["include"].([]any); ok {
+			for _, elem := range inc {
+				val, _ := elem.(string)
+				if val != "reasoning.encrypted_content" && val != "verbose_streaming" && val != "inline_citations" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = fmt.Fprintf(w, `{"code":"400","error":"Argument not supported: %q in \"include\" field"}`, val)
+					return
+				}
+			}
+		}
+		for _, forbidden := range []string{"client_metadata", "prompt_cache_retention", "prompt_cache_options", "safety_identifier", "context_management"} {
+			if _, exists := body[forbidden]; exists {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"code":"400","error":"Argument not supported: %q"}`, forbidden)
+				return
+			}
+		}
+		if tools, ok := body["tools"].([]any); ok {
+			for _, rawTool := range tools {
+				tool, _ := rawTool.(map[string]any)
+				if kind, _ := tool["type"].(string); kind != "function" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = fmt.Fprintf(w, `{"code":"400","error":"Argument not supported: tool type %q"}`, kind)
+					return
+				}
+			}
+		}
+		turn := calls.Add(1)
+		text := fmt.Sprintf("xai-strict-turn-%d", turn)
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeNativeFixture(w, []any{
+			map[string]any{"id": fmt.Sprintf("rs_xai_%d", turn), "type": "reasoning", "summary": []any{}, "encrypted_content": fmt.Sprintf("xai-cipher-%d", turn)},
+			map[string]any{"id": fmt.Sprintf("msg_xai_%d", turn), "type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}},
+		}, 12)
+	}))
+	t.Cleanup(upstream.Close)
+
+	p := provider.Provider{
+		Name:              "grok",
+		Type:              "openai_responses",
+		Endpoint:          upstream.URL + "/v1",
+		APIKey:            "fake-xai-key",
+		Model:             "grok-4.6",
+		ModelsDevProvider: "xai",
+	}
+	runtime, err := oauthproxy.StartProvider(context.Background(), oauthproxy.StartOptions{
+		Protocol:            oauthproxy.ProtocolOpenAIResponses,
+		Endpoint:            upstream.URL + "/v1",
+		APIKey:              p.APIKey,
+		ModelSpec:           "grok-4.6",
+		ModelsDevProvider:   "xai",
+		DisableHistoryCache: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.Stop)
+
+	g, err := New(context.Background(), runtime, p, Options{Desktop: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+
+	// Enable desktop code_mode_only in native cache so Codex exercises its real code-mode harness + web_search.
+	native := newModel("native-fixture", "native-fixture", nil, nil)
+	native["tool_mode"] = "code_mode_only"
+	rawNative, _ := json.Marshal(Catalog{Models: []Model{native}})
+	if err := os.WriteFile(filepath.Join(home, "models_cache.json"), rawNative, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	applyClientFixture(t, g, home)
+
+	output := run("-m", "gbx/grok/grok-4.6", "exec", "--json", "--skip-git-repo-check", "Say hello.")
+	if !strings.Contains(output, "xai-strict-turn-1") || calls.Load() != 1 {
+		t.Fatalf("strict xAI Codex turn failed: calls=%d\n%s", calls.Load(), output)
+	}
 }

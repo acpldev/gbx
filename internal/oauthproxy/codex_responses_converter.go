@@ -30,14 +30,19 @@ func responsesNeedFlattening(payload map[string]any) bool {
 		tool, _ := raw.(map[string]any)
 		kind, _ := tool["type"].(string)
 		switch kind {
-		case "custom", "namespace", "computer", "computer_use_preview", "shell", "local_shell", "apply_patch":
+		case "custom", "namespace", "computer", "computer_use_preview", "shell", "local_shell", "apply_patch",
+			"web_search_preview", "file_search", "code_interpreter", "image_generation":
 			return true
+		case "web_search":
+			if hasOpenAIWebSearchFields(tool) {
+				return true
+			}
 		case "tool_search":
 			if tool["execution"] == "client" {
 				return true
 			}
 		default:
-			if strings.HasPrefix(kind, "computer_use") {
+			if strings.HasPrefix(kind, "computer_use") || strings.HasPrefix(kind, "web_search_") {
 				return true
 			}
 		}
@@ -65,6 +70,15 @@ func responsesNeedFlattening(payload map[string]any) bool {
 			}
 		}
 		if namespace, _ := item["namespace"].(string); namespace != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOpenAIWebSearchFields(tool map[string]any) bool {
+	for _, key := range []string{"external_web_access", "search_context_size", "user_location"} {
+		if _, exists := tool[key]; exists {
 			return true
 		}
 	}

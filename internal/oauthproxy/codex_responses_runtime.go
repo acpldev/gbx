@@ -382,8 +382,7 @@ func (s *codexResponsesService) serveConverted(writer http.ResponseWriter, reque
 	if decodeProtocolJSON(converted.body, &body) == nil {
 		body["model"] = route
 		if s.isXaiBackend() {
-			converted.thinkingEnabled = s.normalizeXaiReasoning(route, body)
-			normalizeXaiImageDetail(body)
+			converted.thinkingEnabled = s.normalizeXaiPayload(route, body)
 		}
 		converted.body, _ = json.Marshal(body)
 	}
@@ -646,12 +645,88 @@ func codexResponsesModel(body []byte) string {
 	return strings.TrimSpace(payload.Model)
 }
 
+func (s *codexResponsesService) normalizeXaiPayload(model string, payload map[string]any) bool {
+	if !s.isXaiBackend() || payload == nil {
+		return true
+	}
+	normalizeXaiInclude(payload)
+	stripXaiUnsupportedFields(payload, s.xai)
+	thinkingEnabled := s.normalizeXaiReasoning(model, payload)
+	normalizeXaiImageDetail(payload)
+	return thinkingEnabled
+}
+
+// normalizeXaiInclude restricts Responses include entries to values accepted by
+// xAI's Responses endpoints while keeping reasoning.encrypted_content so
+// stateless multi-turn reasoning replay continues to work. OpenAI/Codex-only
+// values such as output.encrypted_content trigger HTTP 400 on xAI.
+func normalizeXaiInclude(payload map[string]any) {
+	if payload == nil {
+		return
+	}
+	existing := passthroughStringSlice(payload["include"])
+	filtered := make([]string, 0, len(existing)+1)
+	seen := make(map[string]bool, len(existing)+1)
+	for _, entry := range existing {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" || seen[trimmed] || !isXaiSupportedInclude(trimmed) {
+			continue
+		}
+		seen[trimmed] = true
+		filtered = append(filtered, trimmed)
+	}
+	if !seen["reasoning.encrypted_content"] {
+		filtered = append(filtered, "reasoning.encrypted_content")
+	}
+	payload["include"] = filtered
+}
+
+func isXaiSupportedInclude(entry string) bool {
+	switch entry {
+	case "reasoning.encrypted_content", "verbose_streaming", "inline_citations":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripXaiUnsupportedFields(payload map[string]any, grokOAuth bool) {
+	if payload == nil {
+		return
+	}
+	delete(payload, "client_metadata")
+	delete(payload, "prompt_cache_retention")
+	delete(payload, "prompt_cache_options")
+	delete(payload, "safety_identifier")
+	delete(payload, "context_management")
+	if grokOAuth {
+		delete(payload, "service_tier")
+	} else if tier := strings.ToLower(strings.TrimSpace(stringValue(payload["service_tier"]))); tier != "" {
+		switch tier {
+		case "default", "auto", "priority":
+		default:
+			delete(payload, "service_tier")
+		}
+	}
+	if textObj, ok := payload["text"].(map[string]any); ok {
+		delete(textObj, "verbosity")
+		if len(textObj) == 0 {
+			delete(payload, "text")
+		}
+	}
+}
+
 func (s *codexResponsesService) normalizeXaiReasoning(model string, payload map[string]any) bool {
 	if !s.isXaiBackend() || payload == nil {
 		return true
 	}
 	reasoning, ok := payload["reasoning"].(map[string]any)
 	if !ok {
+		return false
+	}
+	delete(reasoning, "context")
+	if len(reasoning) == 0 {
+		delete(payload, "reasoning")
 		return false
 	}
 	effort := strings.ToLower(strings.TrimSpace(stringValue(reasoning["effort"])))
@@ -700,10 +775,21 @@ func (s *codexResponsesService) callWithResponsesFallback(ctx context.Context, r
 	}
 	triedEffort := false
 	triedReasoningInput := false
-	for attempt := 0; attempt < 2 && err != nil; attempt++ {
+	triedIncludeSteps := 0
+	for attempt := 0; attempt < 4 && err != nil; attempt++ {
 		var upstreamErr *codexResponsesUpstreamError
 		if !errors.As(err, &upstreamErr) {
 			break
+		}
+		if triedIncludeSteps < 2 && isRejectedResponsesIncludeError(upstreamErr.status, upstreamErr.body) {
+			if updated, changed := stripRejectedResponsesInclude(*body, upstreamErr.body); changed {
+				triedIncludeSteps++
+				LogWarnEvent("responses_include_rejected_fallback", "component", "codex_responses",
+					"request_id", requestID, "model", model, "status", upstreamErr.status)
+				*body = updated
+				response, err = s.call(ctx, *body, sessionID, dumpPayload)
+				continue
+			}
 		}
 		if !triedEffort && isRejectedResponsesEffortError(upstreamErr.status, upstreamErr.body) && gjson.GetBytes(*body, "reasoning.effort").Exists() {
 			triedEffort = true
@@ -729,9 +815,149 @@ func (s *codexResponsesService) callWithResponsesFallback(ctx context.Context, r
 				continue
 			}
 		}
+		if isRejectedOptionalResponsesFieldError(upstreamErr.status, upstreamErr.body) {
+			if updated, changed := stripRejectedResponsesOptionalFields(*body, upstreamErr.body); changed {
+				LogWarnEvent("responses_optional_field_rejected_fallback", "component", "codex_responses",
+					"request_id", requestID, "model", model, "status", upstreamErr.status)
+				*body = updated
+				response, err = s.call(ctx, *body, sessionID, dumpPayload)
+				continue
+			}
+		}
 		break
 	}
 	return response, err
+}
+
+func isRejectedResponsesIncludeError(status int, body string) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	lower := strings.ToLower(body)
+	if !strings.Contains(lower, "include") {
+		return false
+	}
+	for _, needle := range []string{"not supported", "unsupported", "invalid", "unrecognized", "unknown", "not allowed", "does not support", "extra_forbidden", "unexpected"} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripRejectedResponsesInclude(raw []byte, errBody string) ([]byte, bool) {
+	inc := gjson.GetBytes(raw, "include")
+	if !inc.Exists() {
+		return raw, false
+	}
+	if !inc.IsArray() {
+		updated, err := sjson.DeleteBytes(raw, "include")
+		return updated, err == nil
+	}
+	var entries []string
+	hasReasoningEncrypted := false
+	for _, item := range inc.Array() {
+		if val := strings.TrimSpace(item.String()); val != "" {
+			entries = append(entries, val)
+			if val == "reasoning.encrypted_content" {
+				hasReasoningEncrypted = true
+			}
+		}
+	}
+	if len(entries) == 0 {
+		updated, err := sjson.DeleteBytes(raw, "include")
+		return updated, err == nil
+	}
+	lowerErr := strings.ToLower(errBody)
+	var remaining []string
+	for _, entry := range entries {
+		if !strings.Contains(lowerErr, strings.ToLower(entry)) {
+			remaining = append(remaining, entry)
+		}
+	}
+	if len(remaining) < len(entries) {
+		if len(remaining) == 0 {
+			if hasReasoningEncrypted && len(entries) > 1 {
+				updated, err := sjson.SetBytes(raw, "include", []string{"reasoning.encrypted_content"})
+				return updated, err == nil
+			}
+			updated, err := sjson.DeleteBytes(raw, "include")
+			return updated, err == nil
+		}
+		updated, err := sjson.SetBytes(raw, "include", remaining)
+		return updated, err == nil
+	}
+	if hasReasoningEncrypted && len(entries) > 1 {
+		updated, err := sjson.SetBytes(raw, "include", []string{"reasoning.encrypted_content"})
+		return updated, err == nil
+	}
+	updated, err := sjson.DeleteBytes(raw, "include")
+	return updated, err == nil
+}
+
+func isRejectedOptionalResponsesFieldError(status int, body string) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	lower := strings.ToLower(body)
+	for _, needle := range []string{"not supported", "unsupported", "unrecognized", "unknown", "extra_forbidden", "unexpected", "not allowed", "does not support", "invalid"} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripRejectedResponsesOptionalFields(raw []byte, errBody string) ([]byte, bool) {
+	lower := strings.ToLower(errBody)
+	updated := raw
+	changed := false
+	for _, field := range []string{
+		"service_tier",
+		"safety_identifier",
+		"prompt_cache_key",
+		"prompt_cache_retention",
+		"prompt_cache_options",
+		"context_management",
+	} {
+		if gjson.GetBytes(updated, field).Exists() && strings.Contains(lower, field) {
+			if next, err := sjson.DeleteBytes(updated, field); err == nil {
+				updated = next
+				changed = true
+			}
+		}
+	}
+	if gjson.GetBytes(updated, "text.verbosity").Exists() &&
+		(strings.Contains(lower, "text.verbosity") || strings.Contains(lower, "verbosity")) {
+		if next, err := sjson.DeleteBytes(updated, "text.verbosity"); err == nil {
+			if len(gjson.GetBytes(next, "text").Map()) == 0 {
+				next, _ = sjson.DeleteBytes(next, "text")
+			}
+			updated = next
+			changed = true
+		}
+	}
+	if gjson.GetBytes(updated, "reasoning.summary").Exists() &&
+		(strings.Contains(lower, "reasoning.summary") || (strings.Contains(lower, "reasoning") && strings.Contains(lower, "summary"))) {
+		if next, err := sjson.DeleteBytes(updated, "reasoning.summary"); err == nil {
+			if len(gjson.GetBytes(next, "reasoning").Map()) == 0 {
+				next, _ = sjson.DeleteBytes(next, "reasoning")
+			}
+			updated = next
+			changed = true
+		}
+	}
+	if gjson.GetBytes(updated, "reasoning.context").Exists() &&
+		(strings.Contains(lower, "reasoning.context") || (strings.Contains(lower, "reasoning") && strings.Contains(lower, "context"))) {
+		if next, err := sjson.DeleteBytes(updated, "reasoning.context"); err == nil {
+			if len(gjson.GetBytes(next, "reasoning").Map()) == 0 {
+				next, _ = sjson.DeleteBytes(next, "reasoning")
+			}
+			updated = next
+			changed = true
+		}
+	}
+	return updated, changed
 }
 
 func isRejectedResponsesEffortError(status int, body string) bool {
@@ -1058,8 +1284,7 @@ func (s *codexResponsesService) servePassthrough(writer http.ResponseWriter, req
 		delete(payload, "logprobs")
 		payload["include"] = mergePassthroughInclude(payload["include"], "reasoning.encrypted_content")
 		if s.isXaiBackend() {
-			s.normalizeXaiReasoning(resolved, payload)
-			normalizeXaiImageDetail(payload)
+			s.normalizeXaiPayload(resolved, payload)
 		}
 	}
 	sessionID := s.requestSessionID(request)
@@ -1187,6 +1412,10 @@ func (s *codexResponsesService) servePassthrough(writer http.ResponseWriter, req
 }
 
 func mergePassthroughInclude(raw any, required string) []string {
+	return mergeResponsesInclude(passthroughStringSlice(raw), required)
+}
+
+func passthroughStringSlice(raw any) []string {
 	var existing []string
 	switch v := raw.(type) {
 	case []string:
@@ -1198,7 +1427,7 @@ func mergePassthroughInclude(raw any, required string) []string {
 			}
 		}
 	}
-	return mergeResponsesInclude(existing, required)
+	return existing
 }
 
 func (s *codexResponsesService) recordObservedUsage(clientModel string, observer *responsesUsageObserver) {
@@ -1226,9 +1455,10 @@ func sanitizeCompactRequestPayload(payload map[string]any) {
 	for _, key := range []string{
 		"stream", "store", "tools", "tool_choice", "parallel_tool_calls",
 		"max_output_tokens", "reasoning", "include", "prompt_cache_key",
-		"text", "temperature", "top_p", "truncation", "service_tier",
-		"metadata", "client_metadata", "stop", "seed", "presence_penalty",
-		"frequency_penalty", "logit_bias", "logprobs",
+		"prompt_cache_retention", "prompt_cache_options", "safety_identifier",
+		"context_management", "text", "temperature", "top_p", "truncation",
+		"service_tier", "metadata", "client_metadata", "stop", "seed",
+		"presence_penalty", "frequency_penalty", "logit_bias", "logprobs",
 	} {
 		delete(payload, key)
 	}

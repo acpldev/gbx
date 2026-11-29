@@ -339,7 +339,8 @@ func TestBatch2ResponsesSignatureScopeXaiNoneAndPassthroughControls(t *testing.T
 		t.Fatalf("effort=none was clamped instead of disabling reasoning: %+v", payloadNone)
 	}
 
-	// 3. servePassthrough strips stop, merges include, isolates foreign native reasoning, and retries 400 effort error.
+	// 3. servePassthrough strips stop, filters xAI include (keeping xAI-supported + reasoning.encrypted_content),
+	// strips client_metadata, isolates foreign native reasoning, and retries 400 effort error.
 	protocol.RecordReasoningScope("native-openai-cipher-xyz", "openai-native")
 	var captured []string
 	var calls atomic.Int32
@@ -369,7 +370,8 @@ func TestBatch2ResponsesSignatureScopeXaiNoneAndPassthroughControls(t *testing.T
 		"model":"grok-4.20",
 		"stream":false,
 		"stop":["END"],
-		"include":["message.input_image.image_url"],
+		"include":["verbose_streaming","output.encrypted_content","message.input_image.image_url"],
+		"client_metadata":{"turn_id":"t-1"},
 		"prompt_cache_key":"",
 		"reasoning":{"effort":"high"},
 		"input":[
@@ -387,9 +389,14 @@ func TestBatch2ResponsesSignatureScopeXaiNoneAndPassthroughControls(t *testing.T
 	if first.Get("stop").Exists() {
 		t.Fatalf("stop leaked to Responses passthrough: %s", captured[0])
 	}
-	if !strings.Contains(first.Get("include").Raw, "message.input_image.image_url") ||
-		!strings.Contains(first.Get("include").Raw, "reasoning.encrypted_content") {
-		t.Fatalf("include did not merge existing + encrypted_content: %s", first.Get("include").Raw)
+	if first.Get("client_metadata").Exists() {
+		t.Fatalf("client_metadata leaked to xAI passthrough: %s", captured[0])
+	}
+	if !strings.Contains(first.Get("include").Raw, "verbose_streaming") ||
+		!strings.Contains(first.Get("include").Raw, "reasoning.encrypted_content") ||
+		strings.Contains(first.Get("include").Raw, "output.encrypted_content") ||
+		strings.Contains(first.Get("include").Raw, "message.input_image.image_url") {
+		t.Fatalf("xAI include was not filtered to xAI-supported values: %s", first.Get("include").Raw)
 	}
 	if strings.Contains(captured[0], "native-openai-cipher-xyz") {
 		t.Fatalf("foreign native OpenAI encrypted_content leaked into xAI passthrough: %s", captured[0])
@@ -400,6 +407,41 @@ func TestBatch2ResponsesSignatureScopeXaiNoneAndPassthroughControls(t *testing.T
 	// Verify xAI emitted reasoning was recorded under xAI scope so native OpenAI will reject it.
 	if protocol.ReasoningScopeMatches("xai-cipher-123", "openai-native") {
 		t.Fatal("xAI passthrough encrypted_content must NOT match openai-native scope")
+	}
+
+	// Non-xAI Responses passthrough still preserves arbitrary OpenAI include entries alongside reasoning.encrypted_content.
+	var nonXaiCaptured string
+	nonXaiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		nonXaiCaptured = string(b)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n")
+	}))
+	defer nonXaiUpstream.Close()
+	nonXaiSvc := &codexResponsesService{
+		apiKey:     "local-key",
+		endpoint:   nonXaiUpstream.URL,
+		models:     []string{"gpt-5"},
+		modelRoute: map[string]string{"gpt-5": "gpt-5"},
+		authorizer: &codexStaticAuthorizer{token: "up-key"},
+		client:     nonXaiUpstream.Client(),
+	}
+	nonXaiReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+		"model":"gpt-5",
+		"stream":false,
+		"include":["message.input_image.image_url"],
+		"input":[{"role":"user","content":"hi"}]
+	}`))
+	nonXaiReq.Header.Set("Authorization", "Bearer local-key")
+	nonXaiRec := httptest.NewRecorder()
+	nonXaiSvc.handleResponses(nonXaiRec, nonXaiReq)
+	if nonXaiRec.Code != http.StatusOK {
+		t.Fatalf("non-xAI passthrough status=%d body=%s", nonXaiRec.Code, nonXaiRec.Body.String())
+	}
+	nonXaiInclude := gjson.Get(nonXaiCaptured, "include").Raw
+	if !strings.Contains(nonXaiInclude, "message.input_image.image_url") ||
+		!strings.Contains(nonXaiInclude, "reasoning.encrypted_content") {
+		t.Fatalf("non-xAI include did not merge existing + encrypted_content: %s", nonXaiInclude)
 	}
 
 	// 4. convertResponsesForUpstream preserves reasoning.summary="concise" & "none", text.verbosity, json_object, service_tier="scale".

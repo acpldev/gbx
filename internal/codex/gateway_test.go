@@ -475,3 +475,103 @@ func TestGatewayPromotesDefaultModelFirst(t *testing.T) {
 		t.Fatalf("first catalog slug = %q, want gbx/chosen/model-b (models=%+v)", got, models)
 	}
 }
+
+func TestGatewayXaiRouteStripsOutputEncryptedContentAndCodexFields(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if inc, ok := body["include"].([]any); ok {
+			for _, elem := range inc {
+				if val, _ := elem.(string); val != "reasoning.encrypted_content" && val != "verbose_streaming" && val != "inline_citations" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = fmt.Fprintf(w, `{"code":"400","error":"Argument not supported: %q in \"include\" field"}`, val)
+					return
+				}
+			}
+		}
+		if _, exists := body["client_metadata"]; exists {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"code":"400","error":"Argument not supported: \"client_metadata\""}`)
+			return
+		}
+		if strings.Contains(string(raw), "external_web_access") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"code":"400","error":"Argument not supported: \"external_web_access\""}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_xai_gw\",\"object\":\"response\",\"model\":\"grok-4.6\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"grok-ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+
+	t.Setenv("HOME", t.TempDir())
+	p := provider.Provider{
+		Name:              "grok",
+		Type:              "openai_responses",
+		Endpoint:          upstream.URL + "/v1",
+		APIKey:            "fake-xai-key",
+		Model:             "grok-4.6",
+		ModelsDevProvider: "xai",
+	}
+	runtime, err := oauthproxy.StartProvider(context.Background(), oauthproxy.StartOptions{
+		Protocol:            oauthproxy.ProtocolOpenAIResponses,
+		Endpoint:            upstream.URL + "/v1",
+		APIKey:              p.APIKey,
+		ModelSpec:           "grok-4.6",
+		ModelsDevProvider:   "xai",
+		DisableHistoryCache: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.Stop)
+
+	g, err := New(context.Background(), runtime, p, Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(g.Close)
+
+	// 1. Code-mode Codex turn (serveBridge -> serveConverted) with output.encrypted_content, client_metadata, and web_search.
+	resp1 := postResponses(t, g, map[string]any{
+		"model":           "gbx/grok/grok-4.6",
+		"stream":          false,
+		"include":         []string{"reasoning.encrypted_content", "output.encrypted_content"},
+		"client_metadata": map[string]any{"turn_id": "t-1"},
+		"tools": []any{
+			map[string]any{"type": "custom", "name": "exec", "description": "Run code"},
+			map[string]any{"type": "web_search", "external_web_access": true},
+		},
+		"input": []any{map[string]any{"role": "user", "content": "hello"}},
+	})
+	obj1 := responseObject(t, resp1)
+	if obj1["status"] != "completed" || responseSummary(obj1) != "grok-ok" {
+		t.Fatalf("code-mode turn failed: %+v", obj1)
+	}
+
+	// 2. Passthrough Codex turn (no custom tools) with output.encrypted_content and client_metadata.
+	resp2 := postResponses(t, g, map[string]any{
+		"model":           "gbx/grok/grok-4.6",
+		"stream":          false,
+		"include":         []string{"reasoning.encrypted_content", "output.encrypted_content"},
+		"client_metadata": map[string]any{"turn_id": "t-2"},
+		"input":           []any{map[string]any{"role": "user", "content": "title"}},
+	})
+	obj2 := responseObject(t, resp2)
+	if obj2["status"] != "completed" || responseSummary(obj2) != "grok-ok" {
+		t.Fatalf("passthrough turn failed: %+v", obj2)
+	}
+
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 direct upstream calls without retries, got %d", calls.Load())
+	}
+}
