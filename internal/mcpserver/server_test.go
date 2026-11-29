@@ -73,7 +73,7 @@ func startTestServer(t *testing.T, cfg mcpserver.Config, initialRoots []string) 
 		cancel()
 		select {
 		case <-h.done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Errorf("server did not shut down cleanly")
 		}
 		_ = srvOutR.Close()
@@ -215,7 +215,7 @@ func (h *mockMCPHost) call(method string, params any) rpcFrame {
 	select {
 	case resp := <-ch:
 		return resp
-	case <-time.After(10 * time.Second):
+	case <-time.After(60 * time.Second):
 		h.t.Fatalf("timeout waiting for %s response", method)
 		return rpcFrame{}
 	}

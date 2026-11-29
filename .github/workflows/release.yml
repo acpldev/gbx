@@ -389,21 +389,14 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
       - name: Prepare platform-specific npm packages
         env:
           TAG_NAME: ${{ needs.prepare.outputs.version }}
         run: node scripts/build-npm-packages.js "$TAG_NAME"
       - name: Verify npm packaging
         run: node --test scripts/npm-packages.test.js
-      # NPM_TOKEN is a granular access token with read/write on the
-      # @grokbuildx scope. id-token: write still lets npm attach provenance.
+      # Publishes with npm Trusted Publishing (GitHub OIDC via id-token: write).
+      # Keep NODE_AUTH_TOKEN and setup-node's registry-url unset so npm uses OIDC
+      # rather than an empty _authToken entry in .npmrc.
       - name: Publish platform packages and launcher
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo "NPM_TOKEN secret is required to publish to npm" >&2
-            exit 1
-          fi
-          node scripts/publish-npm-packages.js dist/npm
+        run: node scripts/publish-npm-packages.js dist/npm

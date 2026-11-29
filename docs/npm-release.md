@@ -17,25 +17,17 @@ The placeholder has no shebang, so npm's Windows shim executes the placed binary
 
 ## Publishing credentials
 
-The release workflow publishes with the repository secret `NPM_TOKEN`, exposed to npm as `NODE_AUTH_TOKEN`. It must be a granular access token with:
+The release workflow publishes with npm Trusted Publishing (GitHub Actions OIDC via `id-token: write`) and requires no `NPM_TOKEN` secret. The npm job intentionally omits `NODE_AUTH_TOKEN` and `actions/setup-node`'s `registry-url` so no empty `_authToken` line in `.npmrc` blocks npm's automatic OIDC token exchange. `npm publish --provenance` records build provenance alongside each upload.
 
-- Packages and scopes: Read and write on the `grokbuildx` organization scope (not selected packages, so new packages can be created).
-- Bypass two-factor authentication enabled.
-- No IP restriction (GitHub-hosted runners have no fixed address).
-
-npm caps write-capable granular tokens at a limited lifetime, so rotate the token before it expires:
+All seven packages must trust `release.yml` in `grokbuildx/gbx` (`@grokbuildx/gbx` plus the six `@grokbuildx/gbx-<os>-<arch>` packages). To configure (or add a future platform package once it has been published at least once):
 
 ```bash
-gh secret set NPM_TOKEN -R grokbuildx/gbx   # paste the new token when prompted
+for pkg in gbx gbx-darwin-x64 gbx-darwin-arm64 gbx-linux-x64 gbx-linux-arm64 gbx-win32-x64 gbx-win32-arm64; do
+  npx -y npm@latest trust github "@grokbuildx/$pkg" --file release.yml --repository grokbuildx/gbx --allow-publish -y
+done
 ```
 
-The npm job keeps `id-token: write`, so `npm publish --provenance` still records build provenance. Once all seven packages exist, npm Trusted Publishing can replace the token: configure each package with
-
-```bash
-npx -y npm@latest trust github @grokbuildx/<package> --file release.yml --repository grokbuildx/gbx --allow-publish -y
-```
-
-then drop `NODE_AUTH_TOKEN` from the workflow and delete the secret. `npm trust` needs npm 11.15 or newer, an existing package, and a browser 2FA confirmation per call.
+`npm trust` needs npm 11.15 or newer, an existing package, and a browser 2FA confirmation per call. Alternatively, add the GitHub Actions Trusted Publisher (`grokbuildx` / `gbx` / `release.yml`) under each package's **Settings -> Trusted Publisher** page on npmjs.com. Any legacy `NPM_TOKEN` repository secret can be removed (`gh secret delete NPM_TOKEN -R grokbuildx/gbx`).
 
 ## Release workflow
 
