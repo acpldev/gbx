@@ -502,3 +502,36 @@ func TestMobileToolsMCPProtocolAndBatch(t *testing.T) {
 		t.Fatalf("run_batch mobile_act screenshot_after failed: %s", actResp.Result)
 	}
 }
+
+func TestCUAWindowAppGuardrailsAndScopeFiltering(t *testing.T) {
+	cua := &fakeCUABackend{
+		windows: []map[string]any{
+			{"window_id": 101, "pid": 10, "app": "Calculator", "bundle_name": "Calculator", "bundle_id": "com.apple.calculator", "title": "Calculator", "is_on_screen": true, "frontmost": true},
+		},
+	}
+	host := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		AllowedApps:     []string{"Calculator"},
+		CUABackend:      cua,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+
+	// open_app / quit_app enforce both blocked system apps and --allow-app.
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "open_app", "app": "Keychain Access"}); !errFlag {
+		t.Fatalf("expected Keychain Access blocked on open_app, got %s", out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "open_app", "app": "Safari"}); !errFlag {
+		t.Fatalf("expected Safari blocked by --allow-app Calculator, got %s", out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "open_app", "app": "Calculator"}); errFlag {
+		t.Fatalf("expected Calculator allowed on open_app, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "move_window", "app": "Calculator", "x": 100, "y": 100}); errFlag {
+		t.Fatalf("expected move_window allowed on Calculator, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "resize_window", "app": "Calculator", "width": 500, "height": 600}); errFlag {
+		t.Fatalf("expected resize_window allowed on Calculator, got err=%v out=%s", errFlag, out)
+	}
+}

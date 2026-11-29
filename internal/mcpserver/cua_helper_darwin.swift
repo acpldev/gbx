@@ -1,8 +1,10 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
+import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 struct RectDTO: Codable {
@@ -547,6 +549,13 @@ final class CUAHelper {
 
     private func opInspect(params: [String: Any]) throws -> [String: Any] {
         try requireAccessibility()
+        let scope = ((params["scope"] as? String) ?? "window").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if scope == "dock" {
+            return try opInspectDock(params: params)
+        }
+        if scope == "menubar" {
+            return try opInspectMenubar(params: params)
+        }
         let win = try resolveTargetWindow(params: params)
         guard let axWin = findAXWindow(for: win) else {
             throw HelperError(message: "could not access Accessibility tree for \(win.app) (window_id=\(win.window_id))")
@@ -759,7 +768,373 @@ final class CUAHelper {
         return out
     }
 
-    // MARK: - Silent Window Screenshot
+    private func opInspectDock(params: [String: Any]) throws -> [String: Any] {
+        guard let dockApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+            throw HelperError(message: "macOS Dock process not found")
+        }
+        let query = ((params["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let maxNodes = min(max(intParam(params["max_nodes"]) ?? 100, 10), 250)
+        let appEl = AXUIElementCreateApplication(dockApp.processIdentifier)
+
+        snapshotSeq += 1
+        let snapID = snapshotSeq
+        var snapMap: [String: RefEntry] = [:]
+        var nodes: [UINodeDTO] = []
+        var refCounter = 0
+
+        for child in axChildren(appEl, role: "AXApplication") {
+            let role = axString(child, kAXRoleAttribute) ?? ""
+            guard role == "AXList" else { continue }
+            for item in axChildren(child, role: "AXList") {
+                if nodes.count >= maxNodes { break }
+                let itemRole = axString(item, kAXRoleAttribute) ?? "AXDockItem"
+                let subrole = axString(item, kAXSubroleAttribute)
+                let title = truncateText(axString(item, kAXTitleAttribute))
+                let desc = truncateText(axString(item, kAXDescriptionAttribute))
+                let status = truncateText(axString(item, "AXStatusLabel"))
+                if !query.isEmpty {
+                    let hay = [itemRole, subrole ?? "", title ?? "", desc ?? "", status ?? ""].joined(separator: " ").lowercased()
+                    if !hay.contains(query) { continue }
+                }
+                var box: [Double]?
+                if let f = axFrame(item) {
+                    box = [round1(Double(f.origin.x)), round1(Double(f.origin.y)), round1(Double(f.width)), round1(Double(f.height))]
+                }
+                let actions = axActions(item)
+                refCounter += 1
+                let ref = "e\(refCounter)"
+                let entry = RefEntry(
+                    element: item,
+                    pid: dockApp.processIdentifier,
+                    appName: "Dock",
+                    bundleID: "com.apple.dock",
+                    windowID: 0,
+                    windowBounds: .zero,
+                    secure: false
+                )
+                snapMap[ref] = entry
+                snapMap["s\(snapID):\(ref)"] = entry
+                nodes.append(UINodeDTO(
+                    ref: ref,
+                    role: itemRole,
+                    subrole: subrole,
+                    title: title,
+                    description: desc != title ? desc : nil,
+                    value: status,
+                    placeholder: nil,
+                    disabled: nil,
+                    focused: nil,
+                    selected: nil,
+                    editable: nil,
+                    secure: nil,
+                    actions: actions.isEmpty ? ["AXPress"] : actions,
+                    box: box,
+                    depth: 0
+                ))
+            }
+        }
+        snapshotRefs[snapID] = snapMap
+        for oldID in snapshotRefs.keys where oldID < snapID - 4 {
+            snapshotRefs.removeValue(forKey: oldID)
+        }
+        latestRefs = snapMap
+        return [
+            "snapshot": snapID,
+            "scope": "dock",
+            "node_count": nodes.count,
+            "truncated": false,
+            "nodes": nodes.map { encodeDict($0) }
+        ]
+    }
+
+    private func opInspectMenubar(params: [String: Any]) throws -> [String: Any] {
+        let query = ((params["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let appFilter = ((params["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let maxNodes = min(max(intParam(params["max_nodes"]) ?? 100, 10), 250)
+
+        snapshotSeq += 1
+        let snapID = snapshotSeq
+        var snapMap: [String: RefEntry] = [:]
+        var nodes: [[String: Any]] = []
+        var refCounter = 0
+
+        let blockedBundles: Set<String> = [
+            "com.apple.securityagent", "com.apple.localauthentication.uiagent",
+            "com.apple.keychainaccess", "com.apple.loginwindow"
+        ]
+
+        let candidates = NSWorkspace.shared.runningApplications.filter { running in
+            if running.activationPolicy == .prohibited { return false }
+            let bid = (running.bundleIdentifier ?? "").lowercased()
+            if blockedBundles.contains(bid) { return false }
+            if !appFilter.isEmpty {
+                let appName = running.localizedName ?? ""
+                let bundleName = running.bundleURL?.deletingPathExtension().lastPathComponent ?? appName
+                if !appName.lowercased().contains(appFilter) && !bundleName.lowercased().contains(appFilter) && !bid.contains(appFilter) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        // Probe AXExtrasMenuBar concurrently with tight per-app IPC timeouts so one
+        // slow/hung background helper never stalls menubar inspection.
+        let lock = NSLock()
+        var foundBars: [(NSRunningApplication, AXUIElement)] = []
+        DispatchQueue.concurrentPerform(iterations: candidates.count) { idx in
+            let running = candidates[idx]
+            let appEl = AXUIElementCreateApplication(running.processIdentifier)
+            AXUIElementSetMessagingTimeout(appEl, 0.15)
+            var extrasRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasRef) == .success,
+               let extras = extrasRef
+            {
+                lock.lock()
+                foundBars.append((running, extras as! AXUIElement))
+                lock.unlock()
+            }
+        }
+
+        for (running, barEl) in foundBars {
+            if nodes.count >= maxNodes { break }
+            let appName = running.localizedName ?? ""
+            let bundleName = running.bundleURL?.deletingPathExtension().lastPathComponent ?? appName
+            let bid = (running.bundleIdentifier ?? "").lowercased()
+            for item in axChildren(barEl, role: "AXMenuBar") {
+                if nodes.count >= maxNodes { break }
+                let role = axString(item, kAXRoleAttribute) ?? "AXMenuBarItem"
+                let subrole = axString(item, kAXSubroleAttribute)
+                let title = truncateText(axString(item, kAXTitleAttribute))
+                let desc = truncateText(axString(item, kAXDescriptionAttribute))
+                let val = truncateText(axString(item, kAXValueAttribute))
+                let help = truncateText(axString(item, kAXHelpAttribute))
+                let label = title ?? desc ?? help ?? val ?? appName
+                if !query.isEmpty {
+                    let hay = [appName, bundleName, bid, role, label, desc ?? "", val ?? ""].joined(separator: " ").lowercased()
+                    if !hay.contains(query) { continue }
+                }
+                var box: [Double]?
+                if let f = axFrame(item) {
+                    box = [round1(Double(f.origin.x)), round1(Double(f.origin.y)), round1(Double(f.width)), round1(Double(f.height))]
+                }
+                let actions = axActions(item)
+                refCounter += 1
+                let ref = "e\(refCounter)"
+                let entry = RefEntry(
+                    element: item,
+                    pid: running.processIdentifier,
+                    appName: appName,
+                    bundleID: running.bundleIdentifier ?? "",
+                    windowID: 0,
+                    windowBounds: .zero,
+                    secure: false
+                )
+                snapMap[ref] = entry
+                snapMap["s\(snapID):\(ref)"] = entry
+                var dto: [String: Any] = [
+                    "ref": ref,
+                    "role": role,
+                    "app": appName,
+                    "bundle_id": running.bundleIdentifier ?? "",
+                    "title": label,
+                    "actions": actions.isEmpty ? ["AXPress"] : actions,
+                    "depth": 0
+                ]
+                if let subrole { dto["subrole"] = subrole }
+                if let desc, desc != label { dto["description"] = desc }
+                if let val, val != label { dto["value"] = val }
+                if let box { dto["box"] = box }
+                nodes.append(dto)
+            }
+        }
+        snapshotRefs[snapID] = snapMap
+        for oldID in snapshotRefs.keys where oldID < snapID - 4 {
+            snapshotRefs.removeValue(forKey: oldID)
+        }
+        latestRefs = snapMap
+        return [
+            "snapshot": snapID,
+            "scope": "menubar",
+            "node_count": nodes.count,
+            "truncated": false,
+            "nodes": nodes
+        ]
+    }
+
+    // MARK: - Silent Window Screenshot (ScreenCaptureKit + screencapture fallback + Set-of-Marks Annotation)
+
+    @available(macOS 14.0, *)
+    private func captureWithScreenCaptureKit(windowID: Int?, fullScreen: Bool, logicalBounds: CGRect, displayScale: Double, maxDim: Int, hasRegion: Bool) -> CGImage? {
+        let sem = DispatchSemaphore(value: 0)
+        var captured: CGImage?
+        Task.detached {
+            defer { sem.signal() }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+                return
+            }
+            let filter: SCContentFilter
+            let srcW: Double
+            let srcH: Double
+            if fullScreen {
+                guard let display = content.displays.first else { return }
+                filter = SCContentFilter(display: display, excludingWindows: [])
+                srcW = Double(display.width) * displayScale
+                srcH = Double(display.height) * displayScale
+            } else if let wid = windowID,
+                      let scWin = content.windows.first(where: { Int($0.windowID) == wid })
+            {
+                filter = SCContentFilter(desktopIndependentWindow: scWin)
+                srcW = Double(scWin.frame.width) * displayScale
+                srcH = Double(scWin.frame.height) * displayScale
+            } else {
+                return
+            }
+            if srcW < 4 || srcH < 4 { return }
+            let cfg = SCStreamConfiguration()
+            cfg.showsCursor = false
+            if !fullScreen {
+                cfg.ignoreShadowsSingleWindow = true
+            }
+            var targetW = Int(srcW.rounded())
+            var targetH = Int(srcH.rounded())
+            if !hasRegion {
+                let longest = max(targetW, targetH)
+                if longest > maxDim {
+                    let ratio = Double(maxDim) / Double(longest)
+                    targetW = max(1, Int((Double(targetW) * ratio).rounded()))
+                    targetH = max(1, Int((Double(targetH) * ratio).rounded()))
+                }
+            }
+            cfg.width = max(1, targetW)
+            cfg.height = max(1, targetH)
+            captured = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        }
+        _ = sem.wait(timeout: .now() + 4.0)
+        return captured
+    }
+
+    private func badgeColor(forRole role: String, editable: Bool) -> CGColor {
+        if editable || role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" || role == "AXComboBox" || role == "AXSecureTextField" {
+            return CGColor(red: 0.0, green: 0.48, blue: 1.0, alpha: 1.0) // Blue
+        }
+        if role == "AXCheckBox" || role == "AXSwitch" || role == "AXRadioButton" || role == "AXPopUpButton" || role == "AXMenuButton" || role == "AXSlider" {
+            return CGColor(red: 0.14, green: 0.68, blue: 0.31, alpha: 1.0) // Green
+        }
+        if role == "AXTab" || role == "AXLink" || role == "AXRow" || role == "AXOutlineRow" || role == "AXCell" {
+            return CGColor(red: 0.60, green: 0.24, blue: 0.86, alpha: 1.0) // Purple
+        }
+        return CGColor(red: 0.94, green: 0.23, blue: 0.18, alpha: 1.0) // Red-Orange
+    }
+
+    private func drawAnnotatedOverlay(base: CGImage, nodes: [[String: Any]], cropOffsetX: Double, cropOffsetY: Double, scaleX: Double, scaleY: Double) -> (CGImage, [[String: Any]]) {
+        let width = base.width
+        let height = base.height
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return (base, [])
+        }
+        ctx.draw(base, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let fontSize: CGFloat = width >= 900 ? 13.0 : 11.0
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+        let whiteColor = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+
+        var placedPills: [CGRect] = []
+        var legend: [[String: Any]] = []
+
+        for node in nodes {
+            guard let ref = node["ref"] as? String,
+                  let box = node["box"] as? [Double], box.count == 4
+            else { continue }
+            let relX = box[0] - cropOffsetX
+            let relY = box[1] - cropOffsetY
+            let rw = box[2]
+            let rh = box[3]
+            let px = relX / scaleX
+            let py = relY / scaleY
+            let pw = rw / scaleX
+            let ph = rh / scaleY
+            if pw < 4 || ph < 4 { continue }
+            if px + pw < 0 || py + ph < 0 || px > Double(width) || py > Double(height) { continue }
+
+            let role = (node["role"] as? String) ?? ""
+            let editable = (node["editable"] as? Bool) ?? false
+            let color = badgeColor(forRole: role, editable: editable)
+
+            // Convert top-left box to CGContext bottom-left coordinates.
+            let cgRect = CGRect(
+                x: max(1, px),
+                y: max(1, Double(height) - py - ph),
+                width: min(Double(width) - max(1, px) - 1, pw),
+                height: min(Double(height) - max(1, Double(height) - py - ph) - 1, ph)
+            )
+            if cgRect.width < 3 || cgRect.height < 3 { continue }
+
+            // Soft tint fill + crisp colored border.
+            ctx.saveGState()
+            ctx.setFillColor(color.copy(alpha: 0.08) ?? color)
+            ctx.fill(cgRect)
+            ctx.setStrokeColor(color)
+            ctx.setLineWidth(1.8)
+            ctx.stroke(cgRect)
+
+            // Measure ref label with CoreText.
+            let attrStr = NSAttributedString(string: ref, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): whiteColor
+            ])
+            let ctLine = CTLineCreateWithAttributedString(attrStr)
+            let textBounds = CTLineGetBoundsWithOptions(ctLine, [])
+            let padX: CGFloat = 4.0
+            let padY: CGFloat = 2.0
+            let pillW = ceil(textBounds.width) + padX * 2
+            let pillH = ceil(fontSize) + padY * 2
+
+            // Prefer top-left corner of bounding box; shift cleanly if colliding with a previous pill.
+            var pillX = min(max(1.0, cgRect.minX), max(1.0, CGFloat(width) - pillW - 1.0))
+            var pillY = min(max(1.0, cgRect.maxY - pillH), max(1.0, CGFloat(height) - pillH - 1.0))
+            var pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+            for _ in 0..<4 {
+                if !placedPills.contains(where: { $0.intersects(pillRect) }) {
+                    break
+                }
+                if pillX + pillW + 4 < CGFloat(width) {
+                    pillX += pillW + 2
+                } else if pillY - pillH - 2 > 1 {
+                    pillY -= pillH + 2
+                } else {
+                    break
+                }
+                pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+            }
+            placedPills.append(pillRect)
+
+            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
+            ctx.setFillColor(color)
+            ctx.addPath(pillPath)
+            ctx.fillPath()
+
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: pillRect.minX + padX, y: pillRect.minY + padY + 1.5)
+            CTLineDraw(ctLine, ctx)
+            ctx.restoreGState()
+
+            let label = (node["title"] as? String) ?? (node["description"] as? String) ?? (node["value"] as? String) ?? (node["placeholder"] as? String) ?? ""
+            var item: [String: Any] = ["ref": ref, "role": role, "box": box]
+            if !label.isEmpty { item["label"] = label }
+            legend.append(item)
+        }
+
+        return (ctx.makeImage() ?? base, legend)
+    }
 
     private func opScreenshot(params: [String: Any]) throws -> [String: Any] {
         if !CGPreflightScreenCaptureAccess() {
@@ -769,43 +1144,85 @@ final class CUAHelper {
         let maxDim = min(max(intParam(params["max_dim"]) ?? 1280, 320), 2048)
         let format = ((params["format"] as? String) ?? "png").lowercased()
         let quality = min(max(doubleParam(params["quality"]) ?? 0.85, 0.3), 1.0)
-
-        let tmpURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("gbx-cua-\(UUID().uuidString).png")
-        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        let annotate = (params["annotate"] as? Bool) ?? false
 
         var targetWin: WindowDTO?
         var logicalBounds = CGRect.zero
+        var displayScale = 2.0
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         if fullScreen {
-            proc.arguments = ["-x", "-m", tmpURL.path]
             let displays = allDisplays()
             if let main = displays.first {
                 logicalBounds = CGRect(x: main.x, y: main.y, width: main.width, height: main.height)
+                displayScale = main.scale
             }
         } else {
             let win = try resolveTargetWindow(params: params)
             targetWin = win
             logicalBounds = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
-            proc.arguments = ["-x", "-o", "-l", String(win.window_id), tmpURL.path]
+            displayScale = win.display_scale > 0 ? win.display_scale : 2.0
         }
 
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        if proc.terminationStatus != 0 {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            throw HelperError(message: "screencapture failed (exit \(proc.terminationStatus)): \(errText.trimmingCharacters(in: .whitespacesAndNewlines))")
+        let hasRegion: Bool = {
+            if let region = params["region"] as? [String: Any],
+               let rw = doubleParam(region["width"]),
+               let rh = doubleParam(region["height"]),
+               rw > 4, rh > 4
+            {
+                return true
+            }
+            return false
+        }()
+
+        var capturedImg: CGImage?
+        var captureEngine = "screencapture"
+        if #available(macOS 14.0, *) {
+            if let scImg = captureWithScreenCaptureKit(
+                windowID: targetWin?.window_id,
+                fullScreen: fullScreen,
+                logicalBounds: logicalBounds,
+                displayScale: displayScale,
+                maxDim: maxDim,
+                hasRegion: hasRegion
+            ) {
+                capturedImg = scImg
+                captureEngine = "screencapturekit"
+            }
         }
 
-        guard let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil),
-              var cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
-        else {
-            throw HelperError(message: "failed to decode captured screenshot image")
+        if capturedImg == nil {
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("gbx-cua-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            if fullScreen {
+                proc.arguments = ["-x", "-m", tmpURL.path]
+            } else if let win = targetWin {
+                proc.arguments = ["-x", "-o", "-l", String(win.window_id), tmpURL.path]
+            }
+
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus != 0 {
+                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                throw HelperError(message: "screencapture failed (exit \(proc.terminationStatus)): \(errText.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+
+            guard let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil),
+                  let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil)
+            else {
+                throw HelperError(message: "failed to decode captured screenshot image")
+            }
+            capturedImg = decoded
         }
+
+        var cgImg = capturedImg!
+        var cropOffsetX = 0.0
+        var cropOffsetY = 0.0
 
         // Optional window-relative logical crop (works silently on background windows too).
         if let region = params["region"] as? [String: Any],
@@ -825,6 +1242,8 @@ final class CUAHelper {
             ).integral
             if let cropped = cgImg.cropping(to: cropRect) {
                 cgImg = cropped
+                cropOffsetX = rx
+                cropOffsetY = ry
                 logicalBounds = CGRect(
                     x: logicalBounds.origin.x + CGFloat(rx),
                     y: logicalBounds.origin.y + CGFloat(ry),
@@ -847,11 +1266,41 @@ final class CUAHelper {
             }
         }
 
-        let (encoded, mime) = try encodeImage(cgImg, format: format, quality: quality)
         let imgW = cgImg.width
         let imgH = cgImg.height
         let scaleX = imgW > 0 ? Double(logicalBounds.width) / Double(imgW) : 1.0
         let scaleY = imgH > 0 ? Double(logicalBounds.height) / Double(imgH) : 1.0
+
+        var annotatedSnapshot: Int?
+        var annotatedLegend: [[String: Any]]?
+        if annotate, !fullScreen, let win = targetWin {
+            var inspParams: [String: Any] = [
+                "window_id": win.window_id,
+                "interactive_only": (params["interactive_only"] as? Bool) ?? true,
+                "max_nodes": min(max(intParam(params["max_nodes"]) ?? 100, 10), 200),
+                "max_depth": 14
+            ]
+            if let q = params["query"] as? String, !q.isEmpty {
+                inspParams["query"] = q
+            }
+            if let snap = try? opInspect(params: inspParams),
+               let rawNodes = snap["nodes"] as? [[String: Any]]
+            {
+                let (overlaid, legend) = drawAnnotatedOverlay(
+                    base: cgImg,
+                    nodes: rawNodes,
+                    cropOffsetX: cropOffsetX,
+                    cropOffsetY: cropOffsetY,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+                cgImg = overlaid
+                annotatedSnapshot = snap["snapshot"] as? Int
+                annotatedLegend = legend
+            }
+        }
+
+        let (encoded, mime) = try encodeImage(cgImg, format: format, quality: quality)
 
         lastShot = LastShotMapping(
             windowID: targetWin?.window_id ?? 0,
@@ -867,6 +1316,7 @@ final class CUAHelper {
 
         var out: [String: Any] = [
             "full_screen": fullScreen,
+            "capture_engine": captureEngine,
             "bounds": encodeDict(RectDTO(x: Double(logicalBounds.origin.x), y: Double(logicalBounds.origin.y), width: Double(logicalBounds.width), height: Double(logicalBounds.height))),
             "image_width": imgW,
             "image_height": imgH,
@@ -878,6 +1328,14 @@ final class CUAHelper {
         ]
         if let w = targetWin {
             out["window"] = encodeDict(w)
+        }
+        if annotate {
+            out["annotated"] = true
+            if let sid = annotatedSnapshot { out["snapshot"] = sid }
+            if let leg = annotatedLegend {
+                out["annotated_count"] = leg.count
+                out["elements"] = leg
+            }
         }
         return out
     }
@@ -1193,6 +1651,151 @@ final class CUAHelper {
             detail["window_id"] = win.window_id
             detail["app"] = win.app
             detail["method"] = "activate"
+
+        case "move_window":
+            guard let x = doubleParam(params["x"]), let y = doubleParam(params["y"]) else {
+                throw HelperError(message: "move_window requires numeric 'x' and 'y'")
+            }
+            let win = try resolveTargetWindow(params: params)
+            guard let axWin = findAXWindow(for: win) else {
+                throw HelperError(message: "could not access window \(win.window_id) for move_window")
+            }
+            var pt = CGPoint(x: x, y: y)
+            guard let val = AXValueCreate(.cgPoint, &pt) else {
+                throw HelperError(message: "failed to encode AXPoint")
+            }
+            let err = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, val)
+            if err != .success {
+                throw HelperError(message: "move_window failed (AX code \(err.rawValue))")
+            }
+            actedWindowID = win.window_id
+            detail["method"] = "ax_set_position"
+            detail["window_id"] = win.window_id
+            detail["x"] = round1(x)
+            detail["y"] = round1(y)
+
+        case "resize_window":
+            guard let w = doubleParam(params["width"]), let h = doubleParam(params["height"]), w > 20, h > 20 else {
+                throw HelperError(message: "resize_window requires numeric 'width' and 'height' (> 20)")
+            }
+            let win = try resolveTargetWindow(params: params)
+            guard let axWin = findAXWindow(for: win) else {
+                throw HelperError(message: "could not access window \(win.window_id) for resize_window")
+            }
+            if let x = doubleParam(params["x"]), let y = doubleParam(params["y"]) {
+                var pt = CGPoint(x: x, y: y)
+                if let ptVal = AXValueCreate(.cgPoint, &pt) {
+                    _ = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, ptVal)
+                }
+            }
+            var sz = CGSize(width: w, height: h)
+            guard let szVal = AXValueCreate(.cgSize, &sz) else {
+                throw HelperError(message: "failed to encode AXSize")
+            }
+            let err = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, szVal)
+            if err != .success {
+                throw HelperError(message: "resize_window failed (AX code \(err.rawValue))")
+            }
+            actedWindowID = win.window_id
+            detail["method"] = "ax_set_size"
+            detail["window_id"] = win.window_id
+            detail["width"] = round1(w)
+            detail["height"] = round1(h)
+
+        case "minimize_window", "unminimize_window":
+            let win = try resolveTargetWindow(params: params)
+            guard let axWin = findAXWindow(for: win) else {
+                throw HelperError(message: "could not access window \(win.window_id) for \(action)")
+            }
+            let minimize = (action == "minimize_window")
+            let err = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, minimize ? kCFBooleanTrue : kCFBooleanFalse)
+            if err != .success {
+                throw HelperError(message: "\(action) failed (AX code \(err.rawValue))")
+            }
+            if !minimize {
+                _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            }
+            actedWindowID = win.window_id
+            detail["method"] = "ax_minimized"
+            detail["window_id"] = win.window_id
+            detail["minimized"] = minimize
+
+        case "close_window":
+            let win = try resolveTargetWindow(params: params)
+            guard let axWin = findAXWindow(for: win) else {
+                throw HelperError(message: "could not access window \(win.window_id) for close_window")
+            }
+            var btnRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &btnRef) == .success,
+                  let btn = btnRef
+            else {
+                throw HelperError(message: "window \(win.window_id) does not expose a close button")
+            }
+            let err = AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString)
+            if err != .success {
+                throw HelperError(message: "close_window failed (AX code \(err.rawValue))")
+            }
+            detail["method"] = "ax_close_button"
+            detail["window_id"] = win.window_id
+
+        case "open_app":
+            let appName = ((params["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !appName.isEmpty else {
+                throw HelperError(message: "open_app requires 'app' (name or bundle_id)")
+            }
+            var appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appName)
+            if appURL == nil {
+                let candidates = [
+                    "/Applications/\(appName).app",
+                    "/System/Applications/\(appName).app",
+                    "/System/Applications/Utilities/\(appName).app",
+                    "\(NSHomeDirectory())/Applications/\(appName).app"
+                ]
+                for p in candidates where FileManager.default.fileExists(atPath: p) {
+                    appURL = URL(fileURLWithPath: p)
+                    break
+                }
+            }
+            guard let targetURL = appURL else {
+                throw HelperError(message: "application \(appName) not found")
+            }
+            let openCfg = NSWorkspace.OpenConfiguration()
+            openCfg.activates = shouldActivate && !background
+            let sem = DispatchSemaphore(value: 0)
+            var openedApp: NSRunningApplication?
+            var openErr: Error?
+            NSWorkspace.shared.openApplication(at: targetURL, configuration: openCfg) { app, err in
+                openedApp = app
+                openErr = err
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 6.0)
+            if let openErr {
+                throw HelperError(message: "open_app failed: \(openErr.localizedDescription)")
+            }
+            detail["method"] = "nsworkspace_open"
+            detail["app"] = openedApp?.localizedName ?? appName
+            detail["bundle_id"] = openedApp?.bundleIdentifier ?? ""
+            detail["pid"] = Int(openedApp?.processIdentifier ?? 0)
+
+        case "quit_app":
+            let appName = ((params["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !appName.isEmpty else {
+                throw HelperError(message: "quit_app requires 'app' (name or bundle_id)")
+            }
+            let lower = appName.lowercased()
+            guard let running = NSWorkspace.shared.runningApplications.first(where: {
+                ($0.localizedName ?? "").lowercased() == lower
+                    || ($0.bundleIdentifier ?? "").lowercased() == lower
+                    || ($0.bundleURL?.deletingPathExtension().lastPathComponent ?? "").lowercased() == lower
+            }) else {
+                throw HelperError(message: "running application \(appName) not found")
+            }
+            let ok = running.terminate()
+            detail["method"] = "nsrunningapp_terminate"
+            detail["app"] = running.localizedName ?? appName
+            detail["bundle_id"] = running.bundleIdentifier ?? ""
+            detail["terminated"] = ok
 
         case "press":
             guard let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {

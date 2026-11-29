@@ -205,6 +205,39 @@ func TestProcessMobileScreenshotBytesResizeAndCrop(t *testing.T) {
 	}
 }
 
+func TestMobileScreenshotAnnotationsOverlay(t *testing.T) {
+	rawPNG := makeTestPNGBytes(t, 1080, 2160)
+	nodes := []MobileNode{
+		{Ref: "e1", Role: "Button", Text: "Continue", Clickable: true, Box: [4]float64{100, 200, 400, 120}},
+		{Ref: "e2", Role: "TextField", Placeholder: "Email", Editable: true, Box: [4]float64{100, 210, 400, 120}}, // intentionally overlapping e1 to exercise pill collision avoidance
+		{Ref: "e3", Role: "Switch", Text: "Dark Mode", Clickable: true, Box: [4]float64{800, 600, 140, 80}},
+	}
+	plain, _, err := processMobileScreenshotBytesWithNodes(rawPNG, "dev-1", "android", "adb", 1080, "png", nil, false, 0, nil)
+	if err != nil {
+		t.Fatalf("plain shot: %v", err)
+	}
+	annotated, _, err := processMobileScreenshotBytesWithNodes(rawPNG, "dev-1", "android", "adb", 1080, "png", nil, true, 4, nodes)
+	if err != nil {
+		t.Fatalf("annotated shot: %v", err)
+	}
+	if !annotated.Annotated || annotated.Snapshot != 4 || annotated.AnnotatedCount != 3 || len(annotated.Elements) != 3 {
+		t.Fatalf("unexpected annotated metadata: %+v", annotated)
+	}
+	if annotated.Elements[0].Ref != "e1" || annotated.Elements[0].Label != "Continue" || annotated.Elements[1].Label != "Email" {
+		t.Fatalf("unexpected legend elements: %+v", annotated.Elements)
+	}
+	if annotated.ImageBase64 == plain.ImageBase64 {
+		t.Fatal("annotated screenshot pixels must differ from unannotated screenshot")
+	}
+	decodedBytes, err := base64.StdEncoding.DecodeString(annotated.ImageBase64)
+	if err != nil {
+		t.Fatalf("decode annotated base64: %v", err)
+	}
+	if cfg, err := png.DecodeConfig(bytes.NewReader(decodedBytes)); err != nil || cfg.Width != 540 || cfg.Height != 1080 {
+		t.Fatalf("annotated PNG dimensions invalid: cfg=%+v err=%v", cfg, err)
+	}
+}
+
 func TestEscapeADBInputText(t *testing.T) {
 	got := escapeADBInputText(`hello world "a&b"`)
 	want := `hello%sworld%s\"a\&b\"`

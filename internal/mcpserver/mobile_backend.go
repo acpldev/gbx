@@ -118,29 +118,36 @@ type MobileRegion struct {
 }
 
 type MobileScreenshotRequest struct {
-	DeviceID string        `json:"device_id,omitempty"`
-	Platform string        `json:"platform,omitempty"`
-	MaxDim   int           `json:"max_dim,omitempty"`
-	Format   string        `json:"format,omitempty"` // "png" | "jpeg"
-	Region   *MobileRegion `json:"region,omitempty"`
-	WDAURL   string        `json:"wda_url,omitempty"`
+	DeviceID        string        `json:"device_id,omitempty"`
+	Platform        string        `json:"platform,omitempty"`
+	MaxDim          int           `json:"max_dim,omitempty"`
+	Format          string        `json:"format,omitempty"` // "png" | "jpeg"
+	Region          *MobileRegion `json:"region,omitempty"`
+	Annotate        bool          `json:"annotate,omitempty"`
+	InteractiveOnly *bool         `json:"interactive_only,omitempty"`
+	Query           string        `json:"query,omitempty"`
+	WDAURL          string        `json:"wda_url,omitempty"`
 }
 
 type MobileScreenshotResult struct {
-	DeviceID     string  `json:"device_id"`
-	Platform     string  `json:"platform"`
-	Backend      string  `json:"backend"`
-	DeviceWidth  int     `json:"device_width"`
-	DeviceHeight int     `json:"device_height"`
-	CropX        int     `json:"crop_x,omitempty"`
-	CropY        int     `json:"crop_y,omitempty"`
-	ImageWidth   int     `json:"image_width"`
-	ImageHeight  int     `json:"image_height"`
-	ScaleX       float64 `json:"scale_x"`
-	ScaleY       float64 `json:"scale_y"`
-	MimeType     string  `json:"mime_type"`
-	Bytes        int     `json:"bytes"`
-	ImageBase64  string  `json:"image_base64,omitempty"`
+	DeviceID       string                   `json:"device_id"`
+	Platform       string                   `json:"platform"`
+	Backend        string                   `json:"backend"`
+	DeviceWidth    int                      `json:"device_width"`
+	DeviceHeight   int                      `json:"device_height"`
+	CropX          int                      `json:"crop_x,omitempty"`
+	CropY          int                      `json:"crop_y,omitempty"`
+	ImageWidth     int                      `json:"image_width"`
+	ImageHeight    int                      `json:"image_height"`
+	ScaleX         float64                  `json:"scale_x"`
+	ScaleY         float64                  `json:"scale_y"`
+	MimeType       string                   `json:"mime_type"`
+	Bytes          int                      `json:"bytes"`
+	Annotated      bool                     `json:"annotated,omitempty"`
+	Snapshot       int                      `json:"snapshot,omitempty"`
+	AnnotatedCount int                      `json:"annotated_count,omitempty"`
+	Elements       []MobileAnnotatedElement `json:"elements,omitempty"`
+	ImageBase64    string                   `json:"image_base64,omitempty"`
 }
 
 type MobileActRequest struct {
@@ -1556,8 +1563,20 @@ func (b *defaultMobileBackend) inspectIOSSimulatorHost(ctx context.Context, dev 
 	devW, devH := b.getIOSSimulatorScreenSize(ctx, dev)
 	scaleX, scaleY := 1.0, 1.0
 	if parsed.RootBounds != nil && parsed.RootBounds.Width > 0 && parsed.RootBounds.Height > 0 && devW > 0 && devH > 0 {
-		scaleX = float64(devW) / parsed.RootBounds.Width
-		scaleY = float64(devH) / parsed.RootBounds.Height
+		sameOrientation := (devW >= devH) == (parsed.RootBounds.Width >= parsed.RootBounds.Height)
+		if sameOrientation {
+			scaleX = float64(devW) / parsed.RootBounds.Width
+			scaleY = float64(devH) / parsed.RootBounds.Height
+		} else {
+			// Guard against distorted anisotropic scaling if iOS app rotated while host chrome remained portrait.
+			minDev := float64(minInt(devW, devH))
+			minRoot := math.Min(parsed.RootBounds.Width, parsed.RootBounds.Height)
+			if minRoot > 0 {
+				uniform := minDev / minRoot
+				scaleX = uniform
+				scaleY = uniform
+			}
+		}
 	}
 
 	nodes := make([]MobileNode, 0, len(parsed.Nodes))
@@ -1793,7 +1812,31 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 		return MobileScreenshotResult{}, fmt.Errorf("unsupported mobile platform %q", dev.Platform)
 	}
 
-	res, meta, err := processMobileScreenshotBytes(rawPNG, dev.DeviceID, dev.Platform, backendName, maxDim, format, req.Region)
+	var overlayNodes []MobileNode
+	var overlaySnap int
+	if req.Annotate {
+		// Decode size first so inspect knows device dimensions even on first shot.
+		if cfg, derr := png.DecodeConfig(bytes.NewReader(rawPNG)); derr == nil && cfg.Width > 0 && cfg.Height > 0 {
+			b.rememberDeviceSize(dev.DeviceID, cfg.Width, cfg.Height)
+		}
+		interactiveOnly := true
+		if req.InteractiveOnly != nil {
+			interactiveOnly = *req.InteractiveOnly
+		}
+		if insp, ierr := b.Inspect(ctx, MobileInspectRequest{
+			DeviceID:        dev.DeviceID,
+			Platform:        dev.Platform,
+			Query:           req.Query,
+			InteractiveOnly: interactiveOnly,
+			MaxNodes:        100,
+			WDAURL:          req.WDAURL,
+		}); ierr == nil {
+			overlayNodes = insp.Nodes
+			overlaySnap = insp.Snapshot
+		}
+	}
+
+	res, meta, err := processMobileScreenshotBytesWithNodes(rawPNG, dev.DeviceID, dev.Platform, backendName, maxDim, format, req.Region, req.Annotate, overlaySnap, overlayNodes)
 	if err != nil {
 		return MobileScreenshotResult{}, err
 	}
@@ -1864,6 +1907,10 @@ func (b *defaultMobileBackend) captureWDAPNG(ctx context.Context, wdaURL string)
 }
 
 func processMobileScreenshotBytes(raw []byte, deviceID, platform, backend string, maxDim int, format string, region *MobileRegion) (MobileScreenshotResult, mobileShotMeta, error) {
+	return processMobileScreenshotBytesWithNodes(raw, deviceID, platform, backend, maxDim, format, region, false, 0, nil)
+}
+
+func processMobileScreenshotBytesWithNodes(raw []byte, deviceID, platform, backend string, maxDim int, format string, region *MobileRegion, annotate bool, snapID int, nodes []MobileNode) (MobileScreenshotResult, mobileShotMeta, error) {
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return MobileScreenshotResult{}, mobileShotMeta{}, fmt.Errorf("decode mobile screenshot: %w", err)
@@ -1906,6 +1953,24 @@ func processMobileScreenshotBytes(raw []byte, deviceID, platform, backend string
 		outImg = resizeBilinear(img, cropRect, dstW, dstH)
 	}
 
+	scaleX := math.Round((float64(cropW)/float64(dstW))*10000) / 10000
+	scaleY := math.Round((float64(cropH)/float64(dstH))*10000) / 10000
+	meta := mobileShotMeta{
+		DeviceWidth:  devW,
+		DeviceHeight: devH,
+		CropX:        cropX,
+		CropY:        cropY,
+		ImageWidth:   dstW,
+		ImageHeight:  dstH,
+		ScaleX:       scaleX,
+		ScaleY:       scaleY,
+	}
+
+	var legend []MobileAnnotatedElement
+	if annotate && len(nodes) > 0 {
+		outImg, legend = drawMobileAnnotations(outImg, nodes, meta)
+	}
+
 	var buf bytes.Buffer
 	mimeType := "image/png"
 	if format == "jpeg" {
@@ -1920,19 +1985,7 @@ func processMobileScreenshotBytes(raw []byte, deviceID, platform, backend string
 		}
 	}
 
-	scaleX := math.Round((float64(cropW)/float64(dstW))*10000) / 10000
-	scaleY := math.Round((float64(cropH)/float64(dstH))*10000) / 10000
-	meta := mobileShotMeta{
-		DeviceWidth:  devW,
-		DeviceHeight: devH,
-		CropX:        cropX,
-		CropY:        cropY,
-		ImageWidth:   dstW,
-		ImageHeight:  dstH,
-		ScaleX:       scaleX,
-		ScaleY:       scaleY,
-	}
-	return MobileScreenshotResult{
+	res := MobileScreenshotResult{
 		DeviceID:     deviceID,
 		Platform:     platform,
 		Backend:      backend,
@@ -1947,7 +2000,14 @@ func processMobileScreenshotBytes(raw []byte, deviceID, platform, backend string
 		MimeType:     mimeType,
 		Bytes:        buf.Len(),
 		ImageBase64:  base64.StdEncoding.EncodeToString(buf.Bytes()),
-	}, meta, nil
+	}
+	if annotate {
+		res.Annotated = true
+		res.Snapshot = snapID
+		res.AnnotatedCount = len(legend)
+		res.Elements = legend
+	}
+	return res, meta, nil
 }
 
 func resizeBilinear(src image.Image, srcRect image.Rectangle, dstW, dstH int) *image.RGBA {

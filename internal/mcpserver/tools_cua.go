@@ -121,8 +121,13 @@ func (s *Server) registerCUATools() {
 
 	s.addTool(ToolDef{
 		Name:        "ui_inspect",
-		Description: "Inspect a macOS window's pruned Accessibility semantic UI tree (buttons, inputs, menus, text, bounds, actions) and assign short handles (e1, e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields.",
+		Description: "Inspect a macOS window's pruned Accessibility semantic UI tree (or scope='menubar' / scope='dock' for system status items and Dock icons) and assign short handles (e1, e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields.",
 		InputSchema: objectSchema(map[string]JSONSchema{
+			"scope": {
+				Type:        "string",
+				Description: "Inspection target: 'window' (default), 'menubar' (macOS status bar extras), or 'dock' (macOS Dock icons).",
+				Enum:        []string{"window", "menubar", "dock"},
+			},
 			"window_id": {
 				Type:        "integer",
 				Description: "Target window_id from ui_list_windows.",
@@ -161,7 +166,7 @@ func (s *Server) registerCUATools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_screenshot",
-		Description: "Silently capture a background macOS window screenshot (without stealing focus) or main screen, returning an image content block plus exact logical bounds and scale_x/scale_y for zero-drift coordinate mapping (supports coord_space='image' in ui_act).",
+		Description: "Silently capture a fast background macOS window screenshot via ScreenCaptureKit (with screencapture fallback) without stealing focus, returning an image content block plus exact logical bounds and scale_x/scale_y (supports coord_space='image' in ui_act). Set annotate=true to overlay Set-of-Marks numbered bounding boxes (e1, e2, ...) directly onto the image with live clickable handles.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"window_id": {
 				Type:        "integer",
@@ -174,6 +179,18 @@ func (s *Server) registerCUATools() {
 			"full_screen": {
 				Type:        "boolean",
 				Description: "Capture the main display instead of a single window (disabled when --allow-app restricts apps).",
+			},
+			"annotate": {
+				Type:        "boolean",
+				Description: "Overlay color-coded Set-of-Marks bounding boxes and ref badges (e1, e2, ...) directly onto the screenshot and return a compact element legend.",
+			},
+			"interactive_only": {
+				Type:        "boolean",
+				Description: "When annotate=true, annotate only interactive controls (default true).",
+			},
+			"query": {
+				Type:        "string",
+				Description: "When annotate=true, optionally filter overlaid elements by substring.",
 			},
 			"region": {
 				Type:        "object",
@@ -200,16 +217,16 @@ func (s *Server) registerCUATools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_act",
-		Description: "Perform a desktop UI action on macOS. Prefer Accessibility actions ('press', 'set_value', 'menu', 'focus') using ref handles from ui_inspect (works in background without moving the mouse). Fall back to coordinate actions ('click', 'double_click', 'right_click', 'drag', 'scroll', 'type', 'hotkey', 'wait') with coord_space='window'|'image'|'screen'. Supports screenshot_after/inspect_after to verify in one call.",
+		Description: "Perform a desktop UI action on macOS. Prefer Accessibility actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles or window_id (works in background without moving the mouse). Also supports 'open_app'/'quit_app' and coordinate actions ('click', 'double_click', 'right_click', 'drag', 'scroll', 'type', 'hotkey', 'wait') with coord_space='window'|'image'|'screen'. Supports screenshot_after/inspect_after to verify in one call.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
 				Description: "Action to perform.",
-				Enum:        []string{"press", "set_value", "focus", "activate", "raise", "menu", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "hotkey", "wait"},
+				Enum:        []string{"press", "set_value", "focus", "activate", "raise", "menu", "move_window", "resize_window", "minimize_window", "unminimize_window", "close_window", "open_app", "quit_app", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "hotkey", "wait"},
 			},
 			"ref": {
 				Type:        "string",
-				Description: "Element handle from ui_inspect (e.g. 'e12') for press, set_value, focus, click, scroll, or type.",
+				Description: "Element handle from ui_inspect or ui_screenshot(annotate=true) (e.g. 'e12') for press, set_value, focus, click, scroll, or type.",
 			},
 			"window_id": {
 				Type:        "integer",
@@ -226,12 +243,14 @@ func (s *Server) registerCUATools() {
 			},
 			"x": {
 				Type:        "number",
-				Description: "X coordinate in coord_space.",
+				Description: "X coordinate in coord_space (or target screen X for move_window/resize_window).",
 			},
 			"y": {
 				Type:        "number",
-				Description: "Y coordinate in coord_space.",
+				Description: "Y coordinate in coord_space (or target screen Y for move_window/resize_window).",
 			},
+			"width":  {Type: "number", Description: "Target window width in logical points for resize_window."},
+			"height": {Type: "number", Description: "Target window height in logical points for resize_window."},
 			"from_x": {Type: "number", Description: "Drag start X in coord_space."},
 			"from_y": {Type: "number", Description: "Drag start Y in coord_space."},
 			"to_x":   {Type: "number", Description: "Drag end X in coord_space."},
@@ -425,6 +444,43 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", err
 	}
+	scope, _ := args["scope"].(string)
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	if scope == "dock" || scope == "menubar" {
+		respRaw, err := s.cua.Call(ctx, "inspect", args)
+		if err != nil {
+			return "", err
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(respRaw, &obj); err != nil {
+			return string(respRaw), nil
+		}
+		if len(s.allowedApps) > 0 {
+			if rawNodes, ok := obj["nodes"].([]any); ok {
+				filtered := make([]any, 0, len(rawNodes))
+				for _, rn := range rawNodes {
+					nm, ok := rn.(map[string]any)
+					if !ok {
+						continue
+					}
+					appName, _ := nm["app"].(string)
+					title, _ := nm["title"].(string)
+					bid, _ := nm["bundle_id"].(string)
+					if scope == "dock" {
+						if s.isAppAllowed(title, title, bid) || s.isAppAllowed("Dock", "Dock", "com.apple.dock") {
+							filtered = append(filtered, nm)
+						}
+					} else if s.isAppAllowed(appName, appName, bid) {
+						filtered = append(filtered, nm)
+					}
+				}
+				obj["nodes"] = filtered
+				obj["node_count"] = len(filtered)
+			}
+		}
+		return marshalToolJSON(obj)
+	}
+
 	wid := jsonInt(args["window_id"])
 	pid := jsonInt(args["pid"])
 	app, _ := args["app"].(string)
@@ -516,7 +572,18 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 	coordSpace, _ := args["coord_space"].(string)
 
 	// Enforce app allowlist & sensitive-app blocklist before executing actions.
-	if action != "wait" || strings.TrimSpace(fmt.Sprint(args["wait_for_query"])) != "" && args["wait_for_query"] != nil {
+	if action == "open_app" || action == "quit_app" {
+		trimmedApp := strings.TrimSpace(app)
+		if trimmedApp == "" {
+			return toolOutput{}, fmt.Errorf("%s requires 'app'", action)
+		}
+		if isBlockedCUAApp(trimmedApp, trimmedApp) {
+			return toolOutput{}, fmt.Errorf("access to sensitive system application %q is blocked", trimmedApp)
+		}
+		if !s.isAppAllowed(trimmedApp, trimmedApp, trimmedApp) {
+			return toolOutput{}, fmt.Errorf("application %q is not permitted by --allow-app (%s)", trimmedApp, strings.Join(s.allowedApps, ", "))
+		}
+	} else if action != "wait" || (strings.TrimSpace(fmt.Sprint(args["wait_for_query"])) != "" && args["wait_for_query"] != nil) {
 		if strings.TrimSpace(ref) == "" && strings.ToLower(coordSpace) != "image" {
 			if strings.ToLower(coordSpace) == "screen" && len(s.allowedApps) > 0 && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" {
 				return toolOutput{}, errors.New("global coord_space='screen' without window_id/app is disallowed when --allow-app is configured")
@@ -526,7 +593,9 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 				if err != nil {
 					return toolOutput{}, err
 				}
-				if target != nil && wid == 0 && (action == "activate" || action == "raise" || action == "menu" || strings.ToLower(coordSpace) != "screen") {
+				if target != nil && wid == 0 && (action == "activate" || action == "raise" || action == "menu" ||
+					action == "move_window" || action == "resize_window" || action == "minimize_window" ||
+					action == "unminimize_window" || action == "close_window" || strings.ToLower(coordSpace) != "screen") {
 					args["window_id"] = target.WindowID
 				}
 			}

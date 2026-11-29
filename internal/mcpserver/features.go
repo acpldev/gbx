@@ -374,13 +374,23 @@ func outputSchemaFor(name string) *JSONSchema {
 		}, "snapshot", "node_count", "truncated", "nodes")
 	case "ui_screenshot":
 		schema = schemaObj(map[string]JSONSchema{
-			"full_screen":  schemaBool,
-			"image_width":  schemaInt,
-			"image_height": schemaInt,
-			"scale_x":      {Type: "number"},
-			"scale_y":      {Type: "number"},
-			"mime_type":    schemaStr,
-			"bytes":        schemaInt,
+			"full_screen":     schemaBool,
+			"capture_engine":  schemaStr,
+			"image_width":     schemaInt,
+			"image_height":    schemaInt,
+			"scale_x":         {Type: "number"},
+			"scale_y":         {Type: "number"},
+			"mime_type":       schemaStr,
+			"bytes":           schemaInt,
+			"annotated":       schemaBool,
+			"snapshot":        schemaInt,
+			"annotated_count": schemaInt,
+			"elements": schemaArr(schemaObj(map[string]JSONSchema{
+				"ref":   schemaStr,
+				"role":  schemaStr,
+				"label": schemaStr,
+				"box":   schemaArr(JSONSchema{Type: "number"}),
+			})),
 		}, "image_width", "image_height", "scale_x", "scale_y", "mime_type")
 	case "mobile_list_devices":
 		schema = schemaObj(map[string]JSONSchema{
@@ -432,17 +442,26 @@ func outputSchemaFor(name string) *JSONSchema {
 		}, "snapshot", "device_id", "platform", "backend", "node_count", "truncated", "nodes")
 	case "mobile_screenshot":
 		schema = schemaObj(map[string]JSONSchema{
-			"device_id":     schemaStr,
-			"platform":      schemaStr,
-			"backend":       schemaStr,
-			"device_width":  schemaInt,
-			"device_height": schemaInt,
-			"image_width":   schemaInt,
-			"image_height":  schemaInt,
-			"scale_x":       {Type: "number"},
-			"scale_y":       {Type: "number"},
-			"mime_type":     schemaStr,
-			"bytes":         schemaInt,
+			"device_id":       schemaStr,
+			"platform":        schemaStr,
+			"backend":         schemaStr,
+			"device_width":    schemaInt,
+			"device_height":   schemaInt,
+			"image_width":     schemaInt,
+			"image_height":    schemaInt,
+			"scale_x":         {Type: "number"},
+			"scale_y":         {Type: "number"},
+			"mime_type":       schemaStr,
+			"bytes":           schemaInt,
+			"annotated":       schemaBool,
+			"snapshot":        schemaInt,
+			"annotated_count": schemaInt,
+			"elements": schemaArr(schemaObj(map[string]JSONSchema{
+				"ref":   schemaStr,
+				"role":  schemaStr,
+				"label": schemaStr,
+				"box":   schemaArr(JSONSchema{Type: "number"}),
+			})),
 		}, "device_id", "platform", "backend", "device_width", "device_height", "image_width", "image_height", "scale_x", "scale_y", "mime_type")
 	default:
 		return nil

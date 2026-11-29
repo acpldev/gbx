@@ -63,7 +63,7 @@ func (s *Server) registerMobileTools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "mobile_screenshot",
-		Description: "Silently capture a background screenshot from an Android (adb screencap) or iOS (simctl / devicectl / WDA / iPhone Mirroring) device without stealing macOS focus. Returns an image content block plus exact device_width/device_height and scale_x/scale_y for zero-drift coord_space='image' actions in mobile_act.",
+		Description: "Silently capture a background screenshot from an Android (adb screencap) or iOS (simctl / devicectl / WDA / iPhone Mirroring) device without stealing macOS focus. Returns an image content block plus exact device_width/device_height and scale_x/scale_y for zero-drift coord_space='image' actions in mobile_act. Set annotate=true to overlay Set-of-Marks numbered bounding boxes (e1, e2, ...) with live tappable handles directly onto the screenshot.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"device_id": {
 				Type:        "string",
@@ -73,6 +73,18 @@ func (s *Server) registerMobileTools() {
 				Type:        "string",
 				Description: "Optional platform disambiguator: 'android' or 'ios'.",
 				Enum:        []string{"android", "ios"},
+			},
+			"annotate": {
+				Type:        "boolean",
+				Description: "Overlay color-coded Set-of-Marks bounding boxes and ref badges (e1, e2, ...) onto the mobile screenshot and return a compact element legend.",
+			},
+			"interactive_only": {
+				Type:        "boolean",
+				Description: "When annotate=true, annotate only interactive controls (default true).",
+			},
+			"query": {
+				Type:        "string",
+				Description: "When annotate=true, optionally filter overlaid elements by substring.",
 			},
 			"max_dim": {
 				Type:        "integer",
