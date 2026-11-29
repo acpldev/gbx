@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	acp "github.com/coder/acp-go-sdk"
 	"github.com/google/uuid"
 	"github.com/grokbuildx/gbx/internal/config"
 	"github.com/grokbuildx/gbx/internal/groklaunch"
@@ -81,6 +82,11 @@ type Config struct {
 	LatestVersion func() (string, error)
 	// Shell turns on the web terminal (gbx serve --shell).
 	Shell bool
+	// ComputerUse auto-injects gbx's built-in macOS desktop computer-use MCP server
+	// into Grok Build ACP sessions (gbx serve --computer-use).
+	ComputerUse bool
+	// AllowedApps restricts auto-injected ComputerUse to specific app names or bundle IDs.
+	AllowedApps []string
 	// LockWorkspaces keeps the page from adding folders (--lock-workspaces).
 	LockWorkspaces bool
 	// BasePath mounts the page and the API under a URL prefix such as /chat
@@ -137,6 +143,8 @@ type Server struct {
 	presence *presenceTracker
 
 	selfBinary    string
+	computerUse   bool
+	allowedApps   []string
 	latestVersion func() (string, error)
 	update        updateCache
 	logins        loginRegistry
@@ -273,6 +281,8 @@ func New(cfg Config) (*Server, error) {
 		subscribers:      make(map[string][]chan struct{}),
 		presence:         newPresenceTracker(cfg.AutoExitGrace, cfg.PresenceHeartbeat, cfg.OnAutoExit),
 		selfBinary:       cfg.SelfBinary,
+		computerUse:      cfg.ComputerUse,
+		allowedApps:      append([]string(nil), cfg.AllowedApps...),
 		latestVersion:    cfg.LatestVersion,
 		logins:           loginRegistry{logins: map[string]*oauthLogin{}},
 		schedules:        newScheduler(schedulePath(root)),
@@ -1163,6 +1173,35 @@ func (s *Server) startTurn(session *Session, text string, attachments []Attachme
 	return s.startMessageTurn(context.Background(), session, text, attachments, false)
 }
 
+func (s *Server) sessionMCPServers() []acp.McpServer {
+	if !s.computerUse {
+		return nil
+	}
+	bin := strings.TrimSpace(s.selfBinary)
+	if bin == "" {
+		if exe, err := os.Executable(); err == nil {
+			bin = strings.TrimSpace(exe)
+		}
+	}
+	if bin == "" {
+		return nil
+	}
+	args := []string{"mcp-server", "--computer-use-only", "--lock-workspaces"}
+	for _, app := range s.allowedApps {
+		if trimmed := strings.TrimSpace(app); trimmed != "" {
+			args = append(args, "--allow-app", trimmed)
+		}
+	}
+	return []acp.McpServer{{
+		Stdio: &acp.McpServerStdio{
+			Name:    "gbx-computer-use",
+			Command: bin,
+			Args:    args,
+			Env:     []acp.EnvVariable{},
+		},
+	}}
+}
+
 func (s *Server) startMessageTurn(ctx context.Context, session *Session, text string, attachments []Attachment, now bool) (*TurnHandle, error) {
 	meta := session.Meta()
 	spec := LaunchSpec{
@@ -1173,6 +1212,7 @@ func (s *Server) startMessageTurn(ctx context.Context, session *Session, text st
 		Workspace:    meta.Workspace,
 		Resume:       meta.AgentSessionID,
 		Sandbox:      sessionSandbox(meta),
+		MCPServers:   s.sessionMCPServers(),
 		Prompt:       text,
 		// An empty mode follows the server default.
 		PermissionMode: firstNonEmpty(meta.PermissionMode, s.defaultPermissionMode()),
@@ -1312,6 +1352,21 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	}
 	if init.MCPServers == nil {
 		init.MCPServers = []MCPServer{}
+	}
+	if s.computerUse {
+		hasCUA := false
+		for _, srv := range init.MCPServers {
+			if srv.Name == "gbx-computer-use" {
+				hasCUA = true
+				break
+			}
+		}
+		if !hasCUA {
+			init.MCPServers = append(init.MCPServers, MCPServer{
+				Name:   "gbx-computer-use",
+				Status: "configured",
+			})
+		}
 	}
 	defaultProvider := s.effectiveDefaultProvider()
 	defaultModel := strings.TrimSpace(s.defaults.Model)

@@ -32,11 +32,19 @@ const (
 )
 
 func (s *Server) registerTools() {
+	if s.cfg.ComputerUseOnly {
+		s.registerCUATools()
+		s.registerBatchTool()
+		return
+	}
 	s.registerFSTools()
 	s.registerGitTools()
 	if !s.cfg.DisableExec {
 		s.registerWorktreeTools()
 		s.registerExecTools()
+	}
+	if s.cfg.EnableComputerUse {
+		s.registerCUATools()
 	}
 	s.registerBatchTool()
 }
@@ -823,7 +831,7 @@ func (s *Server) toolSearchCode(ctx context.Context, raw json.RawMessage) (strin
 			return "", err
 		}
 		qLower := strings.ToLower(query)
-		var matched []string
+		matched := []string{}
 		for _, f := range files {
 			fLower := strings.ToLower(f)
 			base := path.Base(fLower)

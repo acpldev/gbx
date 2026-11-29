@@ -12,14 +12,18 @@ import (
 )
 
 type mcpServerOptions struct {
-	workspaces     []string
-	workspaceRoots []string
-	lockWorkspaces bool
-	noExec         bool
-	batchOnly      bool
-	worktreeDir    string
-	configPath     string
-	save           bool
+	workspaces        []string
+	workspaceRoots    []string
+	lockWorkspaces    bool
+	noExec            bool
+	batchOnly         bool
+	noFileTools       bool
+	enableComputerUse bool
+	computerUseOnly   bool
+	allowedApps       []string
+	worktreeDir       string
+	configPath        string
+	save              bool
 }
 
 func newMCPServerCommand() *cobra.Command {
@@ -52,10 +56,15 @@ Workspace discovery & persistence:
 			_ = os.Unsetenv("GBX_SERVE_INSTANCE_ID")
 
 			if opts.save {
-				if len(opts.workspaces) == 0 && len(opts.workspaceRoots) == 0 && !opts.batchOnly {
+				batchChanged := cmd.Flags().Changed("batch-only")
+				noFileChanged := cmd.Flags().Changed("no-file-tools")
+				cuaChanged := cmd.Flags().Changed("enable-computer-use")
+				cuaOnlyChanged := cmd.Flags().Changed("computer-use-only")
+				allowAppsChanged := cmd.Flags().Changed("allow-app")
+				if len(opts.workspaces) == 0 && len(opts.workspaceRoots) == 0 && !batchChanged && !noFileChanged && !cuaChanged && !cuaOnlyChanged && !allowAppsChanged {
 					return fmt.Errorf("%s", locale.T(
-						"--save 需要配合 --workspace、--workspace-root 或 --batch-only",
-						"--save requires --workspace, --workspace-root, or --batch-only",
+						"--save 需要配合 --workspace、--workspace-root、--batch-only、--no-file-tools、--enable-computer-use、--computer-use-only 或 --allow-app",
+						"--save requires --workspace, --workspace-root, --batch-only, --no-file-tools, --enable-computer-use, --computer-use-only, or --allow-app",
 					))
 				}
 				if len(opts.workspaces) > 0 || len(opts.workspaceRoots) > 0 {
@@ -67,31 +76,59 @@ Workspace discovery & persistence:
 						return err
 					}
 				}
-				savedPath, savedCfg, err := mcpserver.SavePersistedConfig(opts.configPath, mcpserver.PersistedConfig{
-					Workspaces:     opts.workspaces,
-					WorkspaceRoots: opts.workspaceRoots,
-					BatchOnly:      opts.batchOnly,
-				}, true)
+				existing, _ := mcpserver.LoadPersistedConfig(opts.configPath)
+				nextCfg := mcpserver.PersistedConfig{
+					Workspaces:      append(existing.Workspaces, opts.workspaces...),
+					WorkspaceRoots:  append(existing.WorkspaceRoots, opts.workspaceRoots...),
+					BatchOnly:       existing.BatchOnly,
+					NoFileTools:     existing.NoFileTools,
+					ComputerUse:     existing.ComputerUse,
+					ComputerUseOnly: existing.ComputerUseOnly,
+					AllowedApps:     existing.AllowedApps,
+				}
+				if batchChanged {
+					nextCfg.BatchOnly = opts.batchOnly
+				}
+				if noFileChanged {
+					nextCfg.NoFileTools = opts.noFileTools
+				}
+				if cuaChanged {
+					nextCfg.ComputerUse = opts.enableComputerUse
+				}
+				if cuaOnlyChanged {
+					nextCfg.ComputerUseOnly = opts.computerUseOnly
+					if opts.computerUseOnly {
+						nextCfg.ComputerUse = true
+					}
+				}
+				if allowAppsChanged {
+					nextCfg.AllowedApps = opts.allowedApps
+				}
+				savedPath, savedCfg, err := mcpserver.SavePersistedConfig(opts.configPath, nextCfg, false)
 				if err != nil {
 					return err
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "%s\n", locale.T(
-					fmt.Sprintf("已保存 MCP 默认配置至 %s（workspaces: %d, workspace_roots: %d, batch_only: %v）", savedPath, len(savedCfg.Workspaces), len(savedCfg.WorkspaceRoots), savedCfg.BatchOnly),
-					fmt.Sprintf("Saved MCP defaults to %s (workspaces: %d, workspace_roots: %d, batch_only: %v)", savedPath, len(savedCfg.Workspaces), len(savedCfg.WorkspaceRoots), savedCfg.BatchOnly),
+					fmt.Sprintf("已保存 MCP 默认配置至 %s（workspaces: %d, workspace_roots: %d, batch_only: %v, no_file_tools: %v, computer_use: %v, computer_use_only: %v, allowed_apps: %d）", savedPath, len(savedCfg.Workspaces), len(savedCfg.WorkspaceRoots), savedCfg.BatchOnly, savedCfg.NoFileTools, savedCfg.ComputerUse, savedCfg.ComputerUseOnly, len(savedCfg.AllowedApps)),
+					fmt.Sprintf("Saved MCP defaults to %s (workspaces: %d, workspace_roots: %d, batch_only: %v, no_file_tools: %v, computer_use: %v, computer_use_only: %v, allowed_apps: %d)", savedPath, len(savedCfg.Workspaces), len(savedCfg.WorkspaceRoots), savedCfg.BatchOnly, savedCfg.NoFileTools, savedCfg.ComputerUse, savedCfg.ComputerUseOnly, len(savedCfg.AllowedApps)),
 				))
 				return nil
 			}
 
 			srv, err := mcpserver.New(mcpserver.Config{
-				Workspaces:     opts.workspaces,
-				WorkspaceRoots: opts.workspaceRoots,
-				LockWorkspaces: opts.lockWorkspaces,
-				DisableExec:    opts.noExec,
-				BatchOnly:      opts.batchOnly,
-				WorktreeDir:    opts.worktreeDir,
-				ConfigPath:     opts.configPath,
-				Version:        Version,
-				LogOut:         cmd.ErrOrStderr(),
+				Workspaces:        opts.workspaces,
+				WorkspaceRoots:    opts.workspaceRoots,
+				LockWorkspaces:    opts.lockWorkspaces,
+				DisableExec:       opts.noExec,
+				BatchOnly:         opts.batchOnly,
+				NoFileTools:       opts.noFileTools,
+				EnableComputerUse: opts.enableComputerUse || opts.computerUseOnly,
+				ComputerUseOnly:   opts.computerUseOnly,
+				AllowedApps:       opts.allowedApps,
+				WorktreeDir:       opts.worktreeDir,
+				ConfigPath:        opts.configPath,
+				Version:           Version,
+				LogOut:            cmd.ErrOrStderr(),
 			})
 			if err != nil {
 				return err
@@ -111,7 +148,11 @@ Workspace discovery & persistence:
 	flags.StringArrayVar(&opts.workspaceRoots, "workspace-root", nil, locale.T("将该目录下的直接子仓库及二级分组 Git 仓库作为项目开放（可重复指定）", "Expose direct repositories and 2-level nested Git repos under this directory (repeatable)"))
 	flags.BoolVar(&opts.lockWorkspaces, "lock-workspaces", false, locale.T("锁定工作区列表（仅使用本次命令行目录，忽略 ~/.gbx/mcp.json、roots/list 与 workspace_add）", "Serve only CLI --workspace / --workspace-root folders; ignore ~/.gbx/mcp.json, roots/list, and workspace_add"))
 	flags.BoolVar(&opts.noExec, "no-exec", false, locale.T("禁用 run_command 与 worktree 创建/合并工具（仅开放文件读写、搜索与基础 Git）", "Disable run_command and worktree tools (expose file, search, and basic Git tools only)"))
-	flags.BoolVar(&opts.batchOnly, "batch-only", false, locale.T("仅向宿主暴露 run_batch 单一工具，强制将多步操作合并为单次授权", "Advertise only run_batch in tools/list so hosts with per-call prompts approve once per multi-step batch"))
+	flags.BoolVar(&opts.batchOnly, "batch-only", false, locale.T("隐藏会修改文件或执行命令的单个工具（只保留只读工具、read_batch 与 run_batch），使每轮修改合并为一次授权", "Hide individual mutating tools (keep read-only tools, read_batch, and run_batch) so each round of edits needs one approval"))
+	flags.BoolVar(&opts.noFileTools, "no-file-tools", false, locale.T("禁用 edit_file 与 write_file（保留只读文件/搜索/Git/Worktree 与宿主命令执行），适合 Gemini App 等原生可免弹窗改文件的客户端", "Disable edit_file and write_file (keep read-only file/search/Git/worktree and command tools), ideal for hosts with native file editing such as Gemini App"))
+	flags.BoolVar(&opts.enableComputerUse, "enable-computer-use", false, locale.T("启用开源桌面与移动端控制工具（macOS ui_* + Android/iOS mobile_*，默认关闭，适合 Grok Build / Gemini CLI / Claude Desktop 等非沙盒 MCP 宿主）", "Enable open-source desktop & mobile computer-use tools (macOS ui_* + Android/iOS mobile_*; off by default; intended for non-sandboxed MCP hosts such as Grok Build, Gemini CLI, or Claude Desktop)"))
+	flags.BoolVar(&opts.computerUseOnly, "computer-use-only", false, locale.T("仅暴露桌面与移动端控制工具（ui_*、mobile_* 与对应批处理，省略文件/Git/命令工具且无需工作区），适合已有原生编码工具的宿主（如 Grok Build / Claude Code / Gemini CLI）", "Expose only desktop & mobile computer-use tools (ui_*, mobile_*, and read_batch/run_batch; omits file/Git/exec tools and needs no workspace), ideal for agents with built-in coding tools (Grok Build, Claude Code, Gemini CLI)"))
+	flags.StringArrayVar(&opts.allowedApps, "allow-app", nil, locale.T("限定 Computer Use 允许操作的应用名称或 Bundle ID（可重复指定，留空则允许除系统安全弹窗外的常规应用）", "Restrict Computer Use to specific app names or bundle IDs (repeatable; empty allows non-sensitive apps)"))
 	flags.StringVar(&opts.worktreeDir, "worktree-dir", "", locale.T("隔离 Git Worktree 的存放根目录（默认 ~/.gbx/serve）", "Base directory for managed Git worktrees (default: ~/.gbx/serve)"))
 	flags.StringVar(&opts.configPath, "config", "", locale.T("MCP 工作区配置文件路径（默认 ~/.gbx/mcp.json）", "Path to MCP workspace config file (default: ~/.gbx/mcp.json)"))
 	flags.BoolVar(&opts.save, "save", false, locale.T("将本次指定的 --workspace / --workspace-root 保存到 ~/.gbx/mcp.json 后退出", "Save --workspace / --workspace-root to ~/.gbx/mcp.json and exit"))

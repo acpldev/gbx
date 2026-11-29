@@ -46,6 +46,9 @@ type serveOptions struct {
 	noOpen         bool
 	shell          bool
 	noShell        bool
+	computerUse    bool
+	noComputerUse  bool
+	allowedApps    []string
 	lockWorkspaces bool
 	socket         string
 	basePath       string
@@ -78,6 +81,9 @@ func addServeFlags(cmd *cobra.Command, opts *serveOptions, defaultOpen, allowAut
 	flags.StringVar(&opts.effort, "effort", "", locale.T("新会话默认推理强度（low, medium, high, xhigh, max）", "Effort new conversations start with (low, medium, high, xhigh, max)"))
 	flags.BoolVar(&opts.shell, "shell", true, locale.T("在页面提供项目目录终端", "Offer a terminal (a shell in the project folder) in the page"))
 	flags.BoolVar(&opts.noShell, "no-shell", false, locale.T("禁用页面终端（覆盖 --shell）", "Do not offer a terminal in the page; overrides --shell"))
+	flags.BoolVar(&opts.computerUse, "computer-use", true, locale.T("默认自动向 Grok Build 会话注入 gbx 内置开源 Computer Use（支持 macOS 桌面与 Android/iOS 移动设备，零配置即用；使用 --no-computer-use 可关闭）", "Automatically inject gbx's built-in open-source Computer Use (macOS desktop + Android/iOS mobile) into Grok Build sessions by default (use --no-computer-use to disable)"))
+	flags.BoolVar(&opts.noComputerUse, "no-computer-use", false, locale.T("禁用自动注入 Computer Use（覆盖 --computer-use）", "Do not auto-inject Computer Use into Grok Build sessions; overrides --computer-use"))
+	flags.StringArrayVar(&opts.allowedApps, "allow-app", nil, locale.T("限定 Computer Use 允许操作的 macOS 应用名称或 Bundle ID（可重复指定）", "Restrict Computer Use desktop control to specific macOS app names or bundle IDs (repeatable)"))
 	flags.BoolVar(&opts.lockWorkspaces, "lock-workspaces", false, locale.T("锁定项目列表，禁止从页面添加目录", "Serve only --workspace / --workspace-root folders; disallow adding others from the page"))
 	flags.StringVar(&opts.socket, "socket", "", locale.T("改为监听本机 Unix socket（不带路径时使用 ~/.gbx/serve/gbx.sock）", "Listen on a local Unix socket instead of TCP (no value: ~/.gbx/serve/gbx.sock)"))
 	flags.StringVar(&opts.sandbox, "sandbox", "", locale.T("新对话的操作系统沙盒：workspace 或 off（默认使用网页保存的设置，否则 workspace；已有对话保持原模式）", "OS sandbox for new conversations: workspace or off (default: saved web setting, otherwise workspace; existing conversations keep their mode)"))
@@ -331,6 +337,8 @@ func runServeServer(cmd *cobra.Command, opts *serveOptions, args []string, mode 
 		SelfBinary:      selfBinary(),
 		LatestVersion:   selfupdate.FetchLatestReleaseVersion,
 		Shell:           opts.shell && !opts.noShell,
+		ComputerUse:     opts.computerUse && !opts.noComputerUse && !computerUseDisabledByEnv(),
+		AllowedApps:     opts.allowedApps,
 		LockWorkspaces:  opts.lockWorkspaces,
 		BasePath:        opts.basePath,
 		Sandbox:         opts.sandbox,
@@ -546,6 +554,14 @@ func runServeStart(cmd *cobra.Command, opts *serveOptions, args []string) error 
 	}
 	if !opts.shell || opts.noShell {
 		daemonArgs = append(daemonArgs, "--no-shell")
+	}
+	if !opts.computerUse || opts.noComputerUse {
+		daemonArgs = append(daemonArgs, "--no-computer-use")
+	}
+	for _, app := range opts.allowedApps {
+		if trimmed := strings.TrimSpace(app); trimmed != "" {
+			daemonArgs = append(daemonArgs, "--allow-app", trimmed)
+		}
 	}
 	if opts.lockWorkspaces {
 		daemonArgs = append(daemonArgs, "--lock-workspaces")

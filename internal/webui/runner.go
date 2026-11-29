@@ -50,6 +50,9 @@ type LaunchSpec struct {
 	// Sandbox is independent of tool approval and remains fixed across resumes.
 	Sandbox        string
 	sandboxProfile string
+	// MCPServers are session-scoped MCP servers injected into Grok Build via ACP
+	// (such as gbx's built-in computer-use server when `gbx serve --computer-use` is enabled).
+	MCPServers []acp.McpServer
 	// Attachments are files sent with the prompt.
 	Attachments []LaunchAttachment
 	// attachmentViews is what the stored user message shows of them.
@@ -986,6 +989,11 @@ func (t *Timeline) pump(
 		mode := effectivePermissionMode(spec.PermissionMode)
 		sessionMeta := sessionMetaForMode(mode)
 
+		mcpServers := spec.MCPServers
+		if mcpServers == nil {
+			mcpServers = []acp.McpServer{}
+		}
+
 		var sessionID acp.SessionId
 		var configOptions []acp.SessionConfigOption
 		resumed := strings.TrimSpace(spec.Resume) != ""
@@ -998,7 +1006,7 @@ func (t *Timeline) pump(
 			loaded, err := conn.LoadSession(setupCtx, acp.LoadSessionRequest{
 				SessionId:  sessionID,
 				Cwd:        spec.Workspace,
-				McpServers: []acp.McpServer{},
+				McpServers: mcpServers,
 				Meta:       sessionMeta,
 			})
 			client.setLoading(false)
@@ -1009,7 +1017,7 @@ func (t *Timeline) pump(
 		} else {
 			created, err := conn.NewSession(setupCtx, acp.NewSessionRequest{
 				Cwd:        spec.Workspace,
-				McpServers: []acp.McpServer{},
+				McpServers: mcpServers,
 				Meta:       sessionMeta,
 			})
 			if err != nil {
@@ -1425,15 +1433,19 @@ func fetchSessionMCPServers(ctx context.Context, conn *acp.ClientSideConnection,
 }
 
 func parseACPMCPList(raw []byte) []MCPServer {
-	var envelope struct {
-		Servers []struct {
-			Name    string `json:"name"`
+	type serverEntry struct {
+		Name    string `json:"name"`
+		Status  string `json:"status"`
+		Session *struct {
+			Enabled bool   `json:"enabled"`
 			Status  string `json:"status"`
-			Session *struct {
-				Enabled bool   `json:"enabled"`
-				Status  string `json:"status"`
-			} `json:"session"`
-		} `json:"servers"`
+		} `json:"session"`
+	}
+	var envelope struct {
+		Servers []serverEntry `json:"servers"`
+		Result  *struct {
+			Servers []serverEntry `json:"servers"`
+		} `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		var flat []struct {
@@ -1460,9 +1472,13 @@ func parseACPMCPList(raw []byte) []MCPServer {
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 		return out
 	}
-	out := make([]MCPServer, 0, len(envelope.Servers))
-	seen := make(map[string]bool, len(envelope.Servers))
-	for _, srv := range envelope.Servers {
+	servers := envelope.Servers
+	if len(servers) == 0 && envelope.Result != nil {
+		servers = envelope.Result.Servers
+	}
+	out := make([]MCPServer, 0, len(servers))
+	seen := make(map[string]bool, len(servers))
+	for _, srv := range servers {
 		name := strings.TrimSpace(srv.Name)
 		if name == "" || seen[name] {
 			continue

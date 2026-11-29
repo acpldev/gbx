@@ -29,9 +29,13 @@ var (
 // PersistedConfig is stored at ~/.gbx/mcp.json so zero-argument `gbx mcp-server`
 // works across MCP clients that do not implement roots/list.
 type PersistedConfig struct {
-	Workspaces     []string `json:"workspaces,omitempty"`
-	WorkspaceRoots []string `json:"workspace_roots,omitempty"`
-	BatchOnly      bool     `json:"batch_only,omitempty"`
+	Workspaces      []string `json:"workspaces,omitempty"`
+	WorkspaceRoots  []string `json:"workspace_roots,omitempty"`
+	BatchOnly       bool     `json:"batch_only,omitempty"`
+	NoFileTools     bool     `json:"no_file_tools,omitempty"`
+	ComputerUse     bool     `json:"computer_use,omitempty"`
+	ComputerUseOnly bool     `json:"computer_use_only,omitempty"`
+	AllowedApps     []string `json:"allowed_apps,omitempty"`
 }
 
 // LoadPersistedConfig reads ~/.gbx/mcp.json (or custom path if non-empty).
@@ -76,12 +80,27 @@ func SavePersistedConfig(configPath string, incoming PersistedConfig, merge bool
 		merged.Workspaces = append(merged.Workspaces, existing.Workspaces...)
 		merged.WorkspaceRoots = append(merged.WorkspaceRoots, existing.WorkspaceRoots...)
 		merged.BatchOnly = existing.BatchOnly
+		merged.NoFileTools = existing.NoFileTools
+		merged.ComputerUse = existing.ComputerUse
+		merged.ComputerUseOnly = existing.ComputerUseOnly
+		merged.AllowedApps = append(merged.AllowedApps, existing.AllowedApps...)
 	}
 	if incoming.BatchOnly {
 		merged.BatchOnly = true
 	}
+	if incoming.NoFileTools {
+		merged.NoFileTools = true
+	}
+	if incoming.ComputerUse {
+		merged.ComputerUse = true
+	}
+	if incoming.ComputerUseOnly {
+		merged.ComputerUseOnly = true
+		merged.ComputerUse = true
+	}
 	merged.Workspaces = dedupeCleanPaths(append(merged.Workspaces, incoming.Workspaces...))
 	merged.WorkspaceRoots = dedupeCleanPaths(append(merged.WorkspaceRoots, incoming.WorkspaceRoots...))
+	merged.AllowedApps = cleanAllowedApps(append(merged.AllowedApps, incoming.AllowedApps...))
 
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
 		return configPath, merged, err
@@ -279,7 +298,7 @@ func newWorkspaceManager(cfg Config) (*workspaceManager, error) {
 		}
 	}
 
-	if cfg.LockWorkspaces && len(wm.fixed) == 0 && len(wm.roots) == 0 {
+	if cfg.LockWorkspaces && !cfg.ComputerUseOnly && len(wm.fixed) == 0 && len(wm.roots) == 0 {
 		return nil, errors.New("--lock-workspaces requires at least one --workspace or --workspace-root")
 	}
 	return wm, nil
@@ -399,7 +418,13 @@ func (wm *workspaceManager) RemoveDynamic(targetPath string) (bool, error) {
 
 	// Also remove from persisted ~/.gbx/mcp.json if present.
 	if cfg, loadErr := LoadPersistedConfig(wm.configPath); loadErr == nil && (len(cfg.Workspaces) > 0 || len(cfg.WorkspaceRoots) > 0) {
-		var next PersistedConfig
+		next := PersistedConfig{
+			BatchOnly:       cfg.BatchOnly,
+			NoFileTools:     cfg.NoFileTools,
+			ComputerUse:     cfg.ComputerUse,
+			ComputerUseOnly: cfg.ComputerUseOnly,
+			AllowedApps:     cfg.AllowedApps,
+		}
 		changed := false
 		for _, p := range cfg.Workspaces {
 			if filepath.Clean(p) == clean {

@@ -46,6 +46,11 @@ func TestServeCommandFlagsAndValidation(t *testing.T) {
 	if cmd.Flags().Lookup("host") != nil {
 		t.Fatal("gbx serve still registers --host")
 	}
+	for _, flag := range []string{"computer-use", "no-computer-use", "allow-app"} {
+		if cmd.Flags().Lookup(flag) == nil {
+			t.Fatalf("gbx serve missing --%s flag", flag)
+		}
+	}
 
 	for _, args := range [][]string{
 		{"--port", "70000", "--no-open"},
@@ -95,7 +100,8 @@ func TestServeCommandSocketLifecycle(t *testing.T) {
 	}
 	var stderr syncBuffer
 	cmd.SetErr(&stderr)
-	cmd.SetArgs([]string{"--socket", sock, "--workspace", t.TempDir(), "--no-shell", "--sandbox", "off"})
+	// Default gbx serve enables Computer Use automatically without passing --computer-use.
+	cmd.SetArgs([]string{"--socket", sock, "--workspace", t.TempDir(), "--no-shell", "--sandbox", "off", "--allow-app", "Calculator"})
 
 	done := make(chan error, 1)
 	go func() {
@@ -136,6 +142,9 @@ func TestServeCommandSocketLifecycle(t *testing.T) {
 	if err != nil || !strings.Contains(string(body), `"defaultSandbox":"off"`) {
 		t.Fatalf("sandbox flag did not reach server: %s %v", body, err)
 	}
+	if !strings.Contains(string(body), `"gbx-computer-use"`) {
+		t.Fatalf("computer-use flag did not surface gbx-computer-use in /api/capabilities: %s", body)
+	}
 	if !strings.Contains(stderr.String(), "sandbox") && !strings.Contains(stderr.String(), "沙盒") {
 		t.Fatalf("off flag omitted warning: %q", stderr.String())
 	}
@@ -152,6 +161,51 @@ func TestServeCommandSocketLifecycle(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("gbx serve did not exit on context cancel")
+	}
+
+	// Verify --no-computer-use suppresses default gbx-computer-use injection.
+	sock2 := filepath.Join(shortDir, "gbx-nocua.sock")
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	var stdout2 syncBuffer
+	cmd2 := newServeCommand()
+	cmd2.SetContext(ctx2)
+	cmd2.SetOut(&stdout2)
+	cmd2.SetErr(&bytes.Buffer{})
+	cmd2.SetArgs([]string{"--socket", sock2, "--workspace", t.TempDir(), "--no-shell", "--no-computer-use"})
+	done2 := make(chan error, 1)
+	go func() { done2 <- cmd2.Execute() }()
+	deadline2 := time.Now().Add(5 * time.Second)
+	for !strings.Contains(stdout2.String(), "\n") {
+		if time.Now().After(deadline2) {
+			cancel2()
+			t.Fatal("gbx serve --no-computer-use did not print ready JSON")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	transport2 := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock2)
+	}}
+	defer transport2.CloseIdleConnections()
+	resp2, err := (&http.Client{Transport: transport2, Timeout: 3 * time.Second}).Get("http://127.0.0.1/api/capabilities")
+	if err != nil {
+		cancel2()
+		t.Fatal(err)
+	}
+	body2, err := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if err != nil || strings.Contains(string(body2), `"gbx-computer-use"`) {
+		cancel2()
+		t.Fatalf("--no-computer-use still surfaced gbx-computer-use: %s %v", body2, err)
+	}
+	cancel2()
+	select {
+	case runErr := <-done2:
+		if runErr != nil {
+			t.Fatalf("serve --no-computer-use exit = %v", runErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("gbx serve --no-computer-use did not exit on context cancel")
 	}
 }
 

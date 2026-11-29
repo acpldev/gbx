@@ -1,0 +1,504 @@
+package mcpserver_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/grokbuildx/gbx/internal/mcpserver"
+)
+
+type fakeCUABackend struct {
+	mu      sync.Mutex
+	calls   []string
+	windows []map[string]any
+	closed  bool
+}
+
+func (f *fakeCUABackend) Call(_ context.Context, op string, params map[string]any) (json.RawMessage, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, op)
+	wins := f.windows
+	f.mu.Unlock()
+
+	switch op {
+	case "list_windows":
+		b, _ := json.Marshal(map[string]any{
+			"accessibility":    true,
+			"screen_recording": true,
+			"windows":          wins,
+		})
+		return b, nil
+	case "inspect":
+		b, _ := json.Marshal(map[string]any{
+			"snapshot":   1,
+			"node_count": 2,
+			"truncated":  false,
+			"window":     wins[0],
+			"nodes": []map[string]any{
+				{"ref": "e1", "role": "AXButton", "title": "7", "enabled": true, "focused": false, "actions": []string{"AXPress"}, "depth": 2},
+				{"ref": "e2", "role": "AXSecureTextField", "title": "Password", "value": "[REDACTED]", "enabled": true, "focused": false, "secure": true, "depth": 2},
+			},
+		})
+		return b, nil
+	case "screenshot":
+		b, _ := json.Marshal(map[string]any{
+			"full_screen":  false,
+			"image_width":  640,
+			"image_height": 480,
+			"scale_x":      0.5,
+			"scale_y":      0.5,
+			"mime_type":    "image/png",
+			"bytes":        12,
+			"image_base64": "iVBORw0KGgo=",
+		})
+		return b, nil
+	case "act":
+		res := map[string]any{
+			"action": params["action"],
+			"method": "ax_press",
+			"ref":    params["ref"],
+		}
+		if sa, _ := params["screenshot_after"].(bool); sa {
+			res["screenshot"] = map[string]any{
+				"image_width":  640,
+				"image_height": 480,
+				"scale_x":      0.5,
+				"scale_y":      0.5,
+				"mime_type":    "image/png",
+				"bytes":        12,
+				"image_base64": "iVBORw0KGgo=",
+			}
+		}
+		b, _ := json.Marshal(res)
+		return b, nil
+	default:
+		return nil, fmt.Errorf("unexpected op %s", op)
+	}
+}
+
+func (f *fakeCUABackend) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
+
+func TestComputerUseDisabledByDefaultAndOptInWithAllowlist(t *testing.T) {
+	repo := t.TempDir()
+	initGitRepo(t, repo)
+
+	// 1. Default server must NOT expose any ui_* tools.
+	defaultHost := startTestServer(t, mcpserver.Config{Workspaces: []string{repo}}, nil)
+	defaultHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+	defaultTools := string(defaultHost.call("tools/list", nil).Result)
+	for _, name := range []string{"ui_list_windows", "ui_inspect", "ui_screenshot", "ui_act"} {
+		if strings.Contains(defaultTools, `"`+name+`"`) {
+			t.Fatalf("computer use tool %s must not be registered by default", name)
+		}
+	}
+
+	// 2. Opt-in server with --allow-app Calculator enforces allowlist and sensitive-app blocklist.
+	backend := &fakeCUABackend{
+		windows: []map[string]any{
+			{"window_id": 101, "pid": 11, "app": "Calculator", "bundle_id": "com.apple.calculator", "title": "Calculator", "frontmost": true, "is_on_screen": true, "layer": 0, "display_scale": 2.0},
+			{"window_id": 202, "pid": 22, "app": "Safari", "bundle_id": "com.apple.Safari", "title": "Browser", "frontmost": false, "is_on_screen": true, "layer": 0, "display_scale": 2.0},
+			{"window_id": 303, "pid": 33, "app": "SecurityAgent", "bundle_id": "com.apple.SecurityAgent", "title": "Auth", "frontmost": false, "is_on_screen": true, "layer": 0, "display_scale": 2.0},
+		},
+	}
+
+	host := startTestServer(t, mcpserver.Config{
+		Workspaces:        []string{repo},
+		EnableComputerUse: true,
+		AllowedApps:       []string{"Calculator"},
+		CUABackend:        backend,
+	}, nil)
+	initResp := host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+	if !strings.Contains(string(initResp.Result), "ui_list_windows") {
+		t.Fatalf("expected CUA instructions in initialize result: %s", initResp.Result)
+	}
+	host.notify("notifications/initialized", nil)
+
+	// Verify readOnlyHint annotations on CUA tools.
+	toolsResp := host.call("tools/list", nil)
+	var listed struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Annotations struct {
+				ReadOnlyHint bool `json:"readOnlyHint"`
+			} `json:"annotations"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(toolsResp.Result, &listed); err != nil {
+		t.Fatal(err)
+	}
+	roMap := map[string]bool{}
+	for _, tool := range listed.Tools {
+		roMap[tool.Name] = tool.Annotations.ReadOnlyHint
+	}
+	for _, ro := range []string{"ui_list_windows", "ui_inspect", "ui_screenshot"} {
+		if !roMap[ro] {
+			t.Fatalf("expected %s to have readOnlyHint=true", ro)
+		}
+	}
+	if roMap["ui_act"] {
+		t.Fatal("ui_act must have readOnlyHint=false")
+	}
+
+	// ui_list_windows filters out Safari (not in --allow-app) and SecurityAgent (blocked).
+	listOut, isErr := host.callTool("ui_list_windows", nil)
+	if isErr || !strings.Contains(listOut, "Calculator") || strings.Contains(listOut, "Safari") || strings.Contains(listOut, "SecurityAgent") {
+		t.Fatalf("unexpected filtered ui_list_windows output: isErr=%v out=%s", isErr, listOut)
+	}
+
+	// Inspecting a disallowed app or sensitive system app must fail.
+	if out, errFlag := host.callTool("ui_inspect", map[string]any{"window_id": 202}); !errFlag || !strings.Contains(out, "--allow-app") {
+		t.Fatalf("expected --allow-app denial for Safari, got isErr=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_inspect", map[string]any{"window_id": 303}); !errFlag || !strings.Contains(out, "sensitive system application") {
+		t.Fatalf("expected sensitive app block for SecurityAgent, got isErr=%v out=%s", errFlag, out)
+	}
+
+	// Full-screen capture is rejected when --allow-app restricts target apps.
+	if out, errFlag := host.callTool("ui_screenshot", map[string]any{"full_screen": true}); !errFlag || !strings.Contains(out, "--allow-app") {
+		t.Fatalf("expected full_screen denial under --allow-app, got isErr=%v out=%s", errFlag, out)
+	}
+
+	// ui_screenshot returns BOTH JSON text block (without base64 blob) and MCP image block.
+	shotResp := host.call("tools/call", map[string]any{
+		"name":      "ui_screenshot",
+		"arguments": map[string]any{"window_id": 101},
+	})
+	if shotResp.Error != nil {
+		t.Fatalf("ui_screenshot protocol error: %+v", shotResp.Error)
+	}
+	var shotResult struct {
+		Content []struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+		} `json:"content"`
+		StructuredContent struct {
+			ImageWidth int     `json:"image_width"`
+			ScaleX     float64 `json:"scale_x"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(shotResp.Result, &shotResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(shotResult.Content) != 2 || shotResult.Content[0].Type != "text" || shotResult.Content[1].Type != "image" {
+		t.Fatalf("expected [text, image] content blocks, got: %s", shotResp.Result)
+	}
+	if strings.Contains(shotResult.Content[0].Text, "iVBORw0KGgo=") {
+		t.Fatalf("image_base64 must be stripped from text block: %s", shotResult.Content[0].Text)
+	}
+	if shotResult.Content[1].Data != "iVBORw0KGgo=" || shotResult.Content[1].MimeType != "image/png" {
+		t.Fatalf("unexpected image block: %+v", shotResult.Content[1])
+	}
+	if shotResult.StructuredContent.ImageWidth != 640 || shotResult.StructuredContent.ScaleX != 0.5 {
+		t.Fatalf("unexpected structuredContent: %+v", shotResult.StructuredContent)
+	}
+
+	// read_batch accepts ui_inspect + ui_screenshot (and bubbles image), while rejecting ui_act.
+	rbResp := host.call("tools/call", map[string]any{
+		"name": "read_batch",
+		"arguments": map[string]any{
+			"steps": []map[string]any{
+				{"tool": "ui_inspect", "args_json": `{"window_id":101}`},
+				{"tool": "ui_screenshot", "args_json": `{"window_id":101}`},
+			},
+		},
+	})
+	if rbResp.Error != nil || !strings.Contains(string(rbResp.Result), `"type":"image"`) || !strings.Contains(string(rbResp.Result), `"completed_steps":2`) {
+		t.Fatalf("read_batch failed to bubble CUA screenshot image: %s", rbResp.Result)
+	}
+	if out, errFlag := host.callTool("read_batch", map[string]any{
+		"steps": []map[string]any{{"tool": "ui_act", "args_json": `{"action":"press","ref":"e1"}`}},
+	}); !errFlag {
+		t.Fatalf("read_batch must reject ui_act, got %s", out)
+	}
+
+	// run_batch with ui_act + screenshot_after bubbles the post-action screenshot image.
+	actResp := host.call("tools/call", map[string]any{
+		"name": "run_batch",
+		"arguments": map[string]any{
+			"steps": []map[string]any{
+				{"tool": "ui_act", "args_json": `{"action":"press","ref":"e1","screenshot_after":true}`},
+			},
+		},
+	})
+	if actResp.Error != nil || !strings.Contains(string(actResp.Result), `"type":"image"`) || !strings.Contains(string(actResp.Result), `"ax_press"`) {
+		t.Fatalf("run_batch ui_act screenshot_after failed: %s", actResp.Result)
+	}
+
+	// PersistedConfig saves and loads computer_use and allowed_apps cleanly.
+	cfgPath := filepath.Join(t.TempDir(), "mcp.json")
+	if _, saved, err := mcpserver.SavePersistedConfig(cfgPath, mcpserver.PersistedConfig{
+		ComputerUse: true,
+		AllowedApps: []string{"Calculator", "calculator", "Notes"},
+	}, true); err != nil || !saved.ComputerUse || len(saved.AllowedApps) != 2 {
+		t.Fatalf("SavePersistedConfig CUA failed: err=%v saved=%+v", err, saved)
+	}
+}
+
+func TestComputerUseOnlyMode(t *testing.T) {
+	cua := &fakeCUABackend{
+		windows: []map[string]any{
+			{"window_id": 101, "app": "Calculator", "bundle_name": "Calculator", "bundle_id": "com.apple.calculator", "title": "Calculator", "bounds": map[string]any{"x": 10, "y": 20, "width": 300, "height": 400}, "on_screen": true, "display_scale": 2},
+		},
+	}
+
+	// Zero workspaces + LockWorkspaces=true must succeed when ComputerUseOnly=true.
+	host := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		AllowedApps:     []string{"Calculator"},
+		CUABackend:      cua,
+	}, nil)
+
+	initResp := host.call("initialize", map[string]any{
+		"protocolVersion": "2025-11-25",
+		"clientInfo":      map[string]any{"name": "grok-build", "version": "1.0"},
+	})
+	if initResp.Error != nil {
+		t.Fatalf("initialize error: %+v", initResp.Error)
+	}
+	if !strings.Contains(string(initResp.Result), "GBX computer-use server") {
+		t.Fatalf("expected Computer Use-only instructions, got: %s", initResp.Result)
+	}
+
+	listResp := host.call("tools/list", map[string]any{})
+	var listed struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			InputSchema struct {
+				Properties map[string]struct {
+					Items *struct {
+						Properties map[string]struct {
+							Enum []string `json:"enum"`
+						} `json:"properties"`
+					} `json:"items"`
+				} `json:"properties"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(listResp.Result, &listed); err != nil {
+		t.Fatal(err)
+	}
+
+	wantTools := map[string]bool{
+		"ui_list_windows":     true,
+		"ui_inspect":          true,
+		"ui_screenshot":       true,
+		"ui_act":              true,
+		"mobile_list_devices": true,
+		"mobile_inspect":      true,
+		"mobile_screenshot":   true,
+		"mobile_act":          true,
+		"run_batch":           true,
+		"read_batch":          true,
+	}
+	if len(listed.Tools) != len(wantTools) {
+		var names []string
+		for _, tool := range listed.Tools {
+			names = append(names, tool.Name)
+		}
+		t.Fatalf("ComputerUseOnly tools = %v (want exactly %d CUA tools)", names, len(wantTools))
+	}
+	for _, tool := range listed.Tools {
+		if !wantTools[tool.Name] {
+			t.Fatalf("unexpected non-CUA tool exposed in ComputerUseOnly mode: %s", tool.Name)
+		}
+		if tool.Name == "run_batch" {
+			if strings.Contains(tool.Description, "read_file") || strings.Contains(tool.Description, "run_command") {
+				t.Fatalf("run_batch description leaked coding tools in ComputerUseOnly mode: %s", tool.Description)
+			}
+			enum := tool.InputSchema.Properties["steps"].Items.Properties["tool"].Enum
+			for _, name := range enum {
+				if !strings.HasPrefix(name, "ui_") && !strings.HasPrefix(name, "mobile_") && name != "read_batch" {
+					t.Fatalf("run_batch enum leaked non-CUA tool %q in ComputerUseOnly mode: %v", name, enum)
+				}
+			}
+		}
+		if tool.Name == "read_batch" {
+			if strings.Contains(tool.Description, "read_file") || strings.Contains(tool.Description, "git_status") {
+				t.Fatalf("read_batch description leaked coding tools in ComputerUseOnly mode: %s", tool.Description)
+			}
+			enum := tool.InputSchema.Properties["steps"].Items.Properties["tool"].Enum
+			if len(enum) != 6 {
+				t.Fatalf("read_batch enum = %v, want 6 read-only UI/mobile tools", enum)
+			}
+			for _, name := range enum {
+				switch name {
+				case "ui_list_windows", "ui_inspect", "ui_screenshot", "mobile_list_devices", "mobile_inspect", "mobile_screenshot":
+				default:
+					t.Fatalf("read_batch enum unexpected tool %q: %v", name, enum)
+				}
+			}
+		}
+	}
+
+	// Verify CUA calls still function with zero workspaces.
+	out, errFlag := host.callTool("ui_list_windows", map[string]any{})
+	if errFlag || !strings.Contains(out, `"Calculator"`) {
+		t.Fatalf("ui_list_windows in ComputerUseOnly failed: err=%v out=%s", errFlag, out)
+	}
+
+	// Verify SavePersistedConfig persists computer_use_only cleanly.
+	cfgPath := filepath.Join(t.TempDir(), "mcp.json")
+	if _, saved, err := mcpserver.SavePersistedConfig(cfgPath, mcpserver.PersistedConfig{
+		ComputerUseOnly: true,
+	}, true); err != nil || !saved.ComputerUseOnly {
+		t.Fatalf("SavePersistedConfig ComputerUseOnly failed: err=%v saved=%+v", err, saved)
+	}
+}
+
+type fakeMobileBackend struct {
+	mu     sync.Mutex
+	calls  []string
+	closed bool
+}
+
+func (f *fakeMobileBackend) ListDevices(_ context.Context, _ mcpserver.MobileListRequest) (mcpserver.MobileListResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, "list_devices")
+	f.mu.Unlock()
+	return mcpserver.MobileListResult{
+		Capabilities: mcpserver.MobileCapabilities{ADBPath: "/usr/bin/adb", SimctlAvailable: true},
+		Devices: []mcpserver.MobileDevice{
+			{DeviceID: "emulator-5554", Platform: "android", Kind: "emulator", Name: "Pixel 9", State: "connected", Backend: "adb"},
+			{DeviceID: "SIM-18", Platform: "ios", Kind: "simulator", Name: "iPhone 18 Pro Max", OSVersion: "iOS 27.0", State: "booted", Backend: "simctl+devicehub"},
+		},
+	}, nil
+}
+
+func (f *fakeMobileBackend) Inspect(_ context.Context, req mcpserver.MobileInspectRequest) (mcpserver.MobileInspectResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, "inspect:"+req.DeviceID)
+	f.mu.Unlock()
+	return mcpserver.MobileInspectResult{
+		Snapshot: 1, DeviceID: req.DeviceID, Platform: "ios", Backend: "simctl+devicehub",
+		DeviceWidth: 1320, DeviceHeight: 2868, NodeCount: 1,
+		Nodes: []mcpserver.MobileNode{{Ref: "e1", Role: "Button", Text: "Connect", Clickable: true, Box: [4]float64{100, 500, 400, 100}}},
+	}, nil
+}
+
+func (f *fakeMobileBackend) Screenshot(_ context.Context, req mcpserver.MobileScreenshotRequest) (mcpserver.MobileScreenshotResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, "screenshot:"+req.DeviceID)
+	f.mu.Unlock()
+	return mcpserver.MobileScreenshotResult{
+		DeviceID: req.DeviceID, Platform: "ios", Backend: "simctl",
+		DeviceWidth: 1320, DeviceHeight: 2868, ImageWidth: 589, ImageHeight: 1280,
+		ScaleX: 2.2411, ScaleY: 2.2406, MimeType: "image/png", Bytes: 12, ImageBase64: "iVBORw0KGgo=",
+	}, nil
+}
+
+func (f *fakeMobileBackend) Act(_ context.Context, req mcpserver.MobileActRequest) (mcpserver.MobileActResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, "act:"+req.Action)
+	f.mu.Unlock()
+	res := mcpserver.MobileActResult{
+		Action: req.Action, DeviceID: req.DeviceID, Platform: "ios", Backend: "simctl+devicehub", Method: "ios_ax_press",
+	}
+	if req.ScreenshotAfter {
+		res.Screenshot = &mcpserver.MobileScreenshotResult{
+			DeviceID: req.DeviceID, Platform: "ios", Backend: "simctl",
+			DeviceWidth: 1320, DeviceHeight: 2868, ImageWidth: 589, ImageHeight: 1280,
+			ScaleX: 2.2411, ScaleY: 2.2406, MimeType: "image/png", Bytes: 12, ImageBase64: "iVBORw0KGgo=",
+		}
+	}
+	return res, nil
+}
+
+func (f *fakeMobileBackend) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
+
+func TestMobileToolsMCPProtocolAndBatch(t *testing.T) {
+	mob := &fakeMobileBackend{}
+	host := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		CUABackend:      &fakeCUABackend{},
+		MobileBackend:   mob,
+	}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+
+	out, errFlag := host.callTool("mobile_list_devices", map[string]any{"platform": "all"})
+	if errFlag || !strings.Contains(out, `"emulator-5554"`) || !strings.Contains(out, `"iPhone 18 Pro Max"`) {
+		t.Fatalf("mobile_list_devices failed: err=%v out=%s", errFlag, out)
+	}
+
+	shotResp := host.call("tools/call", map[string]any{
+		"name":      "mobile_screenshot",
+		"arguments": map[string]any{"device_id": "SIM-18"},
+	})
+	if shotResp.Error != nil {
+		t.Fatalf("mobile_screenshot RPC error: %+v", shotResp.Error)
+	}
+	var shotParsed struct {
+		Content []struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+		} `json:"content"`
+		StructuredContent struct {
+			DeviceWidth int `json:"device_width"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(shotResp.Result, &shotParsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(shotParsed.Content) != 2 || shotParsed.Content[0].Type != "text" || shotParsed.Content[1].Type != "image" {
+		t.Fatalf("expected [text, image] content blocks, got: %s", shotResp.Result)
+	}
+	if strings.Contains(shotParsed.Content[0].Text, "iVBORw0KGgo=") {
+		t.Fatalf("image_base64 must be stripped from mobile_screenshot text block: %s", shotParsed.Content[0].Text)
+	}
+	if shotParsed.Content[1].Data != "iVBORw0KGgo=" || shotParsed.StructuredContent.DeviceWidth != 1320 {
+		t.Fatalf("unexpected mobile_screenshot payload: %+v", shotParsed)
+	}
+
+	// read_batch accepts mobile_inspect + mobile_screenshot and bubbles image, while rejecting mobile_act.
+	rbResp := host.call("tools/call", map[string]any{
+		"name": "read_batch",
+		"arguments": map[string]any{
+			"steps": []map[string]any{
+				{"tool": "mobile_inspect", "args_json": `{"device_id":"SIM-18"}`},
+				{"tool": "mobile_screenshot", "args_json": `{"device_id":"SIM-18"}`},
+			},
+		},
+	})
+	if rbResp.Error != nil || !strings.Contains(string(rbResp.Result), `"type":"image"`) || !strings.Contains(string(rbResp.Result), `"completed_steps":2`) {
+		t.Fatalf("read_batch failed on mobile tools: %s", rbResp.Result)
+	}
+	if out, errFlag := host.callTool("read_batch", map[string]any{
+		"steps": []map[string]any{{"tool": "mobile_act", "args_json": `{"action":"tap","ref":"e1"}`}},
+	}); !errFlag {
+		t.Fatalf("read_batch must reject mobile_act, got %s", out)
+	}
+
+	// run_batch with mobile_act(screenshot_after=true) bubbles image.
+	actResp := host.call("tools/call", map[string]any{
+		"name": "run_batch",
+		"arguments": map[string]any{
+			"steps": []map[string]any{
+				{"tool": "mobile_act", "args_json": `{"action":"tap","device_id":"SIM-18","ref":"e1","screenshot_after":true}`},
+			},
+		},
+	})
+	if actResp.Error != nil || !strings.Contains(string(actResp.Result), `"type":"image"`) || !strings.Contains(string(actResp.Result), `"ios_ax_press"`) {
+		t.Fatalf("run_batch mobile_act screenshot_after failed: %s", actResp.Result)
+	}
+}

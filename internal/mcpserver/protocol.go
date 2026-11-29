@@ -33,15 +33,25 @@ var supportedProtocolVersions = map[string]bool{
 
 // Config configures a provider-free MCP coding server.
 type Config struct {
-	Workspaces     []string
-	WorkspaceRoots []string
-	LockWorkspaces bool
-	DisableExec    bool
-	BatchOnly      bool
-	WorktreeDir    string
-	ConfigPath     string
-	Version        string
-	LogOut         io.Writer
+	Workspaces        []string
+	WorkspaceRoots    []string
+	LockWorkspaces    bool
+	DisableExec       bool
+	BatchOnly         bool
+	NoFileTools       bool
+	EnableComputerUse bool
+	ComputerUseOnly   bool
+	AllowedApps       []string
+	CUABackend        CUABackend
+	MobileBackend     MobileBackend
+	WorktreeDir       string
+	ConfigPath        string
+	Version           string
+	LogOut            io.Writer
+	// WatchInterval and ProgressInterval override the mcp.json poll and
+	// long-command progress cadences (tests).
+	WatchInterval    time.Duration
+	ProgressInterval time.Duration
 }
 
 // Server serves MCP over an input/output stream pair (typically stdio).
@@ -55,6 +65,13 @@ type Server struct {
 	logOut           io.Writer
 	useContentLength atomic.Bool
 
+	protoVersion      atomic.Value // negotiated protocol version string
+	initialized       atomic.Bool
+	batchOnly         atomic.Bool
+	batchOnlyPinned   bool // set explicitly by the caller (--batch-only)
+	noFileTools       atomic.Bool
+	noFileToolsPinned bool // set explicitly by the caller (--no-file-tools)
+
 	nextReqID atomic.Int64
 	pendingMu sync.Mutex
 	pending   map[int64]chan rpcMessage
@@ -67,18 +84,37 @@ type Server struct {
 	initialRootsDone    chan struct{}
 	initialRootsOnce    sync.Once
 
-	tools   []ToolDef
-	toolMap map[string]toolHandler
+	tools         []ToolDef
+	toolMap       map[string]toolHandler
+	richToolMap   map[string]richToolHandler
+	readOnlyTools map[string]bool
+
+	cua         CUABackend
+	mobile      MobileBackend
+	allowedApps []string
 }
 
 type toolHandler func(ctx context.Context, raw json.RawMessage) (string, error)
 
+type imageContent struct {
+	Data     string
+	MimeType string
+}
+
+type toolOutput struct {
+	Text   string
+	Images []imageContent
+}
+
+type richToolHandler func(ctx context.Context, raw json.RawMessage) (toolOutput, error)
+
 // ToolDef describes one MCP tool with a Gemini-compatible JSON Schema and MCP safety annotations.
 type ToolDef struct {
-	Name        string           `json:"name"`
-	Description string           `json:"description"`
-	InputSchema ToolInputSchema  `json:"inputSchema"`
-	Annotations *ToolAnnotations `json:"annotations,omitempty"`
+	Name         string           `json:"name"`
+	Description  string           `json:"description"`
+	InputSchema  ToolInputSchema  `json:"inputSchema"`
+	OutputSchema *JSONSchema      `json:"outputSchema,omitempty"`
+	Annotations  *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 // ToolAnnotations conveys standard MCP safety hints. Booleans omit omitempty so
@@ -121,8 +157,9 @@ type ToolInputSchema struct {
 }
 
 // JSONSchema represents a nested property schema in JSON Schema draft-07 subset.
+// An empty Type means "any value".
 type JSONSchema struct {
-	Type        string                `json:"type"`
+	Type        string                `json:"type,omitempty"`
 	Description string                `json:"description,omitempty"`
 	Properties  map[string]JSONSchema `json:"properties,omitempty"`
 	Required    []string              `json:"required,omitempty"`
@@ -158,24 +195,49 @@ type rpcError struct {
 type callToolParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Meta      struct {
+		ProgressToken json.RawMessage `json:"progressToken,omitempty"`
+	} `json:"_meta"`
 }
 
 type callToolResult struct {
-	Content []contentBlock `json:"content"`
-	IsError bool           `json:"isError,omitempty"`
+	Content           []contentBlock  `json:"content"`
+	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+	IsError           bool            `json:"isError,omitempty"`
 }
 
 type contentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Data     string `json:"data,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
 }
 
 // New constructs a configured MCP coding server.
 func New(cfg Config) (*Server, error) {
-	if !cfg.LockWorkspaces && !cfg.BatchOnly {
-		if persisted, err := LoadPersistedConfig(cfg.ConfigPath); err == nil && persisted.BatchOnly {
-			cfg.BatchOnly = true
+	batchPinned := cfg.BatchOnly
+	noFilePinned := cfg.NoFileTools
+	if !cfg.LockWorkspaces && (!cfg.BatchOnly || !cfg.NoFileTools || !cfg.EnableComputerUse || !cfg.ComputerUseOnly || len(cfg.AllowedApps) == 0) {
+		if persisted, err := LoadPersistedConfig(cfg.ConfigPath); err == nil {
+			if !cfg.BatchOnly && persisted.BatchOnly {
+				cfg.BatchOnly = true
+			}
+			if !cfg.NoFileTools && persisted.NoFileTools {
+				cfg.NoFileTools = true
+			}
+			if !cfg.EnableComputerUse && persisted.ComputerUse {
+				cfg.EnableComputerUse = true
+			}
+			if !cfg.ComputerUseOnly && persisted.ComputerUseOnly {
+				cfg.ComputerUseOnly = true
+			}
+			if len(cfg.AllowedApps) == 0 && len(persisted.AllowedApps) > 0 {
+				cfg.AllowedApps = append([]string(nil), persisted.AllowedApps...)
+			}
 		}
+	}
+	if cfg.ComputerUseOnly {
+		cfg.EnableComputerUse = true
 	}
 	wm, err := newWorkspaceManager(cfg)
 	if err != nil {
@@ -185,16 +247,38 @@ func New(cfg Config) (*Server, error) {
 		cfg.Version = "dev"
 	}
 	s := &Server{
-		cfg:              cfg,
-		workspaces:       wm,
-		logOut:           cfg.LogOut,
-		pending:          make(map[int64]chan rpcMessage),
-		inFlight:         make(map[string]context.CancelFunc),
-		initialRootsDone: make(chan struct{}),
-		toolMap:          make(map[string]toolHandler),
+		cfg:               cfg,
+		workspaces:        wm,
+		logOut:            cfg.LogOut,
+		batchOnlyPinned:   batchPinned,
+		noFileToolsPinned: noFilePinned,
+		pending:           make(map[int64]chan rpcMessage),
+		inFlight:          make(map[string]context.CancelFunc),
+		initialRootsDone:  make(chan struct{}),
+		toolMap:           make(map[string]toolHandler),
+		richToolMap:       make(map[string]richToolHandler),
+		allowedApps:       cleanAllowedApps(cfg.AllowedApps),
 	}
+	if cfg.EnableComputerUse {
+		if cfg.CUABackend != nil {
+			s.cua = cfg.CUABackend
+		} else {
+			s.cua = newDefaultCUABackend()
+		}
+		if cfg.MobileBackend != nil {
+			s.mobile = cfg.MobileBackend
+		} else {
+			s.mobile = newDefaultMobileBackend(s.cua, s.isAppAllowed)
+		}
+	}
+	s.batchOnly.Store(cfg.BatchOnly)
+	s.noFileTools.Store(cfg.NoFileTools)
 	s.registerTools()
 	return s, nil
+}
+
+func isFileWriteTool(name string) bool {
+	return name == "edit_file" || name == "write_file"
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -210,11 +294,12 @@ func (s *Server) logf(format string, args ...any) {
 // Serve runs the stdio JSON-RPC loop until in reaches EOF or ctx is cancelled.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	s.out = out
-	s.logf("ready (version=%s workspaces=%d batch_only=%v lock=%v no_exec=%v)",
-		s.cfg.Version, len(s.workspaces.List()), s.cfg.BatchOnly, s.cfg.LockWorkspaces, s.cfg.DisableExec)
+	s.logf("ready (version=%s workspaces=%d batch_only=%v no_file_tools=%v computer_use=%v computer_use_only=%v lock=%v no_exec=%v)",
+		s.cfg.Version, len(s.workspaces.List()), s.batchOnly.Load(), s.noFileTools.Load(), s.cfg.EnableComputerUse, s.cfg.ComputerUseOnly, s.cfg.LockWorkspaces, s.cfg.DisableExec)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer s.cancelAllInFlight()
+	defer s.closeCUA()
 
 	// Unblock reader if context cancels while blocked on pipe/stdio.
 	msgCh := make(chan readResult, 16)
@@ -238,6 +323,19 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
+
+	// Declared after wg.Wait so it runs first: the watcher stops before the
+	// server waits for in-flight requests.
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		s.watchToolList(watchCtx)
+	}()
+	defer func() {
+		stopWatch()
+		<-watchDone
+	}()
 
 	for {
 		select {
@@ -477,6 +575,7 @@ func (s *Server) cancelAllInFlight() {
 func (s *Server) handleNotification(ctx context.Context, wg *sync.WaitGroup, msg rpcMessage) {
 	switch msg.Method {
 	case "notifications/initialized", "initialized":
+		s.initialized.Store(true)
 		s.rootsMu.Lock()
 		supportsRoots := s.clientSupportsRoots
 		s.rootsMu.Unlock()
@@ -626,32 +725,56 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 		if supportedProtocolVersions[initParams.ProtocolVersion] {
 			protoVer = initParams.ProtocolVersion
 		}
+		s.protoVersion.Store(protoVer)
 		s.logf("initialize (protocol=%s client_roots=%v)", protoVer, hasRoots)
+		instructions := "GBX local coding server. Use 'read_batch' to group several read-only inspection steps (workspace_list, list_dir, search_code, read_file, git_status, git_diff, git_log) into ONE call, and 'run_batch' to group edits/tests/commits (worktree_create, edit_file, write_file, run_command, git_commit) into ONE call. Pass each step's arguments as a JSON string in 'args_json'."
+		if s.cfg.ComputerUseOnly {
+			instructions = "GBX computer-use server (macOS desktop + Android/iOS mobile). For macOS desktop: start with 'ui_list_windows' and 'ui_inspect' (Accessibility handles e1/e2...) before 'ui_screenshot' + 'ui_act' (prefer AX press/set_value/menu to avoid focus stealing). For Android/iOS devices & simulators: start with 'mobile_list_devices', then 'mobile_inspect' / 'mobile_screenshot' / 'mobile_act'. Group multi-step reads with 'read_batch' and actions with 'run_batch'."
+		} else {
+			if s.noFileTools.Load() {
+				instructions = "GBX local coding server (file write tools disabled). Edit and create files with your host's native file tools. Use GBX 'read_batch' for multi-step read-only inspection (workspace_list, list_dir, search_code, read_file, git_status, git_diff, git_log) and 'run_batch' to group host toolchain commands, Git commits, and worktree operations (run_command, git_commit, worktree_create/merge/remove) into ONE call. Pass each step's arguments as a JSON string in 'args_json'."
+			}
+			if s.cfg.EnableComputerUse {
+				instructions += " Desktop & mobile computer use is enabled: use 'ui_list_windows'/'ui_inspect'/'ui_screenshot'/'ui_act' for macOS apps (prefer AX handles e1/e2...) and 'mobile_list_devices'/'mobile_inspect'/'mobile_screenshot'/'mobile_act' for Android (adb) and iOS (simctl/devicectl/WDA/Simulator)."
+			}
+		}
 		s.sendResult(id, map[string]any{
 			"protocolVersion": protoVer,
 			"capabilities": map[string]any{
-				"tools": map[string]any{},
+				"tools": map[string]any{"listChanged": true},
 			},
 			"serverInfo": map[string]any{
 				"name":    "gbx",
 				"version": s.cfg.Version,
 			},
-			"instructions": "GBX local coding server. Use 'run_batch' to group multi-step inspection (workspace_list, list_dir, search_code, read_file, git_status, git_diff, git_log) into ONE call, and multi-step edits/tests (worktree_create, edit_file, write_file, run_command, git_commit) into ONE call. Pass each step's arguments as a JSON string in 'args_json'.",
+			"instructions": instructions,
 		})
 
 	case "ping":
 		s.sendResult(id, map[string]any{})
 
 	case "tools/list":
-		advertised := s.tools
-		if s.cfg.BatchOnly {
-			advertised = make([]ToolDef, 0, 1)
-			for _, t := range s.tools {
-				if t.Name == "run_batch" {
-					advertised = append(advertised, t)
-					break
-				}
+		structured := s.supportsStructuredOutput()
+		batchOnly := s.batchOnly.Load()
+		noFile := s.noFileTools.Load()
+		advertised := make([]ToolDef, 0, len(s.tools))
+		for _, t := range s.tools {
+			if noFile && isFileWriteTool(t.Name) {
+				continue
 			}
+			// batch_only hides individual mutating tools so edits go through one
+			// run_batch approval; read-only tools stay visible and auto-approvable.
+			readOnly := t.Annotations != nil && t.Annotations.ReadOnlyHint
+			if batchOnly && t.Name != "run_batch" && !readOnly {
+				continue
+			}
+			if noFile && t.Name == "run_batch" {
+				t = s.runBatchDefWithoutFileWrites(t)
+			}
+			if !structured {
+				t.OutputSchema = nil
+			}
+			advertised = append(advertised, t)
 		}
 		s.logf("tools/list (%d tools advertised)", len(advertised))
 		s.sendResult(id, map[string]any{
@@ -664,19 +787,28 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 			s.sendError(id, -32602, "invalid tools/call params: "+err.Error())
 			return
 		}
-		handler, ok := s.toolMap[call.Name]
-		if !ok {
-			s.logf("tools/call %s -> unknown tool", call.Name)
-			s.sendError(id, -32602, fmt.Sprintf("unknown tool %q", call.Name))
+		if s.noFileTools.Load() && isFileWriteTool(call.Name) {
+			s.logf("tools/call %s -> disabled by --no-file-tools", call.Name)
+			s.sendError(id, -32602, fmt.Sprintf("tool %q is disabled by --no-file-tools; use host native file tools instead", call.Name))
 			return
 		}
 		args := call.Arguments
 		if len(bytes.TrimSpace(args)) == 0 {
 			args = json.RawMessage("{}")
 		}
+		if !s.hasTool(call.Name) {
+			s.logf("tools/call %s -> unknown tool", call.Name)
+			s.sendError(id, -32602, fmt.Sprintf("unknown tool %q", call.Name))
+			return
+		}
+		progressRequested := false
+		if token := bytes.TrimSpace(call.Meta.ProgressToken); len(token) > 0 && !bytes.Equal(token, []byte("null")) {
+			ctx = withProgress(ctx, &progressReporter{s: s, token: append(json.RawMessage(nil), token...)})
+			progressRequested = true
+		}
 		started := time.Now()
-		s.logf("tools/call %s started", call.Name)
-		out, err := handler(ctx, args)
+		s.logf("tools/call %s started (client_progress=%v)", call.Name, progressRequested)
+		out, err := s.invokeTool(ctx, call.Name, args)
 		elapsed := time.Since(started).Milliseconds()
 		if err != nil {
 			s.logf("tools/call %s failed (%dms): %s", call.Name, elapsed, err.Error())
@@ -686,10 +818,30 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 			})
 			return
 		}
-		s.logf("tools/call %s ok (%dms)", call.Name, elapsed)
-		s.sendResult(id, callToolResult{
-			Content: []contentBlock{{Type: "text", Text: out}},
-		})
+		s.logf("tools/call %s ok (%dms images=%d)", call.Name, elapsed, len(out.Images))
+		blocks := make([]contentBlock, 0, 1+len(out.Images))
+		blocks = append(blocks, contentBlock{Type: "text", Text: out.Text})
+		for _, img := range out.Images {
+			if img.Data == "" {
+				continue
+			}
+			mime := img.MimeType
+			if mime == "" {
+				mime = "image/png"
+			}
+			blocks = append(blocks, contentBlock{
+				Type:     "image",
+				Data:     img.Data,
+				MimeType: mime,
+			})
+		}
+		result := callToolResult{
+			Content: blocks,
+		}
+		if s.supportsStructuredOutput() {
+			result.StructuredContent = structuredObject(out.Text)
+		}
+		s.sendResult(id, result)
 
 	case "resources/list":
 		s.sendResult(id, map[string]any{"resources": []any{}})
@@ -709,6 +861,66 @@ func (s *Server) addTool(def ToolDef, handler toolHandler) {
 	if def.InputSchema.Properties == nil {
 		def.InputSchema.Properties = map[string]JSONSchema{}
 	}
+	if def.OutputSchema == nil {
+		def.OutputSchema = outputSchemaFor(def.Name)
+	}
 	s.tools = append(s.tools, def)
 	s.toolMap[def.Name] = handler
+}
+
+func (s *Server) addRichTool(def ToolDef, handler richToolHandler) {
+	if def.InputSchema.Type == "" {
+		def.InputSchema.Type = "object"
+	}
+	if def.InputSchema.Properties == nil {
+		def.InputSchema.Properties = map[string]JSONSchema{}
+	}
+	if def.OutputSchema == nil {
+		def.OutputSchema = outputSchemaFor(def.Name)
+	}
+	s.tools = append(s.tools, def)
+	s.richToolMap[def.Name] = handler
+}
+
+func (s *Server) hasTool(name string) bool {
+	if _, ok := s.richToolMap[name]; ok {
+		return true
+	}
+	_, ok := s.toolMap[name]
+	return ok
+}
+
+func (s *Server) invokeTool(ctx context.Context, name string, args json.RawMessage) (toolOutput, error) {
+	if rh, ok := s.richToolMap[name]; ok {
+		return rh(ctx, args)
+	}
+	h, ok := s.toolMap[name]
+	if !ok {
+		return toolOutput{}, fmt.Errorf("unknown tool %q", name)
+	}
+	txt, err := h(ctx, args)
+	return toolOutput{Text: txt}, err
+}
+
+func (s *Server) closeCUA() {
+	if s.mobile != nil {
+		_ = s.mobile.Close()
+	}
+	if s.cua != nil {
+		_ = s.cua.Close()
+	}
+}
+
+// structuredObject returns the compact JSON object form of a tool's text
+// output, or nil when the output is not a JSON object.
+func structuredObject(out string) json.RawMessage {
+	trimmed := strings.TrimSpace(out)
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(trimmed)); err != nil {
+		return nil
+	}
+	return buf.Bytes()
 }

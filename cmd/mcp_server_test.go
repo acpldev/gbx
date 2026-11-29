@@ -85,6 +85,105 @@ func TestMCPServerRunsWithoutProviderConfigAndKeepsStdoutPure(t *testing.T) {
 		t.Fatalf("zero-arg mcp-server failed: %v (%s)", err, zeroErr.String())
 	}
 	assertPureJSONRPCLines(t, zeroOut.String(), repo)
+
+	// 4. Verify --no-file-tools --save persists and can be toggled back off with --no-file-tools=false --save.
+	toggleOn := newMCPServerCommand()
+	var toggleOut syncBuffer
+	toggleOn.SetOut(&toggleOut)
+	toggleOn.SetErr(&toggleOut)
+	toggleOn.SetArgs([]string{"--no-file-tools", "--save"})
+	if err := toggleOn.Execute(); err != nil {
+		t.Fatalf("--no-file-tools --save failed: %v (%s)", err, toggleOut.String())
+	}
+	if !strings.Contains(toggleOut.String(), "no_file_tools: true") {
+		t.Fatalf("expected no_file_tools: true in save output, got: %s", toggleOut.String())
+	}
+
+	toggleOff := newMCPServerCommand()
+	var toggleOffOut syncBuffer
+	toggleOff.SetOut(&toggleOffOut)
+	toggleOff.SetErr(&toggleOffOut)
+	toggleOff.SetArgs([]string{"--no-file-tools=false", "--save"})
+	if err := toggleOff.Execute(); err != nil {
+		t.Fatalf("--no-file-tools=false --save failed: %v (%s)", err, toggleOffOut.String())
+	}
+	if !strings.Contains(toggleOffOut.String(), "no_file_tools: false") {
+		t.Fatalf("expected no_file_tools: false in save output, got: %s", toggleOffOut.String())
+	}
+
+	// 5. Verify --enable-computer-use and --allow-app persist via --save.
+	cuaSave := newMCPServerCommand()
+	var cuaOut syncBuffer
+	cuaSave.SetOut(&cuaOut)
+	cuaSave.SetErr(&cuaOut)
+	cuaSave.SetArgs([]string{"--enable-computer-use", "--allow-app", "Calculator", "--save"})
+	if err := cuaSave.Execute(); err != nil {
+		t.Fatalf("--enable-computer-use --save failed: %v (%s)", err, cuaOut.String())
+	}
+	if !strings.Contains(cuaOut.String(), "computer_use: true") || !strings.Contains(cuaOut.String(), "allowed_apps: 1") {
+		t.Fatalf("expected computer_use: true and allowed_apps: 1, got: %s", cuaOut.String())
+	}
+
+	// 6. Verify --computer-use-only --save persists computer_use_only cleanly.
+	cuaOnlySave := newMCPServerCommand()
+	var cuaOnlySaveOut syncBuffer
+	cuaOnlySave.SetOut(&cuaOnlySaveOut)
+	cuaOnlySave.SetErr(&cuaOnlySaveOut)
+	cuaOnlySave.SetArgs([]string{"--computer-use-only", "--save"})
+	if err := cuaOnlySave.Execute(); err != nil {
+		t.Fatalf("--computer-use-only --save failed: %v (%s)", err, cuaOnlySaveOut.String())
+	}
+	if !strings.Contains(cuaOnlySaveOut.String(), "computer_use_only: true") {
+		t.Fatalf("expected computer_use_only: true in save output, got: %s", cuaOnlySaveOut.String())
+	}
+}
+
+func TestMCPServerComputerUseOnlyStartsWithoutWorkspace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	payload := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"grok-build","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+	}, "\n") + "\n"
+
+	cmd := newMCPServerCommand()
+	cmd.SetIn(strings.NewReader(payload))
+	var out, errBuf syncBuffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errBuf)
+	cmd.SetArgs([]string{"--computer-use-only", "--lock-workspaces"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("mcp-server --computer-use-only failed: %v\nstderr=%s", err, errBuf.String())
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
+	}
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
+		t.Fatalf("parse tools/list response: %v (%s)", err, lines[1])
+	}
+	if len(listResp.Result.Tools) != 10 {
+		t.Fatalf("expected exactly 10 CUA tools (desktop + mobile + batch), got %+v", listResp.Result.Tools)
+	}
+	for _, tool := range listResp.Result.Tools {
+		switch tool.Name {
+		case "ui_list_windows", "ui_inspect", "ui_screenshot", "ui_act",
+			"mobile_list_devices", "mobile_inspect", "mobile_screenshot", "mobile_act",
+			"run_batch", "read_batch":
+		default:
+			t.Fatalf("unexpected non-CUA tool %q in --computer-use-only tools/list", tool.Name)
+		}
+	}
 }
 
 func TestMCPServerDoesNotBreakGrokMCPForwarding(t *testing.T) {

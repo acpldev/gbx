@@ -1,0 +1,574 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// CUABackend executes native desktop inspection and input actions for the
+// opt-in --enable-computer-use MCP tools. Tests inject a mock implementation.
+type CUABackend interface {
+	Call(ctx context.Context, op string, params map[string]any) (json.RawMessage, error)
+	Close() error
+}
+
+// Sensitive macOS system authentication & credential prompts are always blocked
+// so computer-use automation cannot tamper with OS permission or password dialogs.
+var blockedCUABundleIDs = map[string]bool{
+	"com.apple.securityagent":                    true,
+	"com.apple.localauthentication.uiagent":      true,
+	"com.apple.coreservices.coreservicesuiagent": true,
+	"com.apple.authkituiservice":                 true,
+	"com.apple.security.authorizationhost":       true,
+	"com.apple.usernotificationcenter":           true,
+	"com.apple.loginwindow":                      true,
+	"com.apple.screensaver.engine":               true,
+	"com.apple.keychainaccess":                   true,
+}
+
+var blockedCUAAppNames = map[string]bool{
+	"securityagent":     true,
+	"keychain access":   true,
+	"coreautha":         true,
+	"loginwindow":       true,
+	"authorizationhost": true,
+}
+
+func cleanAllowedApps(in []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func isBlockedCUAApp(appName, bundleID string) bool {
+	if bundleID != "" && blockedCUABundleIDs[strings.ToLower(strings.TrimSpace(bundleID))] {
+		return true
+	}
+	if appName != "" && blockedCUAAppNames[strings.ToLower(strings.TrimSpace(appName))] {
+		return true
+	}
+	return false
+}
+
+func (s *Server) isAppAllowed(appName, bundleName, bundleID string) bool {
+	if isBlockedCUAApp(appName, bundleID) || isBlockedCUAApp(bundleName, bundleID) {
+		return false
+	}
+	if len(s.allowedApps) == 0 {
+		return true
+	}
+	aLower := strings.ToLower(strings.TrimSpace(appName))
+	nLower := strings.ToLower(strings.TrimSpace(bundleName))
+	bLower := strings.ToLower(strings.TrimSpace(bundleID))
+	for _, allowed := range s.allowedApps {
+		want := strings.ToLower(allowed)
+		if (aLower != "" && aLower == want) || (nLower != "" && nLower == want) || (bLower != "" && bLower == want) {
+			return true
+		}
+	}
+	return false
+}
+
+type cuaWindowInfo struct {
+	WindowID     int     `json:"window_id"`
+	PID          int     `json:"pid"`
+	App          string  `json:"app"`
+	BundleName   string  `json:"bundle_name,omitempty"`
+	BundleID     string  `json:"bundle_id"`
+	Title        string  `json:"title"`
+	Frontmost    bool    `json:"frontmost"`
+	IsOnScreen   bool    `json:"is_on_screen"`
+	Layer        int     `json:"layer"`
+	DisplayScale float64 `json:"display_scale"`
+	Bounds       struct {
+		X      float64 `json:"x"`
+		Y      float64 `json:"y"`
+		Width  float64 `json:"width"`
+		Height float64 `json:"height"`
+	} `json:"bounds"`
+}
+
+func (s *Server) registerCUATools() {
+	s.addTool(ToolDef{
+		Name:        "ui_list_windows",
+		Description: "List visible macOS desktop windows (with window_id, app, bundle_id, title, logical bounds, display_scale) and check Accessibility / Screen Recording permission status. Always start desktop automation here.",
+		InputSchema: objectSchema(map[string]JSONSchema{
+			"app": {
+				Type:        "string",
+				Description: "Optional case-insensitive app name, bundle_id, or title filter.",
+			},
+			"include_offscreen": {
+				Type:        "boolean",
+				Description: "Include off-screen / minimized windows (default false).",
+			},
+		}),
+		Annotations: readOnlyAnnotations("List Desktop Windows"),
+	}, s.toolUIListWindows)
+
+	s.addTool(ToolDef{
+		Name:        "ui_inspect",
+		Description: "Inspect a macOS window's pruned Accessibility semantic UI tree (buttons, inputs, menus, text, bounds, actions) and assign short handles (e1, e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields.",
+		InputSchema: objectSchema(map[string]JSONSchema{
+			"window_id": {
+				Type:        "integer",
+				Description: "Target window_id from ui_list_windows.",
+			},
+			"app": {
+				Type:        "string",
+				Description: "Target application name or bundle_id when window_id is omitted.",
+			},
+			"pid": {
+				Type:        "integer",
+				Description: "Target process ID when window_id is omitted.",
+			},
+			"query": {
+				Type:        "string",
+				Description: "Optional case-insensitive text filter to locate specific controls (e.g. 'Save', 'Search').",
+			},
+			"interactive_only": {
+				Type:        "boolean",
+				Description: "Return only interactive controls (buttons, fields, menus, tabs, etc.).",
+			},
+			"include_menus": {
+				Type:        "boolean",
+				Description: "Also include top-level application menu bar items for menu-based automation.",
+			},
+			"max_depth": {
+				Type:        "integer",
+				Description: "Maximum tree traversal depth (default 14, max 30).",
+			},
+			"max_nodes": {
+				Type:        "integer",
+				Description: "Maximum returned nodes (default 200, max 500).",
+			},
+		}),
+		Annotations: readOnlyAnnotations("Inspect Window UI Tree"),
+	}, s.toolUIInspect)
+
+	s.addRichTool(ToolDef{
+		Name:        "ui_screenshot",
+		Description: "Silently capture a background macOS window screenshot (without stealing focus) or main screen, returning an image content block plus exact logical bounds and scale_x/scale_y for zero-drift coordinate mapping (supports coord_space='image' in ui_act).",
+		InputSchema: objectSchema(map[string]JSONSchema{
+			"window_id": {
+				Type:        "integer",
+				Description: "Target window_id from ui_list_windows (preferred; captures silently in background).",
+			},
+			"app": {
+				Type:        "string",
+				Description: "Target application name or bundle_id when window_id is omitted.",
+			},
+			"full_screen": {
+				Type:        "boolean",
+				Description: "Capture the main display instead of a single window (disabled when --allow-app restricts apps).",
+			},
+			"region": {
+				Type:        "object",
+				Description: "Optional window-relative logical crop rectangle for 1:1 zoomed inspection.",
+				Properties: map[string]JSONSchema{
+					"x":      {Type: "number"},
+					"y":      {Type: "number"},
+					"width":  {Type: "number"},
+					"height": {Type: "number"},
+				},
+			},
+			"max_dim": {
+				Type:        "integer",
+				Description: "Maximum pixel width or height after downscaling (default 1280, range 320-2048).",
+			},
+			"format": {
+				Type:        "string",
+				Description: "Image encoding format: 'png' (default, sharp UI text) or 'jpeg' (smaller payload).",
+				Enum:        []string{"png", "jpeg"},
+			},
+		}),
+		Annotations: readOnlyAnnotations("Capture Window Screenshot"),
+	}, s.toolUIScreenshot)
+
+	s.addRichTool(ToolDef{
+		Name:        "ui_act",
+		Description: "Perform a desktop UI action on macOS. Prefer Accessibility actions ('press', 'set_value', 'menu', 'focus') using ref handles from ui_inspect (works in background without moving the mouse). Fall back to coordinate actions ('click', 'double_click', 'right_click', 'drag', 'scroll', 'type', 'hotkey', 'wait') with coord_space='window'|'image'|'screen'. Supports screenshot_after/inspect_after to verify in one call.",
+		InputSchema: objectSchema(map[string]JSONSchema{
+			"action": {
+				Type:        "string",
+				Description: "Action to perform.",
+				Enum:        []string{"press", "set_value", "focus", "activate", "raise", "menu", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "hotkey", "wait"},
+			},
+			"ref": {
+				Type:        "string",
+				Description: "Element handle from ui_inspect (e.g. 'e12') for press, set_value, focus, click, scroll, or type.",
+			},
+			"window_id": {
+				Type:        "integer",
+				Description: "Target window_id from ui_list_windows.",
+			},
+			"app": {
+				Type:        "string",
+				Description: "Target application name or bundle_id.",
+			},
+			"coord_space": {
+				Type:        "string",
+				Description: "Coordinate system for x/y: 'window' (default when window_id/app set), 'image' (pixels on last ui_screenshot), or 'screen' (global logical points).",
+				Enum:        []string{"window", "image", "screen"},
+			},
+			"x": {
+				Type:        "number",
+				Description: "X coordinate in coord_space.",
+			},
+			"y": {
+				Type:        "number",
+				Description: "Y coordinate in coord_space.",
+			},
+			"from_x": {Type: "number", Description: "Drag start X in coord_space."},
+			"from_y": {Type: "number", Description: "Drag start Y in coord_space."},
+			"to_x":   {Type: "number", Description: "Drag end X in coord_space."},
+			"to_y":   {Type: "number", Description: "Drag end Y in coord_space."},
+			"dx":     {Type: "integer", Description: "Horizontal scroll lines."},
+			"dy":     {Type: "integer", Description: "Vertical scroll lines (negative = scroll down, positive = scroll up)."},
+			"text":   {Type: "string", Description: "UTF-8/CJK text for 'set_value' or 'type'."},
+			"method": {
+				Type:        "string",
+				Description: "Text entry strategy for 'type': 'auto' (default: AX set_value -> unicode/paste), 'keystrokes', or 'paste' (preserves clipboard).",
+				Enum:        []string{"auto", "keystrokes", "paste"},
+			},
+			"clear":       {Type: "boolean", Description: "Clear existing text before typing/setting value."},
+			"press_enter": {Type: "boolean", Description: "Send Enter/Confirm after setting value or typing."},
+			"keys": {
+				Type:        "array",
+				Description: "Key chord for 'hotkey', e.g. ['cmd','l'], ['cmd','shift','g'], ['enter'], ['escape'].",
+				Items:       &JSONSchema{Type: "string"},
+			},
+			"modifiers": {
+				Type:        "array",
+				Description: "Optional modifier keys held during click (e.g. ['cmd'], ['shift']).",
+				Items:       &JSONSchema{Type: "string"},
+			},
+			"menu_path": {
+				Type:        "array",
+				Description: "Menu bar path for action='menu', e.g. ['File', 'New Window'].",
+				Items:       &JSONSchema{Type: "string"},
+			},
+			"background": {
+				Type:        "boolean",
+				Description: "Attempt background process-targeted delivery without raising the window (default false for coordinate clicks; AX press/set_value/menu always run in background).",
+			},
+			"activate": {
+				Type:        "boolean",
+				Description: "Explicitly activate target app before acting.",
+			},
+			"restore_cursor": {
+				Type:        "boolean",
+				Description: "Restore physical mouse pointer after coordinate actions (default true).",
+			},
+			"wait_ms": {
+				Type:        "integer",
+				Description: "Wait duration in ms (for action='wait', max 10000; or post-action settle delay, default 120).",
+			},
+			"wait_for_query": {
+				Type:        "string",
+				Description: "For action='wait', poll AX tree until an element matching this substring appears (or disappears).",
+			},
+			"wait_until": {
+				Type:        "string",
+				Description: "Condition for wait_for_query: 'present' (default) or 'gone'.",
+				Enum:        []string{"present", "gone"},
+			},
+			"timeout_ms":       {Type: "integer", Description: "Timeout in ms for wait_for_query (default 5000, max 15000)."},
+			"inspect_after":    {Type: "boolean", Description: "Return updated ui_inspect nodes after the action."},
+			"screenshot_after": {Type: "boolean", Description: "Capture and return updated window screenshot after the action."},
+		}, "action"),
+		Annotations: mutatingAnnotations("Perform Desktop UI Action", true, false),
+	}, s.toolUIAct)
+
+	s.registerMobileTools()
+}
+
+func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, app string, pid int) (*cuaWindowInfo, error) {
+	// Reject explicitly blocked app names up front.
+	if app != "" && isBlockedCUAApp(app, app) {
+		return nil, fmt.Errorf("access to sensitive system application %q is blocked", app)
+	}
+	raw, err := s.cua.Call(ctx, "list_windows", map[string]any{"include_offscreen": true})
+	if err != nil {
+		return nil, err
+	}
+	var listed struct {
+		Windows []cuaWindowInfo `json:"windows"`
+	}
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		return nil, err
+	}
+	var target *cuaWindowInfo
+	switch {
+	case windowID > 0:
+		for i := range listed.Windows {
+			if listed.Windows[i].WindowID == windowID {
+				target = &listed.Windows[i]
+				break
+			}
+		}
+		if target == nil {
+			return nil, fmt.Errorf("window_id %d not found", windowID)
+		}
+	case pid > 0:
+		for i := range listed.Windows {
+			if listed.Windows[i].PID == pid && (target == nil || listed.Windows[i].IsOnScreen) {
+				target = &listed.Windows[i]
+				if target.IsOnScreen {
+					break
+				}
+			}
+		}
+		if target == nil {
+			return nil, fmt.Errorf("no window found for pid %d", pid)
+		}
+	case strings.TrimSpace(app) != "":
+		lower := strings.ToLower(strings.TrimSpace(app))
+		for i := range listed.Windows {
+			w := &listed.Windows[i]
+			if strings.ToLower(w.App) == lower || strings.ToLower(w.BundleName) == lower || strings.ToLower(w.BundleID) == lower {
+				target = w
+				if w.IsOnScreen {
+					break
+				}
+			}
+		}
+		if target == nil {
+			for i := range listed.Windows {
+				w := &listed.Windows[i]
+				if strings.Contains(strings.ToLower(w.App), lower) || strings.Contains(strings.ToLower(w.BundleName), lower) || strings.Contains(strings.ToLower(w.BundleID), lower) {
+					target = w
+					if w.IsOnScreen {
+						break
+					}
+				}
+			}
+		}
+		if target == nil {
+			return nil, fmt.Errorf("no window found matching app %q", app)
+		}
+	default:
+		for i := range listed.Windows {
+			if listed.Windows[i].Frontmost && listed.Windows[i].IsOnScreen {
+				target = &listed.Windows[i]
+				break
+			}
+		}
+		if target == nil && len(listed.Windows) > 0 {
+			target = &listed.Windows[0]
+		}
+	}
+
+	if target != nil {
+		if isBlockedCUAApp(target.App, target.BundleID) || isBlockedCUAApp(target.BundleName, target.BundleID) {
+			return nil, fmt.Errorf("access to sensitive system application %q (%s) is blocked", target.App, target.BundleID)
+		}
+		if !s.isAppAllowed(target.App, target.BundleName, target.BundleID) {
+			return nil, fmt.Errorf("application %q (%s) is not permitted by --allow-app (%s)", target.App, target.BundleID, strings.Join(s.allowedApps, ", "))
+		}
+	}
+	return target, nil
+}
+
+func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args struct {
+		App              string `json:"app"`
+		IncludeOffscreen bool   `json:"include_offscreen"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", err
+	}
+	respRaw, err := s.cua.Call(ctx, "list_windows", map[string]any{
+		"app":               strings.TrimSpace(args.App),
+		"include_offscreen": args.IncludeOffscreen,
+	})
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Accessibility   bool            `json:"accessibility"`
+		ScreenRecording bool            `json:"screen_recording"`
+		Windows         []cuaWindowInfo `json:"windows"`
+	}
+	if err := json.Unmarshal(respRaw, &parsed); err != nil {
+		return "", err
+	}
+	filtered := make([]cuaWindowInfo, 0, len(parsed.Windows))
+	for _, w := range parsed.Windows {
+		if s.isAppAllowed(w.App, w.BundleName, w.BundleID) {
+			filtered = append(filtered, w)
+		}
+	}
+	return marshalToolJSON(map[string]any{
+		"accessibility":    parsed.Accessibility,
+		"screen_recording": parsed.ScreenRecording,
+		"allowed_apps":     s.allowedApps,
+		"windows":          filtered,
+	})
+}
+
+func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args map[string]any
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", err
+	}
+	wid := jsonInt(args["window_id"])
+	pid := jsonInt(args["pid"])
+	app, _ := args["app"].(string)
+	target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
+	if err != nil {
+		return "", err
+	}
+	if target != nil && wid == 0 {
+		args["window_id"] = target.WindowID
+	}
+	respRaw, err := s.cua.Call(ctx, "inspect", args)
+	if err != nil {
+		return "", err
+	}
+	var obj any
+	if err := json.Unmarshal(respRaw, &obj); err != nil {
+		return string(respRaw), nil
+	}
+	return marshalToolJSON(obj)
+}
+
+func (s *Server) toolUIScreenshot(ctx context.Context, raw json.RawMessage) (toolOutput, error) {
+	var args map[string]any
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return toolOutput{}, err
+	}
+	fullScreen, _ := args["full_screen"].(bool)
+	if fullScreen {
+		if len(s.allowedApps) > 0 {
+			return toolOutput{}, errors.New("full_screen capture is disabled when --allow-app restricts target apps; specify window_id or app")
+		}
+	} else {
+		wid := jsonInt(args["window_id"])
+		pid := jsonInt(args["pid"])
+		app, _ := args["app"].(string)
+		target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
+		if err != nil {
+			return toolOutput{}, err
+		}
+		if target != nil && wid == 0 {
+			args["window_id"] = target.WindowID
+		}
+	}
+
+	respRaw, err := s.cua.Call(ctx, "screenshot", args)
+	if err != nil {
+		return toolOutput{}, err
+	}
+	return extractScreenshotOutput(respRaw)
+}
+
+func extractScreenshotOutput(respRaw json.RawMessage) (toolOutput, error) {
+	var m map[string]any
+	if err := json.Unmarshal(respRaw, &m); err != nil {
+		return toolOutput{}, err
+	}
+	b64, _ := m["image_base64"].(string)
+	mime, _ := m["mime_type"].(string)
+	delete(m, "image_base64")
+	txt, err := marshalToolJSON(m)
+	if err != nil {
+		return toolOutput{}, err
+	}
+	var imgs []imageContent
+	if b64 != "" {
+		if mime == "" {
+			mime = "image/png"
+		}
+		imgs = append(imgs, imageContent{Data: b64, MimeType: mime})
+	}
+	return toolOutput{Text: txt, Images: imgs}, nil
+}
+
+func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput, error) {
+	var args map[string]any
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return toolOutput{}, err
+	}
+	action, _ := args["action"].(string)
+	action = strings.ToLower(strings.TrimSpace(action))
+	if action == "" {
+		return toolOutput{}, errors.New("action is required")
+	}
+
+	wid := jsonInt(args["window_id"])
+	pid := jsonInt(args["pid"])
+	app, _ := args["app"].(string)
+	ref, _ := args["ref"].(string)
+	coordSpace, _ := args["coord_space"].(string)
+
+	// Enforce app allowlist & sensitive-app blocklist before executing actions.
+	if action != "wait" || strings.TrimSpace(fmt.Sprint(args["wait_for_query"])) != "" && args["wait_for_query"] != nil {
+		if strings.TrimSpace(ref) == "" && strings.ToLower(coordSpace) != "image" {
+			if strings.ToLower(coordSpace) == "screen" && len(s.allowedApps) > 0 && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" {
+				return toolOutput{}, errors.New("global coord_space='screen' without window_id/app is disallowed when --allow-app is configured")
+			}
+			if wid > 0 || pid > 0 || strings.TrimSpace(app) != "" || strings.ToLower(coordSpace) != "screen" {
+				target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
+				if err != nil {
+					return toolOutput{}, err
+				}
+				if target != nil && wid == 0 && (action == "activate" || action == "raise" || action == "menu" || strings.ToLower(coordSpace) != "screen") {
+					args["window_id"] = target.WindowID
+				}
+			}
+		}
+	}
+
+	respRaw, err := s.cua.Call(ctx, "act", args)
+	if err != nil {
+		return toolOutput{}, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(respRaw, &m); err != nil {
+		return toolOutput{Text: string(respRaw)}, nil
+	}
+	var imgs []imageContent
+	if shot, ok := m["screenshot"].(map[string]any); ok {
+		b64, _ := shot["image_base64"].(string)
+		mime, _ := shot["mime_type"].(string)
+		delete(shot, "image_base64")
+		if b64 != "" {
+			if mime == "" {
+				mime = "image/png"
+			}
+			imgs = append(imgs, imageContent{Data: b64, MimeType: mime})
+		}
+	}
+	txt, err := marshalToolJSON(m)
+	if err != nil {
+		return toolOutput{}, err
+	}
+	return toolOutput{Text: txt, Images: imgs}, nil
+}
+
+func jsonInt(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	default:
+		return 0
+	}
+}

@@ -1,0 +1,1548 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+struct RectDTO: Codable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+}
+
+struct PointDTO: Codable {
+    var x: Double
+    var y: Double
+}
+
+struct DisplayDTO: Codable {
+    var id: UInt32
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var scale: Double
+    var main: Bool
+}
+
+struct WindowDTO: Codable {
+    var window_id: Int
+    var pid: Int32
+    var app: String
+    var bundle_name: String
+    var bundle_id: String
+    var title: String
+    var frontmost: Bool
+    var is_on_screen: Bool
+    var layer: Int
+    var bounds: RectDTO
+    var display_scale: Double
+}
+
+struct UINodeDTO: Codable {
+    var ref: String
+    var role: String
+    var subrole: String?
+    var title: String?
+    var description: String?
+    var value: String?
+    var placeholder: String?
+    var disabled: Bool?
+    var focused: Bool?
+    var selected: Bool?
+    var editable: Bool?
+    var secure: Bool?
+    var actions: [String]?
+    var box: [Double]?
+    var depth: Int
+}
+
+struct RefEntry {
+    let element: AXUIElement
+    let pid: pid_t
+    let appName: String
+    let bundleID: String
+    let windowID: Int
+    let windowBounds: CGRect
+    let secure: Bool
+}
+
+struct LastShotMapping {
+    let windowID: Int
+    let pid: pid_t
+    let appName: String
+    let bundleID: String
+    let bounds: CGRect
+    let imageWidth: Int
+    let imageHeight: Int
+    let scaleX: Double
+    let scaleY: Double
+}
+
+final class CUAHelper {
+    private var snapshotSeq: Int = 0
+    private var snapshotRefs: [Int: [String: RefEntry]] = [:]
+    private var latestRefs: [String: RefEntry] = [:]
+    private var unlockedPIDs: Set<pid_t> = []
+    private var lastShot: LastShotMapping?
+
+    private let interactiveRoles: Set<String> = [
+        "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
+        "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuItem", "AXMenuButton",
+        "AXMenuBarItem", "AXTab", "AXLink", "AXSlider", "AXIncrementor", "AXSwitch",
+        "AXDisclosureTriangle", "AXOutlineRow", "AXRow", "AXCell", "AXRadioGroup",
+        "AXSegmentedControl", "AXColorWell", "AXDateField", "AXSecureTextField"
+    ]
+
+    private let containerRoles: Set<String> = [
+        "AXGroup", "AXGenericElement", "AXSplitGroup", "AXSplitter", "AXLayoutArea",
+        "AXLayoutItem", "AXScrollArea", "AXUnknown", "AXWebArea"
+    ]
+
+    private let informativeRoles: Set<String> = [
+        "AXStaticText", "AXHeading", "AXImage", "AXToolbar", "AXTabGroup",
+        "AXSheet", "AXDialog", "AXList", "AXTable"
+    ]
+
+    private let primaryClickActions: Set<String> = [
+        "AXPress", "AXConfirm", "AXPick", "AXIncrement", "AXDecrement"
+    ]
+
+    private let usefulActions: Set<String> = [
+        "AXPress", "AXConfirm", "AXShowMenu", "AXIncrement", "AXDecrement",
+        "AXCancel", "AXRaise", "AXPick", "AXScrollToVisible"
+    ]
+
+    func run() {
+        while let line = readLine(strippingNewline: true) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                continue
+            }
+            guard let data = trimmed.data(using: .utf8),
+                  let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let op = req["op"] as? String
+            else {
+                emitError("invalid JSON request")
+                continue
+            }
+            let params = (req["params"] as? [String: Any]) ?? [:]
+            do {
+                let result = try dispatch(op: op, params: params)
+                emitOK(result)
+            } catch let err as HelperError {
+                emitError(err.message)
+            } catch {
+                emitError(error.localizedDescription)
+            }
+        }
+    }
+
+    struct HelperError: Error {
+        let message: String
+    }
+
+    private func emitOK(_ result: Any) {
+        let payload: [String: Any] = ["ok": true, "result": result]
+        writeJSON(payload)
+    }
+
+    private func emitError(_ message: String) {
+        let payload: [String: Any] = ["ok": false, "error": message]
+        writeJSON(payload)
+    }
+
+    private func writeJSON(_ obj: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+              let str = String(data: data, encoding: .utf8)
+        else {
+            fputs("{\"ok\":false,\"error\":\"failed to serialize response\"}\n", stdout)
+            fflush(stdout)
+            return
+        }
+        fputs(str + "\n", stdout)
+        fflush(stdout)
+    }
+
+    private func dispatch(op: String, params: [String: Any]) throws -> Any {
+        switch op {
+        case "status":
+            return opStatus()
+        case "list_windows":
+            return opListWindows(params: params)
+        case "inspect":
+            return try opInspect(params: params)
+        case "screenshot":
+            return try opScreenshot(params: params)
+        case "act":
+            return try opAct(params: params)
+        default:
+            throw HelperError(message: "unknown op \(op)")
+        }
+    }
+
+    // MARK: - Displays & Status
+
+    private func allDisplays() -> [DisplayDTO] {
+        let screens = NSScreen.screens
+        let primaryHeight = screens.first?.frame.height ?? 0
+        var out: [DisplayDTO] = []
+        for (idx, s) in screens.enumerated() {
+            let num = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? UInt32(idx)
+            let f = s.frame
+            let cgY = primaryHeight - f.origin.y - f.height
+            out.append(DisplayDTO(
+                id: num,
+                x: Double(f.origin.x),
+                y: Double(cgY),
+                width: Double(f.width),
+                height: Double(f.height),
+                scale: Double(s.backingScaleFactor),
+                main: idx == 0
+            ))
+        }
+        return out
+    }
+
+    private func displayScale(for rect: CGRect, displays: [DisplayDTO]) -> Double {
+        let cx = Double(rect.midX)
+        let cy = Double(rect.midY)
+        for d in displays {
+            if cx >= d.x && cx <= d.x + d.width && cy >= d.y && cy <= d.y + d.height {
+                return d.scale
+            }
+        }
+        return displays.first?.scale ?? 1.0
+    }
+
+    private func opStatus() -> [String: Any] {
+        let displays = allDisplays()
+        let front = NSWorkspace.shared.frontmostApplication
+        var frontInfo: [String: Any] = [:]
+        if let f = front {
+            frontInfo = [
+                "app": f.localizedName ?? "",
+                "bundle_id": f.bundleIdentifier ?? "",
+                "pid": Int(f.processIdentifier)
+            ]
+        }
+        return [
+            "accessibility": AXIsProcessTrusted(),
+            "screen_recording": CGPreflightScreenCaptureAccess(),
+            "frontmost_app": frontInfo,
+            "displays": displays.map { encodeDict($0) }
+        ]
+    }
+
+    // MARK: - Window Discovery
+
+    private func queryWindows(includeOffscreen: Bool, includeSmall: Bool, appFilter: String) -> [WindowDTO] {
+        let opts: CGWindowListOption = includeOffscreen
+            ? [.excludeDesktopElements]
+            : [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let rawList = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let displays = allDisplays()
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let filterLower = appFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var appCache: [pid_t: NSRunningApplication] = [:]
+        var out: [WindowDTO] = []
+
+        for info in rawList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            if layer != 0 {
+                continue
+            }
+            guard let wid = info[kCGWindowNumber as String] as? Int,
+                  let pidNum = info[kCGWindowOwnerPID as String] as? Int32,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
+            else {
+                continue
+            }
+            if !includeSmall && (rect.width < 30 || rect.height < 30) {
+                continue
+            }
+            let running: NSRunningApplication?
+            if let cached = appCache[pidNum] {
+                running = cached
+            } else {
+                let r = NSRunningApplication(processIdentifier: pidNum)
+                if let r { appCache[pidNum] = r }
+                running = r
+            }
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? running?.localizedName ?? ""
+            let bundleName = running?.bundleURL?.deletingPathExtension().lastPathComponent ?? ownerName
+            let bundleID = running?.bundleIdentifier ?? ""
+            let title = (info[kCGWindowName as String] as? String) ?? ""
+            let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+
+            if !filterLower.isEmpty {
+                let matchName = ownerName.lowercased().contains(filterLower)
+                let matchBundleName = bundleName.lowercased().contains(filterLower)
+                let matchBundle = bundleID.lowercased().contains(filterLower)
+                let matchTitle = title.lowercased().contains(filterLower)
+                if !matchName && !matchBundleName && !matchBundle && !matchTitle {
+                    continue
+                }
+            }
+
+            let dto = WindowDTO(
+                window_id: wid,
+                pid: pidNum,
+                app: ownerName,
+                bundle_name: bundleName,
+                bundle_id: bundleID,
+                title: title,
+                frontmost: pidNum == frontPID,
+                is_on_screen: onScreen,
+                layer: layer,
+                bounds: RectDTO(x: Double(rect.origin.x), y: Double(rect.origin.y), width: Double(rect.width), height: Double(rect.height)),
+                display_scale: displayScale(for: rect, displays: displays)
+            )
+            out.append(dto)
+        }
+        return out
+    }
+
+    private func opListWindows(params: [String: Any]) -> [String: Any] {
+        let includeOffscreen = (params["include_offscreen"] as? Bool) ?? false
+        let includeSmall = (params["include_small"] as? Bool) ?? false
+        let appFilter = (params["app"] as? String) ?? ""
+        let windows = queryWindows(includeOffscreen: includeOffscreen, includeSmall: includeSmall, appFilter: appFilter)
+        return [
+            "accessibility": AXIsProcessTrusted(),
+            "screen_recording": CGPreflightScreenCaptureAccess(),
+            "windows": windows.map { encodeDict($0) }
+        ]
+    }
+
+    private func resolveTargetWindow(params: [String: Any]) throws -> WindowDTO {
+        let all = queryWindows(includeOffscreen: true, includeSmall: false, appFilter: "")
+        if let wid = intParam(params["window_id"]), wid > 0 {
+            if let found = all.first(where: { $0.window_id == wid }) {
+                return found
+            }
+            throw HelperError(message: "window_id \(wid) not found")
+        }
+        if let pid = intParam(params["pid"]), pid > 0 {
+            if let found = all.first(where: { $0.pid == Int32(pid) && $0.is_on_screen }) ?? all.first(where: { $0.pid == Int32(pid) }) {
+                return found
+            }
+            throw HelperError(message: "no visible window found for pid \(pid)")
+        }
+        if let app = (params["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+            let lower = app.lowercased()
+            let exact = all.filter { $0.app.lowercased() == lower || $0.bundle_name.lowercased() == lower || $0.bundle_id.lowercased() == lower }
+            if let w = exact.first(where: { $0.is_on_screen }) ?? exact.first {
+                return w
+            }
+            let partial = all.filter { $0.app.lowercased().contains(lower) || $0.bundle_name.lowercased().contains(lower) || $0.bundle_id.lowercased().contains(lower) }
+            if let w = partial.first(where: { $0.is_on_screen }) ?? partial.first {
+                return w
+            }
+            throw HelperError(message: "no window found matching app \(app)")
+        }
+        if let front = all.first(where: { $0.frontmost && $0.is_on_screen }) ?? all.first(where: { $0.is_on_screen }) {
+            return front
+        }
+        throw HelperError(message: "no visible desktop windows found")
+    }
+
+    // MARK: - Accessibility Tree Inspection
+
+    private func requireAccessibility() throws {
+        if !AXIsProcessTrusted() {
+            throw HelperError(message: "macOS Accessibility permission is required; grant access to your terminal/host app in System Settings -> Privacy & Security -> Accessibility")
+        }
+    }
+
+    private func unlockWebAccessibility(appElement: AXUIElement, pid: pid_t) {
+        let isNew = !unlockedPIDs.contains(pid)
+        _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        if isNew {
+            unlockedPIDs.insert(pid)
+            // Give Chromium/Electron renderers a brief moment on first unlock to materialize AXWebArea.
+            usleep(90_000)
+        }
+    }
+
+    private func axString(_ el: AXUIElement, _ attr: String) -> String? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success, let val = raw else {
+            return nil
+        }
+        if let s = val as? String {
+            return s
+        }
+        if let num = val as? NSNumber {
+            return num.stringValue
+        }
+        return nil
+    }
+
+    private func axBool(_ el: AXUIElement, _ attr: String) -> Bool? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success, let val = raw else {
+            return nil
+        }
+        if let b = val as? Bool { return b }
+        if let n = val as? NSNumber { return n.boolValue }
+        return nil
+    }
+
+    private func axPoint(_ el: AXUIElement, _ attr: String) -> CGPoint? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success, let val = raw else {
+            return nil
+        }
+        guard CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero
+        if AXValueGetValue(val as! AXValue, .cgPoint, &pt) {
+            return pt
+        }
+        return nil
+    }
+
+    private func axSize(_ el: AXUIElement, _ attr: String) -> CGSize? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success, let val = raw else {
+            return nil
+        }
+        guard CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+        var sz = CGSize.zero
+        if AXValueGetValue(val as! AXValue, .cgSize, &sz) {
+            return sz
+        }
+        return nil
+    }
+
+    private func axFrame(_ el: AXUIElement) -> CGRect? {
+        guard let pt = axPoint(el, kAXPositionAttribute),
+              let sz = axSize(el, kAXSizeAttribute),
+              sz.width > 0, sz.height > 0
+        else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    private func axActions(_ el: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success, let list = names as? [String] else {
+            return []
+        }
+        return list.filter { usefulActions.contains($0) }
+    }
+
+    private func axIsSettable(_ el: AXUIElement, _ attr: String) -> Bool {
+        var settable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(el, attr as CFString, &settable) == .success && settable.boolValue
+    }
+
+    private func axChildren(_ el: AXUIElement, role: String) -> [AXUIElement] {
+        if role == "AXTable" || role == "AXOutline" || role == "AXList" {
+            var vis: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute as CFString, &vis) == .success,
+               let arr = vis as? [AXUIElement], !arr.isEmpty
+            {
+                return arr
+            }
+        }
+        var raw: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &raw) == .success,
+           let arr = raw as? [AXUIElement]
+        {
+            return arr
+        }
+        return []
+    }
+
+    private func findAXWindow(for win: WindowDTO) -> AXUIElement? {
+        let appEl = AXUIElementCreateApplication(win.pid)
+        unlockWebAccessibility(appElement: appEl, pid: win.pid)
+
+        var rawWins: CFTypeRef?
+        let targetRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWins) == .success,
+           let axWins = rawWins as? [AXUIElement], !axWins.isEmpty
+        {
+            // 1. Best match by bounds proximity + title.
+            var best: AXUIElement?
+            var bestScore = Double.greatestFiniteMagnitude
+            for candidate in axWins {
+                if let frame = axFrame(candidate) {
+                    let dist = abs(frame.origin.x - targetRect.origin.x)
+                        + abs(frame.origin.y - targetRect.origin.y)
+                        + abs(frame.width - targetRect.width)
+                        + abs(frame.height - targetRect.height)
+                    var score = Double(dist)
+                    if !win.title.isEmpty, axString(candidate, kAXTitleAttribute) == win.title {
+                        score -= 10.0
+                    }
+                    if score < bestScore {
+                        bestScore = score
+                        best = candidate
+                    }
+                }
+            }
+            if let best, bestScore < 40.0 {
+                return best
+            }
+            if !win.title.isEmpty, let byTitle = axWins.first(where: { axString($0, kAXTitleAttribute) == win.title }) {
+                return byTitle
+            }
+            return axWins.first
+        }
+
+        var focused: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+           let f = focused
+        {
+            return (f as! AXUIElement)
+        }
+        var mainWin: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &mainWin) == .success,
+           let m = mainWin
+        {
+            return (m as! AXUIElement)
+        }
+        return nil
+    }
+
+    private func truncateText(_ s: String?, limit: Int = 180) -> String? {
+        guard let s else { return nil }
+        let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return nil }
+        if clean.count <= limit { return clean }
+        return String(clean.prefix(limit)) + "..."
+    }
+
+    private func findDescendantBySubrole(_ root: AXUIElement, subrole: String, maxDepth: Int = 14) -> AXUIElement? {
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var idx = 0
+        var visited = 0
+        while idx < queue.count && visited < 4000 {
+            let (el, depth) = queue[idx]
+            idx += 1
+            visited += 1
+            if let sr = axString(el, kAXSubroleAttribute), sr == subrole {
+                if let frame = axFrame(el), frame.width > 50, frame.height > 50 {
+                    return el
+                }
+            }
+            if depth >= maxDepth { continue }
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            for child in axChildren(el, role: role) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return nil
+    }
+
+    private func opInspect(params: [String: Any]) throws -> [String: Any] {
+        try requireAccessibility()
+        let win = try resolveTargetWindow(params: params)
+        guard let axWin = findAXWindow(for: win) else {
+            throw HelperError(message: "could not access Accessibility tree for \(win.app) (window_id=\(win.window_id))")
+        }
+
+        let maxDepth = min(max(intParam(params["max_depth"]) ?? 14, 1), 30)
+        let maxNodes = min(max(intParam(params["max_nodes"]) ?? 200, 10), 500)
+        let interactiveOnly = (params["interactive_only"] as? Bool) ?? false
+        let includeMenus = (params["include_menus"] as? Bool) ?? false
+        let query = ((params["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let subroleRoot = ((params["subrole_root"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let winRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+        var walkRoot: AXUIElement = axWin
+        var originRect = winRect
+        var subroleRootFound: Bool?
+        if !subroleRoot.isEmpty {
+            if let found = findDescendantBySubrole(axWin, subrole: subroleRoot) {
+                walkRoot = found
+                if let f = axFrame(found) {
+                    originRect = f
+                }
+                subroleRootFound = true
+            } else {
+                subroleRootFound = false
+            }
+        }
+
+        snapshotSeq += 1
+        let snapID = snapshotSeq
+        var snapMap: [String: RefEntry] = [:]
+        var nodes: [UINodeDTO] = []
+        var refCounter = 0
+        var visited = 0
+        let maxVisited = 12000
+        let maxRawDepth = 64
+        var truncated = false
+
+        func walk(_ el: AXUIElement, semanticDepth: Int, rawDepth: Int, parentLabel: String?) {
+            if semanticDepth > maxDepth || rawDepth > maxRawDepth || nodes.count >= maxNodes || visited >= maxVisited {
+                if nodes.count >= maxNodes || visited >= maxVisited {
+                    truncated = true
+                }
+                return
+            }
+            visited += 1
+
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            let subrole = axString(el, kAXSubroleAttribute)
+            let isSecure = (role == "AXSecureTextField" || subrole == "AXSecureTextField")
+            let title = truncateText(axString(el, kAXTitleAttribute))
+            let desc = truncateText(axString(el, kAXDescriptionAttribute))
+            let placeholder = truncateText(axString(el, kAXPlaceholderValueAttribute))
+            let val: String? = isSecure ? "[REDACTED]" : truncateText(axString(el, kAXValueAttribute))
+            let enabled = axBool(el, kAXEnabledAttribute) ?? true
+            let focused = axBool(el, kAXFocusedAttribute) ?? false
+            let selected = axBool(el, kAXSelectedAttribute)
+            let actions = axActions(el)
+            let editable = !isSecure && axIsSettable(el, kAXValueAttribute)
+
+            let primaryLabel = title ?? desc ?? val
+            let hasLabel = (primaryLabel != nil || placeholder != nil)
+            let hasPrimaryAction = actions.contains { primaryClickActions.contains($0) }
+            let isContainer = containerRoles.contains(role)
+
+            // Prune unlabeled layout containers (e.g. Chrome/React AXGroup divs that only advertise AXShowMenu).
+            let isInteractive: Bool
+            if isContainer {
+                isInteractive = (editable || hasPrimaryAction) && hasLabel
+            } else {
+                isInteractive = interactiveRoles.contains(role) || editable || hasPrimaryAction
+            }
+            let isInformative = informativeRoles.contains(role) && hasLabel
+
+            // Skip redundant child AXStaticText that merely repeats its parent button/link label.
+            var keep = isInteractive || (!interactiveOnly && isInformative)
+            if keep && role == "AXStaticText" && !editable && parentLabel != nil && primaryLabel == parentLabel {
+                keep = false
+            }
+            if keep && !hasLabel && !editable && (role == "AXButton" || role == "AXCell" || role == "AXRow" || role == "AXOutlineRow") && actions.isEmpty {
+                keep = false
+            }
+            if keep && !query.isEmpty {
+                let hay = [role, subrole ?? "", title ?? "", desc ?? "", val ?? "", placeholder ?? ""]
+                    .joined(separator: " ")
+                    .lowercased()
+                if !hay.contains(query) {
+                    keep = false
+                }
+            }
+
+            let frame = keep ? axFrame(el) : nil
+            if keep, let f = frame, (f.width < 1 || f.height < 1) && !hasLabel {
+                keep = false
+            }
+
+            if keep {
+                var box: [Double]?
+                if let f = frame {
+                    let rx = round1(Double(f.origin.x - originRect.origin.x))
+                    let ry = round1(Double(f.origin.y - originRect.origin.y))
+                    box = [rx, ry, round1(Double(f.width)), round1(Double(f.height))]
+                }
+                refCounter += 1
+                let ref = "e\(refCounter)"
+                let entry = RefEntry(
+                    element: el,
+                    pid: win.pid,
+                    appName: win.app,
+                    bundleID: win.bundle_id,
+                    windowID: win.window_id,
+                    windowBounds: winRect,
+                    secure: isSecure
+                )
+                snapMap[ref] = entry
+                snapMap["s\(snapID):\(ref)"] = entry
+
+                nodes.append(UINodeDTO(
+                    ref: ref,
+                    role: role,
+                    subrole: subrole,
+                    title: title,
+                    description: desc != title ? desc : nil,
+                    value: val != title ? val : nil,
+                    placeholder: placeholder,
+                    disabled: enabled ? nil : true,
+                    focused: focused ? true : nil,
+                    selected: selected == true ? true : nil,
+                    editable: editable ? true : nil,
+                    secure: isSecure ? true : nil,
+                    actions: actions.isEmpty ? nil : actions,
+                    box: box,
+                    depth: semanticDepth
+                ))
+            }
+
+            let nextSemantic = keep ? semanticDepth + 1 : semanticDepth
+            let nextParentLabel = keep ? primaryLabel : parentLabel
+            let children = axChildren(el, role: role)
+            for child in children {
+                if nodes.count >= maxNodes || visited >= maxVisited {
+                    truncated = true
+                    break
+                }
+                walk(child, semanticDepth: nextSemantic, rawDepth: rawDepth + 1, parentLabel: nextParentLabel)
+            }
+        }
+
+        if subroleRootFound != false {
+            walk(walkRoot, semanticDepth: 0, rawDepth: 0, parentLabel: nil)
+        }
+
+        // Retain the last 5 snapshots so recently issued desktop & mobile refs remain valid.
+        snapshotRefs[snapID] = snapMap
+        for oldID in snapshotRefs.keys where oldID < snapID - 4 {
+            snapshotRefs.removeValue(forKey: oldID)
+        }
+        latestRefs = snapMap
+
+        var result: [String: Any] = [
+            "snapshot": snapID,
+            "window": encodeDict(win),
+            "node_count": nodes.count,
+            "truncated": truncated,
+            "nodes": nodes.map { encodeDict($0) }
+        ]
+        if let found = subroleRootFound {
+            result["subrole_root_found"] = found
+            if found {
+                result["root_bounds"] = encodeDict(RectDTO(
+                    x: round1(Double(originRect.origin.x)),
+                    y: round1(Double(originRect.origin.y)),
+                    width: round1(Double(originRect.width)),
+                    height: round1(Double(originRect.height))
+                ))
+            }
+        }
+
+        if includeMenus {
+            result["menus"] = collectTopMenus(pid: win.pid)
+        }
+        return result
+    }
+
+    private func collectTopMenus(pid: pid_t) -> [[String: Any]] {
+        let appEl = AXUIElementCreateApplication(pid)
+        var rawBar: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &rawBar) == .success,
+              let bar = rawBar
+        else {
+            return []
+        }
+        let barEl = bar as! AXUIElement
+        var out: [[String: Any]] = []
+        for item in axChildren(barEl, role: "AXMenuBar") {
+            guard let title = truncateText(axString(item, kAXTitleAttribute)), title != "Apple" else {
+                continue
+            }
+            var subTitles: [String] = []
+            for subMenu in axChildren(item, role: "AXMenuBarItem") {
+                for menuItem in axChildren(subMenu, role: "AXMenu") {
+                    if let sub = truncateText(axString(menuItem, kAXTitleAttribute)) {
+                        subTitles.append(sub)
+                    }
+                    if subTitles.count >= 40 { break }
+                }
+            }
+            out.append(["menu": title, "items": subTitles])
+        }
+        return out
+    }
+
+    // MARK: - Silent Window Screenshot
+
+    private func opScreenshot(params: [String: Any]) throws -> [String: Any] {
+        if !CGPreflightScreenCaptureAccess() {
+            throw HelperError(message: "macOS Screen Recording permission is required; grant access to your terminal/host app in System Settings -> Privacy & Security -> Screen & System Audio Recording")
+        }
+        let fullScreen = (params["full_screen"] as? Bool) ?? false
+        let maxDim = min(max(intParam(params["max_dim"]) ?? 1280, 320), 2048)
+        let format = ((params["format"] as? String) ?? "png").lowercased()
+        let quality = min(max(doubleParam(params["quality"]) ?? 0.85, 0.3), 1.0)
+
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gbx-cua-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        var targetWin: WindowDTO?
+        var logicalBounds = CGRect.zero
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        if fullScreen {
+            proc.arguments = ["-x", "-m", tmpURL.path]
+            let displays = allDisplays()
+            if let main = displays.first {
+                logicalBounds = CGRect(x: main.x, y: main.y, width: main.width, height: main.height)
+            }
+        } else {
+            let win = try resolveTargetWindow(params: params)
+            targetWin = win
+            logicalBounds = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+            proc.arguments = ["-x", "-o", "-l", String(win.window_id), tmpURL.path]
+        }
+
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw HelperError(message: "screencapture failed (exit \(proc.terminationStatus)): \(errText.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+
+        guard let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil),
+              var cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        else {
+            throw HelperError(message: "failed to decode captured screenshot image")
+        }
+
+        // Optional window-relative logical crop (works silently on background windows too).
+        if let region = params["region"] as? [String: Any],
+           let rx = doubleParam(region["x"]),
+           let ry = doubleParam(region["y"]),
+           let rw = doubleParam(region["width"]),
+           let rh = doubleParam(region["height"]),
+           rw > 4, rh > 4, logicalBounds.width > 0, logicalBounds.height > 0
+        {
+            let pxPerPtX = Double(cgImg.width) / Double(logicalBounds.width)
+            let pxPerPtY = Double(cgImg.height) / Double(logicalBounds.height)
+            let cropRect = CGRect(
+                x: max(0, rx * pxPerPtX),
+                y: max(0, ry * pxPerPtY),
+                width: min(Double(cgImg.width), rw * pxPerPtX),
+                height: min(Double(cgImg.height), rh * pxPerPtY)
+            ).integral
+            if let cropped = cgImg.cropping(to: cropRect) {
+                cgImg = cropped
+                logicalBounds = CGRect(
+                    x: logicalBounds.origin.x + CGFloat(rx),
+                    y: logicalBounds.origin.y + CGFloat(ry),
+                    width: CGFloat(rw),
+                    height: CGFloat(rh)
+                )
+            }
+        }
+
+        // Downscale cleanly to control multimodal token & payload size.
+        let origW = cgImg.width
+        let origH = cgImg.height
+        let longest = max(origW, origH)
+        if longest > maxDim {
+            let ratio = Double(maxDim) / Double(longest)
+            let newW = max(1, Int((Double(origW) * ratio).rounded()))
+            let newH = max(1, Int((Double(origH) * ratio).rounded()))
+            if let scaled = resizeImage(cgImg, width: newW, height: newH) {
+                cgImg = scaled
+            }
+        }
+
+        let (encoded, mime) = try encodeImage(cgImg, format: format, quality: quality)
+        let imgW = cgImg.width
+        let imgH = cgImg.height
+        let scaleX = imgW > 0 ? Double(logicalBounds.width) / Double(imgW) : 1.0
+        let scaleY = imgH > 0 ? Double(logicalBounds.height) / Double(imgH) : 1.0
+
+        lastShot = LastShotMapping(
+            windowID: targetWin?.window_id ?? 0,
+            pid: targetWin?.pid ?? 0,
+            appName: targetWin?.app ?? "",
+            bundleID: targetWin?.bundle_id ?? "",
+            bounds: logicalBounds,
+            imageWidth: imgW,
+            imageHeight: imgH,
+            scaleX: scaleX,
+            scaleY: scaleY
+        )
+
+        var out: [String: Any] = [
+            "full_screen": fullScreen,
+            "bounds": encodeDict(RectDTO(x: Double(logicalBounds.origin.x), y: Double(logicalBounds.origin.y), width: Double(logicalBounds.width), height: Double(logicalBounds.height))),
+            "image_width": imgW,
+            "image_height": imgH,
+            "scale_x": round4(scaleX),
+            "scale_y": round4(scaleY),
+            "mime_type": mime,
+            "bytes": encoded.count,
+            "image_base64": encoded.base64EncodedString()
+        ]
+        if let w = targetWin {
+            out["window"] = encodeDict(w)
+        }
+        return out
+    }
+
+    private func resizeImage(_ img: CGImage, width: Int, height: Int) -> CGImage? {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
+    }
+
+    private func encodeImage(_ img: CGImage, format: String, quality: Double) throws -> (Data, String) {
+        let data = NSMutableData()
+        let isJPEG = (format == "jpeg" || format == "jpg")
+        let uti = (isJPEG ? UTType.jpeg.identifier : UTType.png.identifier) as CFString
+        guard let dest = CGImageDestinationCreateWithData(data, uti, 1, nil) else {
+            throw HelperError(message: "failed to create image encoder")
+        }
+        if isJPEG {
+            let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+            CGImageDestinationAddImage(dest, img, opts as CFDictionary)
+        } else {
+            CGImageDestinationAddImage(dest, img, nil)
+        }
+        guard CGImageDestinationFinalize(dest) else {
+            throw HelperError(message: "failed to encode image")
+        }
+        return (data as Data, isJPEG ? "image/jpeg" : "image/png")
+    }
+
+    // MARK: - Actions
+
+    private func lookupRef(_ ref: String) throws -> RefEntry {
+        let key = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let e = latestRefs[key] {
+            return e
+        }
+        for (_, map) in snapshotRefs {
+            if let e = map[key] {
+                return e
+            }
+        }
+        throw HelperError(message: "unknown or expired ui ref \(ref); call ui_inspect again to refresh refs")
+    }
+
+    private func activateApp(pid: pid_t, axWin: AXUIElement? = nil) {
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            app.activate(options: [])
+            usleep(120_000)
+        }
+        if let axWin {
+            _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            usleep(60_000)
+        }
+    }
+
+    private func resolveScreenPoint(params: [String: Any]) throws -> (CGPoint, pid_t?) {
+        if let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
+            let entry = try lookupRef(ref)
+            if let frame = axFrame(entry.element) {
+                return (CGPoint(x: frame.midX, y: frame.midY), entry.pid)
+            }
+            throw HelperError(message: "element \(ref) has no screen bounds; call ui_inspect to refresh")
+        }
+
+        guard let x = doubleParam(params["x"]), let y = doubleParam(params["y"]) else {
+            throw HelperError(message: "either 'ref' or numeric 'x' and 'y' coordinates are required")
+        }
+        let coordSpace = ((params["coord_space"] as? String) ?? "").lowercased()
+        let hasWindowTarget = (intParam(params["window_id"]) ?? 0) > 0
+            || (intParam(params["pid"]) ?? 0) > 0
+            || !(((params["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+        if coordSpace == "image" {
+            guard let shot = lastShot else {
+                throw HelperError(message: "coord_space='image' requires a prior ui_screenshot call")
+            }
+            let sx = Double(shot.bounds.origin.x) + x * shot.scaleX
+            let sy = Double(shot.bounds.origin.y) + y * shot.scaleY
+            return (CGPoint(x: sx, y: sy), shot.pid > 0 ? shot.pid : nil)
+        }
+        if coordSpace == "window" || (coordSpace.isEmpty && hasWindowTarget) {
+            let win = try resolveTargetWindow(params: params)
+            return (CGPoint(x: win.bounds.x + x, y: win.bounds.y + y), win.pid)
+        }
+        return (CGPoint(x: x, y: y), nil)
+    }
+
+    private func parseModifiers(_ raw: Any?) -> CGEventFlags {
+        var flags: CGEventFlags = []
+        guard let arr = raw as? [String] else { return flags }
+        for m in arr {
+            switch m.lowercased() {
+            case "cmd", "command", "meta", "super": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "alt", "option", "opt": flags.insert(.maskAlternate)
+            case "ctrl", "control": flags.insert(.maskControl)
+            default: break
+            }
+        }
+        return flags
+    }
+
+    private func postMouseClick(at pt: CGPoint, button: CGMouseButton, clickCount: Int64, flags: CGEventFlags, pid: pid_t?, background: Bool, restoreCursor: Bool, holdMs: Int = 30) {
+        let prevLoc = CGEvent(source: nil)?.location
+        let downType: CGEventType
+        let upType: CGEventType
+        switch button {
+        case .right:
+            downType = .rightMouseDown
+            upType = .rightMouseUp
+        case .center:
+            downType = .otherMouseDown
+            upType = .otherMouseUp
+        default:
+            downType = .leftMouseDown
+            upType = .leftMouseUp
+        }
+
+        func emit(_ ev: CGEvent?) {
+            guard let ev else { return }
+            if !flags.isEmpty { ev.flags = flags }
+            if background, let pid, pid > 0 {
+                ev.postToPid(pid)
+            } else {
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+
+        if !background {
+            emit(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: button))
+            usleep(25_000)
+        }
+        let clampedHold = min(max(holdMs, 20), 5000)
+        for c in 1...max(1, clickCount) {
+            let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: button)
+            down?.setIntegerValueField(.mouseEventClickState, value: c)
+            let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: button)
+            up?.setIntegerValueField(.mouseEventClickState, value: c)
+            emit(down)
+            usleep(useconds_t(clampedHold * 1000))
+            emit(up)
+            if c < clickCount { usleep(50_000) }
+        }
+        if restoreCursor, !background, let prev = prevLoc {
+            usleep(35_000)
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: prev, mouseButton: .left)?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postUnicodeText(_ text: String, pid: pid_t?, background: Bool) {
+        let utf16 = Array(text.utf16)
+        var i = 0
+        while i < utf16.count {
+            var end = min(i + 16, utf16.count)
+            // Do not split a UTF-16 surrogate pair across events.
+            if end < utf16.count && utf16[end - 1] >= 0xD800 && utf16[end - 1] <= 0xDBFF {
+                end -= 1
+            }
+            if end <= i { end = min(i + 2, utf16.count) }
+            var chunk = Array(utf16[i..<end])
+            let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+            let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+            down?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            if background, let pid, pid > 0 {
+                down?.postToPid(pid)
+                up?.postToPid(pid)
+            } else {
+                down?.post(tap: .cghidEventTap)
+                up?.post(tap: .cghidEventTap)
+            }
+            usleep(12_000)
+            i = end
+        }
+    }
+
+    private func pasteTextPreservingClipboard(_ text: String, pid: pid_t?, background: Bool) {
+        let pb = NSPasteboard.general
+        var saved: [[NSPasteboard.PasteboardType: Data]] = []
+        if let items = pb.pasteboardItems {
+            for item in items {
+                var map: [NSPasteboard.PasteboardType: Data] = [:]
+                for t in item.types {
+                    if let d = item.data(forType: t) {
+                        map[t] = d
+                    }
+                }
+                if !map.isEmpty { saved.append(map) }
+            }
+        }
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        usleep(30_000)
+        postKey(code: 9, flags: .maskCommand, pid: pid, background: background) // 'v'
+        usleep(120_000)
+
+        pb.clearContents()
+        if !saved.isEmpty {
+            var restored: [NSPasteboardItem] = []
+            for map in saved {
+                let item = NSPasteboardItem()
+                for (t, d) in map {
+                    item.setData(d, forType: t)
+                }
+                restored.append(item)
+            }
+            pb.writeObjects(restored)
+        }
+    }
+
+    private func postKey(code: CGKeyCode, flags: CGEventFlags, pid: pid_t?, background: Bool) {
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)
+        let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+        if !flags.isEmpty {
+            down?.flags = flags
+            up?.flags = flags
+        }
+        if background, let pid, pid > 0 {
+            down?.postToPid(pid)
+            usleep(20_000)
+            up?.postToPid(pid)
+        } else {
+            down?.post(tap: .cghidEventTap)
+            usleep(20_000)
+            up?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func triggerMenuPath(pid: pid_t, path: [String]) throws {
+        guard !path.isEmpty else { throw HelperError(message: "menu_path must not be empty") }
+        let appEl = AXUIElementCreateApplication(pid)
+        var rawBar: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &rawBar) == .success,
+              let bar = rawBar
+        else {
+            throw HelperError(message: "unable to access application menu bar")
+        }
+        var current = bar as! AXUIElement
+        for (idx, segment) in path.enumerated() {
+            let want = segment.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let candidates = findMenuCandidates(in: current)
+            guard let match = candidates.first(where: { (axString($0, kAXTitleAttribute) ?? "").lowercased() == want })
+                ?? candidates.first(where: { (axString($0, kAXTitleAttribute) ?? "").lowercased().contains(want) })
+            else {
+                throw HelperError(message: "menu item \(segment) not found at depth \(idx)")
+            }
+            if idx == path.count - 1 {
+                let err = AXUIElementPerformAction(match, kAXPressAction as CFString)
+                if err != .success {
+                    throw HelperError(message: "AXPress on menu item \(segment) failed (code \(err.rawValue))")
+                }
+                return
+            }
+            current = match
+        }
+    }
+
+    private func findMenuCandidates(in el: AXUIElement) -> [AXUIElement] {
+        let direct = axChildren(el, role: "")
+        var out: [AXUIElement] = []
+        for child in direct {
+            let role = axString(child, kAXRoleAttribute) ?? ""
+            if role == "AXMenu" {
+                out.append(contentsOf: axChildren(child, role: "AXMenu"))
+            } else {
+                out.append(child)
+            }
+        }
+        return out
+    }
+
+    private func opAct(params: [String: Any]) throws -> [String: Any] {
+        try requireAccessibility()
+        let action = ((params["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if action.isEmpty {
+            throw HelperError(message: "action is required")
+        }
+
+        let background = (params["background"] as? Bool) ?? false
+        let restoreCursor = (params["restore_cursor"] as? Bool) ?? true
+        let shouldActivate = (params["activate"] as? Bool) ?? !background
+        let fallbackClick = (params["fallback_click"] as? Bool) ?? true
+        var detail: [String: Any] = ["action": action]
+        var actedWindowID: Int = intParam(params["window_id"]) ?? 0
+        if actedWindowID == 0,
+           let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ref.isEmpty,
+           let entry = try? lookupRef(ref)
+        {
+            actedWindowID = entry.windowID
+        }
+        if actedWindowID == 0, ((params["coord_space"] as? String) ?? "").lowercased() == "image", let shot = lastShot, shot.windowID > 0 {
+            actedWindowID = shot.windowID
+        }
+
+        switch action {
+        case "activate", "raise":
+            let win = try resolveTargetWindow(params: params)
+            let axWin = findAXWindow(for: win)
+            activateApp(pid: win.pid, axWin: axWin)
+            detail["window_id"] = win.window_id
+            detail["app"] = win.app
+            detail["method"] = "activate"
+
+        case "press":
+            guard let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {
+                throw HelperError(message: "press requires 'ref'")
+            }
+            let entry = try lookupRef(ref)
+            let err = AXUIElementPerformAction(entry.element, kAXPressAction as CFString)
+            if err == .success {
+                detail["method"] = "ax_press"
+                detail["ref"] = ref
+            } else if fallbackClick, let frame = axFrame(entry.element) {
+                if shouldActivate { activateApp(pid: entry.pid) }
+                let pt = CGPoint(x: frame.midX, y: frame.midY)
+                postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: entry.pid, background: background, restoreCursor: restoreCursor)
+                detail["method"] = "fallback_click"
+                detail["ref"] = ref
+                detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
+            } else {
+                throw HelperError(message: "AXPress on \(ref) failed (code \(err.rawValue))")
+            }
+
+        case "set_value":
+            guard let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {
+                throw HelperError(message: "set_value requires 'ref'")
+            }
+            let text = (params["text"] as? String) ?? ""
+            let entry = try lookupRef(ref)
+            if entry.secure {
+                throw HelperError(message: "refusing to modify secure password field \(ref)")
+            }
+            if axIsSettable(entry.element, kAXValueAttribute) {
+                let err = AXUIElementSetAttributeValue(entry.element, kAXValueAttribute as CFString, text as CFTypeRef)
+                if err != .success {
+                    throw HelperError(message: "AXSetValue on \(ref) failed (code \(err.rawValue))")
+                }
+                detail["method"] = "ax_set_value"
+                detail["ref"] = ref
+                if (params["press_enter"] as? Bool) == true {
+                    let confirmErr = AXUIElementPerformAction(entry.element, kAXConfirmAction as CFString)
+                    if confirmErr != .success {
+                        postKey(code: 36, flags: [], pid: entry.pid, background: background)
+                    }
+                }
+            } else {
+                throw HelperError(message: "element \(ref) does not allow AXValue setting; use action='type' instead")
+            }
+
+        case "focus":
+            guard let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {
+                throw HelperError(message: "focus requires 'ref'")
+            }
+            let entry = try lookupRef(ref)
+            if shouldActivate { activateApp(pid: entry.pid) }
+            _ = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            detail["method"] = "ax_focus"
+            detail["ref"] = ref
+
+        case "menu":
+            let win = try resolveTargetWindow(params: params)
+            let menuPath = (params["menu_path"] as? [String]) ?? []
+            try triggerMenuPath(pid: win.pid, path: menuPath)
+            detail["method"] = "ax_menu"
+            detail["menu_path"] = menuPath
+
+        case "click", "double_click", "right_click", "move":
+            let (pt, targetPID) = try resolveScreenPoint(params: params)
+            if action != "move", shouldActivate, let pid = targetPID {
+                activateApp(pid: pid)
+            }
+            let flags = parseModifiers(params["modifiers"])
+            if action == "move" {
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            } else {
+                let button: CGMouseButton = (action == "right_click") ? .right : .left
+                let count: Int64 = (action == "double_click") ? 2 : 1
+                let holdMs = intParam(params["hold_ms"]) ?? 30
+                postMouseClick(at: pt, button: button, clickCount: count, flags: flags, pid: targetPID, background: background, restoreCursor: restoreCursor, holdMs: holdMs)
+            }
+            detail["method"] = background ? "cg_pid" : "cg_hid"
+            detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
+
+        case "drag":
+            guard let fx = doubleParam(params["from_x"]),
+                  let fy = doubleParam(params["from_y"]),
+                  let tx = doubleParam(params["to_x"]),
+                  let ty = doubleParam(params["to_y"])
+            else {
+                throw HelperError(message: "drag requires from_x, from_y, to_x, to_y")
+            }
+            var p1Params = params
+            p1Params["x"] = fx; p1Params["y"] = fy
+            var p2Params = params
+            p2Params["x"] = tx; p2Params["y"] = ty
+            let (startPt, targetPID) = try resolveScreenPoint(params: p1Params)
+            let (endPt, _) = try resolveScreenPoint(params: p2Params)
+            if shouldActivate, let pid = targetPID { activateApp(pid: pid) }
+            let durationMs = min(max(intParam(params["duration_ms"]) ?? 250, 50), 3000)
+            let prevLoc = CGEvent(source: nil)?.location
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: startPt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            usleep(30_000)
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: startPt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            let steps = 12
+            let stepSleep = UInt32((durationMs * 1000) / steps)
+            for s in 1...steps {
+                let t = CGFloat(s) / CGFloat(steps)
+                let cur = CGPoint(x: startPt.x + (endPt.x - startPt.x) * t, y: startPt.y + (endPt.y - startPt.y) * t)
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: cur, mouseButton: .left)?.post(tap: .cghidEventTap)
+                usleep(stepSleep)
+            }
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: endPt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            if restoreCursor, let prev = prevLoc {
+                usleep(35_000)
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: prev, mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+            detail["from"] = ["x": round1(Double(startPt.x)), "y": round1(Double(startPt.y))]
+            detail["to"] = ["x": round1(Double(endPt.x)), "y": round1(Double(endPt.y))]
+
+        case "scroll":
+            let (pt, targetPID) = try resolveScreenPoint(params: params)
+            let dx = Int32(intParam(params["dx"]) ?? 0)
+            let dy = Int32(intParam(params["dy"]) ?? -5)
+            let prevLoc = CGEvent(source: nil)?.location
+            if shouldActivate, let pid = targetPID { activateApp(pid: pid) }
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            usleep(25_000)
+            let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+            if background, let pid = targetPID, pid > 0 {
+                ev?.postToPid(pid)
+            } else {
+                ev?.post(tap: .cghidEventTap)
+            }
+            if restoreCursor, !background, let prev = prevLoc {
+                usleep(35_000)
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: prev, mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+            detail["dx"] = Int(dx)
+            detail["dy"] = Int(dy)
+
+        case "type":
+            let text = (params["text"] as? String) ?? ""
+            if text.isEmpty { throw HelperError(message: "type requires non-empty 'text'") }
+            let method = ((params["method"] as? String) ?? "auto").lowercased()
+            let clearFirst = (params["clear"] as? Bool) ?? false
+            let pressEnter = (params["press_enter"] as? Bool) ?? false
+
+            var targetPID: pid_t?
+            if let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
+                let entry = try lookupRef(ref)
+                if entry.secure {
+                    throw HelperError(message: "refusing to type into secure password field \(ref)")
+                }
+                targetPID = entry.pid
+                // AX direct set_value works silently in background when available (including multiline AXTextArea).
+                let elRole = axString(entry.element, kAXRoleAttribute) ?? ""
+                let allowAXSet = method == "auto" && axIsSettable(entry.element, kAXValueAttribute) && (!text.contains("\n") || elRole == "AXTextArea")
+                if allowAXSet {
+                    let finalText: String
+                    if clearFirst {
+                        finalText = text
+                    } else if let cur = axString(entry.element, kAXValueAttribute), !cur.isEmpty {
+                        finalText = cur + text
+                    } else {
+                        finalText = text
+                    }
+                    if AXUIElementSetAttributeValue(entry.element, kAXValueAttribute as CFString, finalText as CFTypeRef) == .success {
+                        if pressEnter {
+                            if AXUIElementPerformAction(entry.element, kAXConfirmAction as CFString) != .success {
+                                postKey(code: 36, flags: [], pid: entry.pid, background: background)
+                            }
+                        }
+                        detail["method"] = "ax_set_value"
+                        detail["ref"] = ref
+                        break
+                    }
+                }
+                if shouldActivate { activateApp(pid: entry.pid) }
+                _ = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if let frame = axFrame(entry.element) {
+                    postMouseClick(at: CGPoint(x: frame.midX, y: frame.midY), button: .left, clickCount: 1, flags: [], pid: entry.pid, background: background, restoreCursor: restoreCursor)
+                }
+            } else if params["x"] != nil && params["y"] != nil {
+                let (pt, pid) = try resolveScreenPoint(params: params)
+                targetPID = pid
+                if shouldActivate, let pid { activateApp(pid: pid) }
+                postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: pid, background: background, restoreCursor: restoreCursor)
+            } else if let win = try? resolveTargetWindow(params: params) {
+                targetPID = win.pid
+                if shouldActivate { activateApp(pid: win.pid) }
+            }
+
+            if clearFirst {
+                postKey(code: 0, flags: .maskCommand, pid: targetPID, background: background) // Cmd+A
+                usleep(30_000)
+                postKey(code: 51, flags: [], pid: targetPID, background: background) // Backspace
+                usleep(30_000)
+            }
+
+            let usePaste = method == "paste" || (method == "auto" && (text.contains("\n") || text.count > 40))
+            if usePaste {
+                pasteTextPreservingClipboard(text, pid: targetPID, background: background)
+                detail["method"] = "paste"
+            } else {
+                postUnicodeText(text, pid: targetPID, background: background)
+                detail["method"] = "unicode_keystrokes"
+            }
+            if pressEnter {
+                usleep(40_000)
+                postKey(code: 36, flags: [], pid: targetPID, background: background)
+            }
+
+        case "hotkey":
+            let keys = (params["keys"] as? [String]) ?? []
+            guard !keys.isEmpty else { throw HelperError(message: "hotkey requires non-empty 'keys' array") }
+            var targetPID: pid_t?
+            if (intParam(params["window_id"]) ?? 0) > 0 || !(((params["app"] as? String) ?? "").isEmpty) {
+                let win = try resolveTargetWindow(params: params)
+                targetPID = win.pid
+                if shouldActivate { activateApp(pid: win.pid) }
+            }
+            var flags: CGEventFlags = []
+            var keyCode: CGKeyCode?
+            for rawKey in keys {
+                let k = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                switch k {
+                case "cmd", "command", "meta", "super": flags.insert(.maskCommand)
+                case "shift": flags.insert(.maskShift)
+                case "alt", "option", "opt": flags.insert(.maskAlternate)
+                case "ctrl", "control": flags.insert(.maskControl)
+                default:
+                    if let c = virtualKeyCode(for: k) {
+                        keyCode = c
+                    } else {
+                        throw HelperError(message: "unsupported key \(rawKey)")
+                    }
+                }
+            }
+            guard let code = keyCode else {
+                throw HelperError(message: "hotkey requires a non-modifier key")
+            }
+            postKey(code: code, flags: flags, pid: targetPID, background: background)
+            detail["keys"] = keys
+
+        case "wait":
+            let query = ((params["wait_for_query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !query.isEmpty {
+                let until = ((params["wait_until"] as? String) ?? "present").lowercased()
+                let timeoutMs = min(max(intParam(params["timeout_ms"]) ?? 5000, 200), 15000)
+                let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+                var matched = false
+                var lastCount = 0
+                while Date() < deadline {
+                    var qParams = params
+                    qParams["query"] = query
+                    qParams["max_nodes"] = 20
+                    if let res = try? opInspect(params: qParams), let cnt = res["node_count"] as? Int {
+                        lastCount = cnt
+                        if (until == "gone" && cnt == 0) || (until != "gone" && cnt > 0) {
+                            matched = true
+                            break
+                        }
+                    }
+                    usleep(150_000)
+                }
+                detail["matched"] = matched
+                detail["node_count"] = lastCount
+                if !matched {
+                    throw HelperError(message: "timed out waiting for query \(query) to become \(until)")
+                }
+            } else {
+                let ms = min(max(intParam(params["wait_ms"]) ?? 500, 10), 10000)
+                usleep(UInt32(ms * 1000))
+                detail["waited_ms"] = ms
+            }
+
+        default:
+            throw HelperError(message: "unsupported action \(action)")
+        }
+
+        if action != "wait" {
+            let settleMs = min(max(intParam(params["wait_ms"]) ?? 120, 0), 5000)
+            if settleMs > 0 {
+                usleep(UInt32(settleMs * 1000))
+            }
+        }
+
+        var postParams = params
+        if actedWindowID > 0 {
+            postParams["window_id"] = actedWindowID
+        }
+        if (params["inspect_after"] as? Bool) == true {
+            if let snap = try? opInspect(params: postParams) {
+                detail["inspect"] = snap
+            }
+        }
+        if (params["screenshot_after"] as? Bool) == true {
+            let shot = try opScreenshot(params: postParams)
+            detail["screenshot"] = shot
+        }
+        return detail
+    }
+
+    // MARK: - Keycode Map & Utilities
+
+    private func virtualKeyCode(for key: String) -> CGKeyCode? {
+        let map: [String: CGKeyCode] = [
+            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+            "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+            "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26,
+            "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
+            "return": 36, "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
+            ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
+            "backspace": 51, "delete": 117, "forwarddelete": 117, "esc": 53, "escape": 53,
+            "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
+            "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+            "home": 115, "pageup": 116, "end": 119, "pagedown": 121,
+            "left": 123, "right": 124, "down": 125, "up": 126
+        ]
+        return map[key]
+    }
+
+    private func intParam(_ v: Any?) -> Int? {
+        if let i = v as? Int { return i }
+        if let d = v as? Double { return Int(d) }
+        if let n = v as? NSNumber { return n.intValue }
+        return nil
+    }
+
+    private func doubleParam(_ v: Any?) -> Double? {
+        if let d = v as? Double { return d }
+        if let i = v as? Int { return Double(i) }
+        if let n = v as? NSNumber { return n.doubleValue }
+        return nil
+    }
+
+    private func round1(_ v: Double) -> Double {
+        (v * 10.0).rounded() / 10.0
+    }
+
+    private func round4(_ v: Double) -> Double {
+        (v * 10000.0).rounded() / 10000.0
+    }
+
+    private func encodeDict<T: Encodable>(_ value: T) -> [String: Any] {
+        guard let data = try? JSONEncoder().encode(value),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return [:]
+        }
+        return obj
+    }
+}
+
+CUAHelper().run()

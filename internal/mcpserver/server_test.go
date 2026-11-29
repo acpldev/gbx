@@ -41,6 +41,7 @@ type mockMCPHost struct {
 	rootsURIs []string
 	respCh    map[int]chan rpcFrame
 	nextID    int
+	notes     []rpcFrame
 	done      chan error
 }
 
@@ -115,6 +116,12 @@ func (h *mockMCPHost) readLoop() {
 					_, _ = h.toSrv.Write(append(reply, '\n'))
 					continue
 				}
+				if frame.Method != "" && len(bytes.TrimSpace(frame.ID)) == 0 {
+					h.mu.Lock()
+					h.notes = append(h.notes, frame)
+					h.mu.Unlock()
+					continue
+				}
 				var id int
 				if json.Unmarshal(frame.ID, &id) == nil {
 					h.mu.Lock()
@@ -132,6 +139,33 @@ func (h *mockMCPHost) readLoop() {
 		if err != nil {
 			return
 		}
+	}
+}
+
+// notesFor returns server-to-client notifications received so far for method.
+func (h *mockMCPHost) notesFor(method string) []rpcFrame {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []rpcFrame
+	for _, n := range h.notes {
+		if n.Method == method {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (h *mockMCPHost) waitNote(method string, timeout time.Duration) []rpcFrame {
+	h.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if got := h.notesFor(method); len(got) > 0 {
+			return got
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("timeout waiting for %s notification", method)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -669,22 +703,403 @@ func TestRunBatchExecutesPipelineAndHaltsOnTestFailure(t *testing.T) {
 		t.Fatalf("passing run_batch failed: isErr=%v out=\n%s", isErr, passBatchOut)
 	}
 
-	// 3. BatchOnly mode exposes strictly [run_batch] in tools/list while keeping internal tools callable inside run_batch.
+	// 3. BatchOnly hides individual mutating tools but keeps read-only tools and both batch tools.
 	batchOnlyHost := startTestServer(t, mcpserver.Config{
 		Workspaces: []string{repo},
 		BatchOnly:  true,
 	}, nil)
 	batchOnlyHost.call("initialize", map[string]any{"protocolVersion": "2025-06-18"})
-	toolsResp := batchOnlyHost.call("tools/list", nil)
+	assertBatchOnlyTools(t, batchOnlyHost.call("tools/list", nil).Result)
+}
+
+func assertBatchOnlyTools(t *testing.T, raw json.RawMessage) {
+	t.Helper()
 	var listed struct {
 		Tools []struct {
 			Name string `json:"name"`
 		} `json:"tools"`
 	}
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, tool := range listed.Tools {
+		names[tool.Name] = true
+	}
+	for _, want := range []string{"run_batch", "read_batch", "read_file", "search_code", "git_status", "git_diff"} {
+		if !names[want] {
+			t.Fatalf("batch_only must keep %s visible, have %v", want, names)
+		}
+	}
+	for _, hidden := range []string{"edit_file", "write_file", "run_command", "git_commit", "worktree_create", "workspace_add"} {
+		if names[hidden] {
+			t.Fatalf("batch_only must hide %s, have %v", hidden, names)
+		}
+	}
+}
+
+func TestListChangedAndStructuredOutput(t *testing.T) {
+	repo := t.TempDir()
+	initGitRepo(t, repo)
+	cfgPath := filepath.Join(t.TempDir(), "mcp.json")
+
+	host := startTestServer(t, mcpserver.Config{
+		Workspaces:    []string{repo},
+		ConfigPath:    cfgPath,
+		WatchInterval: 30 * time.Millisecond,
+	}, nil)
+	initResp := host.call("initialize", map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}})
+	if !strings.Contains(string(initResp.Result), `"listChanged":true`) {
+		t.Fatalf("initialize must declare tools.listChanged: %s", initResp.Result)
+	}
+	host.notify("notifications/initialized", nil)
+
+	// outputSchema is advertised and structuredContent matches the text result.
+	toolsResp := host.call("tools/list", nil)
+	var listed struct {
+		Tools []struct {
+			Name         string          `json:"name"`
+			OutputSchema json.RawMessage `json:"outputSchema"`
+		} `json:"tools"`
+	}
 	if err := json.Unmarshal(toolsResp.Result, &listed); err != nil {
 		t.Fatal(err)
 	}
-	if len(listed.Tools) != 1 || listed.Tools[0].Name != "run_batch" {
-		t.Fatalf("BatchOnly tools = %+v, want [run_batch]", listed.Tools)
+	withSchema := map[string]bool{}
+	for _, tool := range listed.Tools {
+		if len(tool.OutputSchema) > 0 {
+			var schema struct {
+				Type string `json:"type"`
+			}
+			if err := json.Unmarshal(tool.OutputSchema, &schema); err != nil || schema.Type != "object" {
+				t.Fatalf("tool %s outputSchema must be an object schema: %s", tool.Name, tool.OutputSchema)
+			}
+			withSchema[tool.Name] = true
+		}
+	}
+	for _, want := range []string{"git_status", "read_file", "run_command", "run_batch"} {
+		if !withSchema[want] {
+			t.Fatalf("expected outputSchema on %s, have %v", want, withSchema)
+		}
+	}
+	callResp := host.call("tools/call", map[string]any{"name": "git_status", "arguments": map[string]any{}})
+	var callRes struct {
+		StructuredContent struct {
+			Repo   bool   `json:"repo"`
+			Files  []any  `json:"files"`
+			Branch string `json:"branch"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(callResp.Result, &callRes); err != nil {
+		t.Fatal(err)
+	}
+	if !callRes.StructuredContent.Repo || callRes.StructuredContent.Files == nil || callRes.StructuredContent.Branch != "main" {
+		t.Fatalf("unexpected structuredContent: %s", callResp.Result)
+	}
+	// Empty file search still returns an array, not null.
+	searchResp := host.call("tools/call", map[string]any{"name": "search_code", "arguments": map[string]any{"query": "no-such-file-xyz", "mode": "files"}})
+	if !strings.Contains(string(searchResp.Result), `"files":[]`) {
+		t.Fatalf("empty search must return files:[] in structuredContent: %s", searchResp.Result)
+	}
+
+	// Toggling batch_only in mcp.json notifies the client and shrinks tools/list.
+	if _, _, err := mcpserver.SavePersistedConfig(cfgPath, mcpserver.PersistedConfig{BatchOnly: true}, true); err != nil {
+		t.Fatal(err)
+	}
+	host.waitNote("notifications/tools/list_changed", 3*time.Second)
+	assertBatchOnlyTools(t, host.call("tools/list", nil).Result)
+}
+
+func TestOlderProtocolOmitsStructuredOutput(t *testing.T) {
+	repo := t.TempDir()
+	initGitRepo(t, repo)
+	host := startTestServer(t, mcpserver.Config{Workspaces: []string{repo}}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}})
+	host.notify("notifications/initialized", nil)
+
+	toolsResp := host.call("tools/list", nil)
+	if strings.Contains(string(toolsResp.Result), "outputSchema") {
+		t.Fatalf("2025-03-26 clients must not receive outputSchema: %s", toolsResp.Result)
+	}
+	callResp := host.call("tools/call", map[string]any{"name": "git_status", "arguments": map[string]any{}})
+	if strings.Contains(string(callResp.Result), "structuredContent") {
+		t.Fatalf("2025-03-26 clients must not receive structuredContent: %s", callResp.Result)
+	}
+}
+
+func TestProgressNotificationsDuringRunBatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses /bin/sh sleep")
+	}
+	repo := t.TempDir()
+	initGitRepo(t, repo)
+	host := startTestServer(t, mcpserver.Config{
+		Workspaces:       []string{repo},
+		ProgressInterval: 40 * time.Millisecond,
+	}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}})
+	host.notify("notifications/initialized", nil)
+
+	resp := host.call("tools/call", map[string]any{
+		"name": "run_batch",
+		"arguments": map[string]any{
+			"steps": []map[string]any{
+				{"tool": "run_command", "args_json": `{"command":"sleep 0.4"}`},
+				{"tool": "git_status", "args_json": "{}"},
+			},
+		},
+		"_meta": map[string]any{"progressToken": "tok-1"},
+	})
+	if resp.Error != nil || !strings.Contains(string(resp.Result), `"completed_steps":2`) {
+		t.Fatalf("run_batch failed: %+v %s", resp.Error, resp.Result)
+	}
+	notes := host.notesFor("notifications/progress")
+	if len(notes) < 4 {
+		t.Fatalf("expected step and heartbeat progress notifications, got %d", len(notes))
+	}
+	last := -1.0
+	sawMessage := false
+	for _, n := range notes {
+		var p struct {
+			ProgressToken string  `json:"progressToken"`
+			Progress      float64 `json:"progress"`
+			Total         float64 `json:"total"`
+			Message       string  `json:"message"`
+		}
+		if err := json.Unmarshal(n.Params, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.ProgressToken != "tok-1" {
+			t.Fatalf("progress token = %q", p.ProgressToken)
+		}
+		if p.Progress <= last {
+			t.Fatalf("progress must strictly increase: %v after %v", p.Progress, last)
+		}
+		if p.Total != 2 {
+			t.Fatalf("progress total = %v, want 2", p.Total)
+		}
+		if strings.Contains(p.Message, "still running") {
+			sawMessage = true
+		}
+		last = p.Progress
+	}
+	if !sawMessage || last != 2 {
+		t.Fatalf("expected heartbeat message and final progress 2, last=%v sawMessage=%v", last, sawMessage)
+	}
+
+	// Without a progressToken, no progress notifications are emitted.
+	before := len(host.notesFor("notifications/progress"))
+	host.callTool("git_status", map[string]any{})
+	if after := len(host.notesFor("notifications/progress")); after != before {
+		t.Fatalf("progress emitted without token: %d -> %d", before, after)
+	}
+}
+
+func TestReadBatchIsReadOnlyAndRejectsMutatingSteps(t *testing.T) {
+	repo := t.TempDir()
+	initGitRepo(t, repo)
+	host := startTestServer(t, mcpserver.Config{Workspaces: []string{repo}}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}})
+	host.notify("notifications/initialized", nil)
+
+	// read_batch is advertised as read-only and its enum lists only read-only tools.
+	toolsResp := host.call("tools/list", nil)
+	var listed struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Annotations struct {
+				ReadOnlyHint bool `json:"readOnlyHint"`
+			} `json:"annotations"`
+			InputSchema struct {
+				Properties struct {
+					Steps struct {
+						Items struct {
+							Properties struct {
+								Tool struct {
+									Enum []string `json:"enum"`
+								} `json:"tool"`
+							} `json:"properties"`
+						} `json:"items"`
+					} `json:"steps"`
+				} `json:"properties"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(toolsResp.Result, &listed); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tool := range listed.Tools {
+		if tool.Name != "read_batch" {
+			continue
+		}
+		found = true
+		if !tool.Annotations.ReadOnlyHint {
+			t.Fatal("read_batch must be annotated readOnlyHint=true")
+		}
+		for _, name := range tool.InputSchema.Properties.Steps.Items.Properties.Tool.Enum {
+			switch name {
+			case "edit_file", "write_file", "run_command", "git_commit", "run_batch", "read_batch", "worktree_create", "worktree_remove":
+				t.Fatalf("read_batch enum must not include %s", name)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("read_batch not advertised")
+	}
+
+	// Read-only steps run in one call.
+	okOut, isErr := host.callTool("read_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "list_dir", "args_json": "{}"},
+			{"tool": "read_file", "args_json": `{"paths":["calc.go","go.mod"]}`},
+			{"tool": "git_status", "args_json": "{}"},
+		},
+	})
+	if isErr || !strings.Contains(okOut, `"completed_steps": 3`) || !strings.Contains(okOut, "func Add") {
+		t.Fatalf("read_batch failed: isErr=%v out=%s", isErr, okOut)
+	}
+
+	// A mutating step is rejected and never runs, so the file is untouched.
+	before, _ := os.ReadFile(filepath.Join(repo, "calc.go"))
+	badOut, isErr := host.callTool("read_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "git_status", "args_json": "{}"},
+			{"tool": "edit_file", "args_json": `{"path":"calc.go","old_string":"return a - b","new_string":"return a + b"}`},
+		},
+	})
+	if !isErr || !strings.Contains(badOut, "read_batch only accepts read-only tools") {
+		t.Fatalf("expected read_batch to reject edit_file, got isErr=%v out=%s", isErr, badOut)
+	}
+	after, _ := os.ReadFile(filepath.Join(repo, "calc.go"))
+	if !bytes.Equal(before, after) {
+		t.Fatal("read_batch modified calc.go")
+	}
+	for _, tool := range []string{"run_command", "run_batch"} {
+		out, errFlag := host.callTool("read_batch", map[string]any{
+			"steps": []map[string]any{{"tool": tool, "args_json": `{"command":"touch pwned"}`}},
+		})
+		if !errFlag {
+			t.Fatalf("read_batch must reject %s, got %s", tool, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(repo, "pwned")); err == nil {
+		t.Fatal("read_batch executed a command")
+	}
+}
+
+func TestNoFileToolsDisablesFileWritesAndSupportsHotReload(t *testing.T) {
+	repo := t.TempDir()
+	initGitRepo(t, repo)
+	cfgPath := filepath.Join(t.TempDir(), "mcp.json")
+
+	// 1. Explicit NoFileTools hides edit_file/write_file everywhere, keeps read tools and run_command.
+	host := startTestServer(t, mcpserver.Config{
+		Workspaces:  []string{repo},
+		NoFileTools: true,
+		ConfigPath:  cfgPath,
+	}, nil)
+	initResp := host.call("initialize", map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}})
+	if !strings.Contains(string(initResp.Result), "file write tools disabled") {
+		t.Fatalf("expected initialize instructions to note disabled file write tools, got: %s", initResp.Result)
+	}
+	host.notify("notifications/initialized", nil)
+
+	assertNoFileWriteTools(t, host.call("tools/list", nil).Result)
+
+	// Direct tools/call to edit_file / write_file returns -32602.
+	for _, name := range []string{"edit_file", "write_file"} {
+		resp := host.call("tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
+		if resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("expected -32602 for disabled %s, got %+v", name, resp)
+		}
+	}
+
+	// run_batch rejects edit_file / write_file steps too.
+	badOut, isErr := host.callTool("run_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "edit_file", "args_json": `{"path":"calc.go","old_string":"return a - b","new_string":"return a + b"}`},
+		},
+	})
+	if !isErr || !strings.Contains(badOut, "--no-file-tools") {
+		t.Fatalf("expected run_batch to reject edit_file under --no-file-tools, got isErr=%v out=%s", isErr, badOut)
+	}
+
+	// Read tools, read_batch, and run_command still work normally.
+	if out, errFlag := host.callTool("read_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "read_file", "args_json": `{"path":"calc.go"}`},
+			{"tool": "git_status", "args_json": "{}"},
+		},
+	}); errFlag || !strings.Contains(out, "func Add") {
+		t.Fatalf("read_batch failed under --no-file-tools: isErr=%v out=%s", errFlag, out)
+	}
+
+	// 2. Dynamic hot-reload via mcp.json no_file_tools emits notifications/tools/list_changed.
+	dynHost := startTestServer(t, mcpserver.Config{
+		Workspaces:    []string{repo},
+		ConfigPath:    cfgPath,
+		WatchInterval: 30 * time.Millisecond,
+	}, nil)
+	dynHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}})
+	dynHost.notify("notifications/initialized", nil)
+
+	if !strings.Contains(string(dynHost.call("tools/list", nil).Result), `"edit_file"`) {
+		t.Fatal("expected edit_file before enabling no_file_tools")
+	}
+	if _, _, err := mcpserver.SavePersistedConfig(cfgPath, mcpserver.PersistedConfig{NoFileTools: true}, true); err != nil {
+		t.Fatal(err)
+	}
+	dynHost.waitNote("notifications/tools/list_changed", 3*time.Second)
+	assertNoFileWriteTools(t, dynHost.call("tools/list", nil).Result)
+}
+
+func assertNoFileWriteTools(t *testing.T, raw json.RawMessage) {
+	t.Helper()
+	var listed struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			InputSchema struct {
+				Properties struct {
+					Steps struct {
+						Items struct {
+							Properties struct {
+								Tool struct {
+									Enum []string `json:"enum"`
+								} `json:"tool"`
+							} `json:"properties"`
+						} `json:"items"`
+					} `json:"steps"`
+				} `json:"properties"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, tool := range listed.Tools {
+		names[tool.Name] = true
+		if tool.Name == "run_batch" {
+			if strings.Contains(tool.Description, "• edit_file:") || strings.Contains(tool.Description, "• write_file:") {
+				t.Fatalf("run_batch description should omit edit_file/write_file bullets under --no-file-tools: %s", tool.Description)
+			}
+			for _, stepTool := range tool.InputSchema.Properties.Steps.Items.Properties.Tool.Enum {
+				if stepTool == "edit_file" || stepTool == "write_file" {
+					t.Fatalf("run_batch enum must omit %s under --no-file-tools", stepTool)
+				}
+			}
+		}
+	}
+	for _, hidden := range []string{"edit_file", "write_file"} {
+		if names[hidden] {
+			t.Fatalf("--no-file-tools must hide %s, have %v", hidden, names)
+		}
+	}
+	for _, kept := range []string{"read_file", "search_code", "git_status", "read_batch", "run_batch", "run_command"} {
+		if !names[kept] {
+			t.Fatalf("--no-file-tools must keep %s, have %v", kept, names)
+		}
 	}
 }

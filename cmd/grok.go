@@ -174,6 +174,11 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 		))
 	}
 	args = applyGrokBypassMode(args, cfg.BypassMode)
+	if !localOnly {
+		// Best-effort zero-config registration of built-in desktop/mobile
+		// Computer Use for terminal Grok Build sessions.
+		_ = ensureGrokComputerUseConfig()
+	}
 	if native || localOnly {
 		cmd := process.Command(grokPath, args...)
 		cmd.Env = groklaunch.WithBundledEnv(grokPath, os.Environ())

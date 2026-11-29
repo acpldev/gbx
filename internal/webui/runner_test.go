@@ -71,6 +71,7 @@ type fakeACPAgent struct {
 
 	mu          sync.Mutex
 	sessionMeta map[string]any
+	mcpServers  []acp.McpServer
 	modes       []string
 	configCalls []string
 }
@@ -102,6 +103,7 @@ func (a *fakeACPAgent) Logout(_ context.Context, _ acp.LogoutRequest) (acp.Logou
 func (a *fakeACPAgent) NewSession(ctx context.Context, params acp.NewSessionRequest) (acp.NewSessionResponse, error) {
 	a.mu.Lock()
 	a.sessionMeta = params.Meta
+	a.mcpServers = append([]acp.McpServer(nil), params.McpServers...)
 	a.mu.Unlock()
 	sid := os.Getenv("GBX_WEBUI_HELPER_SESSION_ID")
 	if sid == "" {
@@ -127,6 +129,7 @@ func (a *fakeACPAgent) NewSession(ctx context.Context, params acp.NewSessionRequ
 func (a *fakeACPAgent) LoadSession(ctx context.Context, params acp.LoadSessionRequest) (acp.LoadSessionResponse, error) {
 	a.mu.Lock()
 	a.sessionMeta = params.Meta
+	a.mcpServers = append([]acp.McpServer(nil), params.McpServers...)
 	a.mu.Unlock()
 	// Replay a historical chunk during LoadSession; runner must suppress it.
 	_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
@@ -206,18 +209,41 @@ func (a *fakeACPAgent) SetSessionMode(_ context.Context, req acp.SetSessionModeR
 }
 
 func (a *fakeACPAgent) HandleExtensionMethod(_ context.Context, method string, _ json.RawMessage) (any, error) {
-	if method == "_x.ai/mcp/list" && os.Getenv("GBX_WEBUI_HELPER_MCP") == "1" {
-		return map[string]any{
-			"servers": []map[string]any{
-				{"name": "github", "session": map[string]any{"enabled": true, "status": "connected"}},
-				{"name": "linear", "session": map[string]any{"enabled": false, "status": "connected"}},
-			},
-		}, nil
+	if method == "_x.ai/mcp/list" {
+		switch os.Getenv("GBX_WEBUI_HELPER_MCP") {
+		case "1":
+			return map[string]any{
+				"servers": []map[string]any{
+					{"name": "github", "session": map[string]any{"enabled": true, "status": "connected"}},
+					{"name": "linear", "session": map[string]any{"enabled": false, "status": "connected"}},
+				},
+			}, nil
+		case "nested":
+			return map[string]any{
+				"result": map[string]any{
+					"servers": []map[string]any{
+						{"name": "gbx-computer-use", "source": "local", "type": "stdio", "session": map[string]any{"enabled": true, "status": "ready"}},
+					},
+					"sessionMcpResolved": true,
+				},
+			}, nil
+		}
 	}
 	return nil, acp.NewMethodNotFound(method)
 }
 
 func (a *fakeACPAgent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.PromptResponse, error) {
+	if os.Getenv("GBX_WEBUI_HELPER_ECHO_MCP") == "1" {
+		a.mu.Lock()
+		servers := append([]acp.McpServer(nil), a.mcpServers...)
+		a.mu.Unlock()
+		encoded, _ := json.Marshal(servers)
+		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: params.SessionId,
+			Update:    acp.UpdateAgentMessageText(string(encoded)),
+		})
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
 	if os.Getenv("GBX_WEBUI_HELPER_ACCEPT_EDITS") == "1" {
 		editKind := acp.ToolKindEdit
 		editTitle := "search_replace"
@@ -1419,4 +1445,103 @@ func TestRunnerStreamsGrokSubagentLifecycleAndExtensionUsage(t *testing.T) {
 	if got.Usage == nil || got.Usage.Tokens != 900 || got.Usage.ToolUses != 4 || got.Usage.DurationMs != 1500 {
 		t.Fatalf("completed task usage = %+v", got.Usage)
 	}
+}
+
+func TestComputerUseMCPServerInjection(t *testing.T) {
+	ws := t.TempDir()
+	storeRoot := t.TempDir()
+
+	// Disabled by default: no injected MCP servers.
+	disabledSrv, err := New(Config{
+		Workspace:  ws,
+		StoreRoot:  storeRoot,
+		SelfBinary: "/opt/bin/gbx",
+	})
+	if err != nil {
+		t.Fatalf("New(disabled): %v", err)
+	}
+	t.Cleanup(func() { _ = disabledSrv.Close(context.Background()) })
+	if got := disabledSrv.sessionMCPServers(); len(got) != 0 {
+		t.Fatalf("expected no injected MCP servers when ComputerUse=false, got %+v", got)
+	}
+
+	// Enabled with allow-app: injects gbx mcp-server --computer-use-only --lock-workspaces.
+	srv, err := New(Config{
+		Workspace:   ws,
+		StoreRoot:   t.TempDir(),
+		SelfBinary:  "/opt/bin/gbx",
+		ComputerUse: true,
+		AllowedApps: []string{"Calculator", "  ", "Safari"},
+	})
+	if err != nil {
+		t.Fatalf("New(enabled): %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	injected := srv.sessionMCPServers()
+	if len(injected) != 1 || injected[0].Stdio == nil {
+		t.Fatalf("sessionMCPServers = %+v, want 1 stdio server", injected)
+	}
+	stdio := injected[0].Stdio
+	wantArgs := []string{"mcp-server", "--computer-use-only", "--lock-workspaces", "--allow-app", "Calculator", "--allow-app", "Safari"}
+	if stdio.Name != "gbx-computer-use" || stdio.Command != "/opt/bin/gbx" || strings.Join(stdio.Args, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Fatalf("unexpected stdio MCP server spec: %+v", stdio)
+	}
+
+	// Verify ACP wire round-trip on both NewSession and LoadSession, plus nested _x.ai/mcp/list parsing.
+	store := newTestStore(t)
+	session, err := store.Create(Meta{Title: "cua", Workspace: ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := newTestRunner(t, helperPrepareEnv(t, map[string]string{
+		"GBX_WEBUI_HELPER_ECHO_MCP": "1",
+		"GBX_WEBUI_HELPER_MCP":      "nested",
+	}, false))
+	timeline := NewTimeline()
+
+	checkRoundTrip := func(resume string) {
+		t.Helper()
+		handle, err := timeline.Start(runner, session, LaunchSpec{
+			Workspace:  ws,
+			Resume:     resume,
+			Prompt:     "click 7",
+			MCPServers: injected,
+		})
+		if err != nil {
+			t.Fatalf("Start(resume=%q): %v", resume, err)
+		}
+		waitDone(t, handle.Done)
+
+		events, err := session.Events(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lastToken string
+		var lastInit InitPayload
+		for _, ev := range events {
+			switch ev.Type {
+			case EventInit:
+				_ = json.Unmarshal(ev.Payload, &lastInit)
+			case EventToken:
+				var tok TokenPayload
+				_ = json.Unmarshal(ev.Payload, &tok)
+				lastToken = tok.Text
+			}
+		}
+		var wireServers []acp.McpServer
+		if err := json.Unmarshal([]byte(lastToken), &wireServers); err != nil {
+			t.Fatalf("unmarshal echoed MCP servers (%q): %v", lastToken, err)
+		}
+		if len(wireServers) != 1 || wireServers[0].Stdio == nil || wireServers[0].Stdio.Name != "gbx-computer-use" ||
+			strings.Join(wireServers[0].Stdio.Args, "\x00") != strings.Join(wantArgs, "\x00") {
+			t.Fatalf("ACP (resume=%q) delivered MCPServers = %+v", resume, wireServers)
+		}
+		if len(lastInit.MCPServers) != 1 || lastInit.MCPServers[0].Name != "gbx-computer-use" || lastInit.MCPServers[0].Status != "ready" {
+			t.Fatalf("nested _x.ai/mcp/list parsed as %+v, want gbx-computer-use=ready", lastInit.MCPServers)
+		}
+	}
+
+	checkRoundTrip("")
+	checkRoundTrip("grok-1")
 }

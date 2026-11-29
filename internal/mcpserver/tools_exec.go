@@ -114,7 +114,30 @@ func (s *Server) toolRunCommand(ctx context.Context, raw json.RawMessage) (strin
 	stopKill := context.AfterFunc(execCtx, func() {
 		process.KillTree(cmd)
 	})
+	heartbeatDone := make(chan struct{})
+	heartbeatExited := make(chan struct{})
+	go func() {
+		defer close(heartbeatExited)
+		ticker := time.NewTicker(s.progressInterval())
+		defer ticker.Stop()
+		label := commandStr
+		if len(label) > 80 {
+			label = label[:80] + "..."
+		}
+		for {
+			select {
+			case <-heartbeatDone:
+				return
+			case <-ticker.C:
+				msg := fmt.Sprintf("run_command still running (%ds): %s", int(time.Since(started).Seconds()), label)
+				s.logf("  %s", msg)
+				progressFrom(ctx).tick(msg)
+			}
+		}
+	}()
 	waitErr := cmd.Wait()
+	close(heartbeatDone)
+	<-heartbeatExited
 	stopKill()
 	durationMs := time.Since(started).Milliseconds()
 
