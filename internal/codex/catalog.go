@@ -250,6 +250,7 @@ func reasoningLevels(info protocol.ModelInfo) ([]protocol.ReasoningLevel, any) {
 	if len(levels) == 0 {
 		return levels, nil
 	}
+	protocol.SortReasoningLevels(levels)
 	chosen := strings.ToLower(strings.TrimSpace(info.DefaultReasoningLevel))
 	if !seen[chosen] {
 		if seen["medium"] {

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/grokbuildx/gbx/internal/protocol"
 	"github.com/tidwall/gjson"
 )
 
@@ -404,4 +405,40 @@ func TestResponsesFallbackStripsRejectedIncludeAndOptionalFields(t *testing.T) {
 			t.Fatalf("optional rejected fields remained in final attempt: %s", captured[2])
 		}
 	})
+}
+
+func TestParseXaiModelsSortsDescendingReasoningEffortsAscending(t *testing.T) {
+	body := []byte(`{"data":[{
+		"id":"grok-4.7",
+		"name":"Grok 4.7",
+		"api_backend":"responses",
+		"context_window":500000,
+		"supports_reasoning_effort":true,
+		"reasoning_efforts":[
+			{"value":"xhigh","label":"Extra High Effort"},
+			{"value":"high","label":"High Effort","default":true},
+			{"value":"medium","label":"Medium Effort"},
+			{"value":"low","label":"Low Effort"}
+		]
+	}]}`)
+	models, err := parseXaiModels(body)
+	if err != nil || len(models) != 1 {
+		t.Fatalf("parseXaiModels = %+v, %v", models, err)
+	}
+	want := []string{"low", "medium", "high", "xhigh"}
+	if len(models[0].ReasoningLevels) != len(want) || models[0].DefaultReasoningLevel != "high" {
+		t.Fatalf("unexpected reasoning metadata: %+v", models[0])
+	}
+	for i, w := range want {
+		if models[0].ReasoningLevels[i].Effort != w {
+			t.Fatalf("ReasoningLevels[%d] = %q, want %q (%+v)", i, models[0].ReasoningLevels[i].Effort, w, models[0].ReasoningLevels)
+		}
+	}
+
+	entry := map[string]any{"id": "grok-4.7"}
+	applyModelEntryReasoning(entry, models[0].ReasoningLevels, models[0].DefaultReasoningLevel, true)
+	codexLevels, _ := entry["supported_reasoning_levels"].([]protocol.ReasoningLevel)
+	if len(codexLevels) != 4 || codexLevels[0].Effort != "low" || codexLevels[3].Effort != "xhigh" {
+		t.Fatalf("supported_reasoning_levels = %+v, want ascending low..xhigh", codexLevels)
+	}
 }

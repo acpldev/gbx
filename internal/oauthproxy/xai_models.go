@@ -188,6 +188,9 @@ func parseXaiModels(body []byte) ([]xaiModel, error) {
 			)
 		} else if entry.SupportsReasoningEffort != nil && !*entry.SupportsReasoningEffort {
 			levels, defaultLevel, known = nil, "", true
+		} else if len(levels) > 1 {
+			levels = append([]protocol.ReasoningLevel(nil), levels...)
+			protocol.SortReasoningLevels(levels)
 		}
 		if !known && index != nil {
 			if efforts, found := index.Efforts("xai", id, name); found {

@@ -370,6 +370,8 @@ func partitionReasoningLevels(levels []protocol.ReasoningLevel) (codexLevels, gr
 			grokLevels = append(grokLevels, normalized)
 		}
 	}
+	protocol.SortReasoningLevels(codexLevels)
+	protocol.SortReasoningLevels(grokLevels)
 	return codexLevels, grokLevels
 }
 

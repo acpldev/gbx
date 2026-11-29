@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"sort"
 	"strings"
 )
 
@@ -111,6 +112,26 @@ func EffortRank(effort string) int {
 	default:
 		return -1
 	}
+}
+
+// SortReasoningLevels orders levels from lowest to highest effort (matching
+// Codex and WebUI left-to-right sliders), placing any unrecognized effort
+// values after known tiers while preserving their relative order.
+func SortReasoningLevels(levels []ReasoningLevel) {
+	if len(levels) < 2 {
+		return
+	}
+	sort.SliceStable(levels, func(i, j int) bool {
+		ri := EffortRank(levels[i].Effort)
+		rj := EffortRank(levels[j].Effort)
+		if ri < 0 {
+			ri = 1000
+		}
+		if rj < 0 {
+			rj = 1000
+		}
+		return ri < rj
+	})
 }
 
 // ClampEffort maps desired onto the closest supported value in allowed:

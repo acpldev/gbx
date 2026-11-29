@@ -21,10 +21,16 @@ func TestCodexCatalogPublishesReasoningControls(t *testing.T) {
 	if model["node_repl_disabled"] != false || unknown["node_repl_disabled"] != false {
 		t.Fatal("node repl disabled, so Codex will not attach the local computer-use tool")
 	}
-	info.ReasoningLevels = []protocol.ReasoningLevel{{Effort: "high"}, {Effort: "invalid"}, {Effort: "high"}, {Effort: "xhigh"}}
+	info.ReasoningLevels = []protocol.ReasoningLevel{{Effort: "xhigh"}, {Effort: "high"}, {Effort: "invalid"}, {Effort: "high"}, {Effort: "medium"}, {Effort: "low"}}
 	levels, defaultLevel := reasoningLevels(info)
-	if len(levels) != 2 || defaultLevel != "high" {
-		t.Fatal("invalid/duplicate effort was advertised or default was outside the list")
+	if len(levels) != 4 || levels[0].Effort != "low" || levels[1].Effort != "medium" || levels[2].Effort != "high" || levels[3].Effort != "xhigh" || defaultLevel != "medium" {
+		t.Fatalf("reasoningLevels must drop invalid/duplicates and sort ascending for slider: levels=%+v default=%v", levels, defaultLevel)
+	}
+	info.DefaultReasoningLevel = "missing"
+	info.ReasoningLevels = []protocol.ReasoningLevel{{Effort: "xhigh"}, {Effort: "high"}}
+	levels, defaultLevel = reasoningLevels(info)
+	if len(levels) != 2 || levels[0].Effort != "high" || levels[1].Effort != "xhigh" || defaultLevel != "high" {
+		t.Fatalf("unexpected fallback default or order: levels=%+v default=%v", levels, defaultLevel)
 	}
 }
 

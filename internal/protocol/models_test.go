@@ -334,6 +334,29 @@ func TestGetOpenAIModelInfosDecodesGrokReasoningEffortsAndCapabilities(t *testin
 	}
 }
 
+func TestParseRemoteReasoningEffortsSortsDescendingXAILadderAscending(t *testing.T) {
+	// Live xAI /v1/models advertises reasoning_efforts from highest to lowest
+	// (xhigh -> high -> medium -> low); Codex desktop sliders expect left-to-right
+	// ascending order (low -> medium -> high -> xhigh).
+	supports := true
+	raw := []byte(`[
+		{"value":"xhigh","label":"Extra High Effort"},
+		{"value":"high","label":"High Effort","default":true},
+		{"value":"medium","label":"Medium Effort"},
+		{"value":"low","label":"Low Effort"}
+	]`)
+	levels, def, known := protocol.ParseRemoteReasoningEfforts(&supports, raw, "", "", "", nil)
+	if !known || def != "high" || len(levels) != 4 {
+		t.Fatalf("ParseRemoteReasoningEfforts = (%+v, %q, %v)", levels, def, known)
+	}
+	want := []string{"low", "medium", "high", "xhigh"}
+	for i, w := range want {
+		if levels[i].Effort != w {
+			t.Fatalf("level[%d] = %q, want %q (full=%+v)", i, levels[i].Effort, w, levels)
+		}
+	}
+}
+
 func TestNormalizeOpenAIBaseURL(t *testing.T) {
 	tests := []struct {
 		in   string

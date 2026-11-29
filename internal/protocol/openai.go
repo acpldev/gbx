@@ -194,6 +194,9 @@ func GetOpenAIModelInfosContext(ctx context.Context, baseURL, apiKey string) ([]
 			)
 		} else if m.SupportsReasoningEffort != nil && !*m.SupportsReasoningEffort {
 			levels, defaultLevel, known = nil, "", true
+		} else if len(levels) > 1 {
+			levels = append([]ReasoningLevel(nil), levels...)
+			SortReasoningLevels(levels)
 		}
 		models = append(models, ModelInfo{
 			ID:                    m.Id,
@@ -245,6 +248,7 @@ func ParseRemoteReasoningEfforts(
 	if len(levels) == 0 {
 		return nil, "", true
 	}
+	SortReasoningLevels(levels)
 	chosen := ChooseDefaultEffort(levels, firstNonEmpty(serverDefault, capDefault, optionDefault, legacyDefault))
 	return levels, chosen, true
 }
@@ -428,13 +432,18 @@ func GetCodexClientModelInfos(baseURL, apiKey string) ([]ModelInfo, error) {
 		if window == 0 {
 			window = model.MaxContextWindow
 		}
+		levels := model.ReasoningLevels
+		if len(levels) > 1 {
+			levels = append([]ReasoningLevel(nil), levels...)
+			SortReasoningLevels(levels)
+		}
 		models = append(models, ModelInfo{
 			ID:                    id,
 			ContextWindow:         window,
 			MaxOutputTokens:       model.MaxOutputTokens,
 			InputModalities:       normalizeModalities(model.InputModalities),
 			ReasoningKnown:        model.ReasoningLevels != nil || strings.TrimSpace(model.DefaultReasoningLevel) != "",
-			ReasoningLevels:       model.ReasoningLevels,
+			ReasoningLevels:       levels,
 			DefaultReasoningLevel: model.DefaultReasoningLevel,
 		})
 	}
