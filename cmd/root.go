@@ -29,6 +29,7 @@ Common commands:
   gbx oauth <backend>         Log in with a subscription account
   gbx codex run [-p <name>]   Connect models and open ChatGPT / Codex (auto-stop on quit)
   gbx serve -p <name>         Use Grok Build in a local browser
+  gbx acp [--mode yolo]       Run Grok Build as an ACP stdio proxy with Session Mode
   gbx mcp-server [-w <dir>]   Expose local workspace coding tools over MCP stdio
   gbx doctor                  Check environment and provider connectivity
   gbx cloud login|push|pull   Manage encrypted configuration sync
@@ -211,4 +212,8 @@ func resolveProviderFromConfig(cfg *provider.Config, name string) (provider.Prov
 	}
 	p.Name = name
 	return p, nil
+}
+
+func loadGBXConfig() (*provider.Config, error) {
+	return config.Load()
 }
