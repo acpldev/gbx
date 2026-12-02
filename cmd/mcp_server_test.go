@@ -124,7 +124,7 @@ func TestMCPServerRunsWithoutProviderConfigAndKeepsStdoutPure(t *testing.T) {
 		t.Fatalf("expected computer_use: true and allowed_apps: 1, got: %s", cuaOut.String())
 	}
 
-	// 6. Verify --computer-use-only --save persists computer_use_only cleanly.
+	// 6. Verify --computer-use-only --save persists computer_use_only cleanly, and --enable-computer-use=false --save clears both.
 	cuaOnlySave := newMCPServerCommand()
 	var cuaOnlySaveOut syncBuffer
 	cuaOnlySave.SetOut(&cuaOnlySaveOut)
@@ -136,12 +136,65 @@ func TestMCPServerRunsWithoutProviderConfigAndKeepsStdoutPure(t *testing.T) {
 	if !strings.Contains(cuaOnlySaveOut.String(), "computer_use_only: true") {
 		t.Fatalf("expected computer_use_only: true in save output, got: %s", cuaOnlySaveOut.String())
 	}
+
+	cuaDisableSave := newMCPServerCommand()
+	var cuaDisableOut syncBuffer
+	cuaDisableSave.SetOut(&cuaDisableOut)
+	cuaDisableSave.SetErr(&cuaDisableOut)
+	cuaDisableSave.SetArgs([]string{"--enable-computer-use=false", "--save"})
+	if err := cuaDisableSave.Execute(); err != nil {
+		t.Fatalf("--enable-computer-use=false --save failed: %v (%s)", err, cuaDisableOut.String())
+	}
+	if !strings.Contains(cuaDisableOut.String(), "computer_use: false, computer_use_only: false") {
+		t.Fatalf("expected both computer_use and computer_use_only false, got: %s", cuaDisableOut.String())
+	}
+
+	// 7. Verify --batch-only --save followed by runtime --batch-only=false overrides mcp.json.
+	batchSave := newMCPServerCommand()
+	var batchSaveOut syncBuffer
+	batchSave.SetOut(&batchSaveOut)
+	batchSave.SetErr(&batchSaveOut)
+	batchSave.SetArgs([]string{"--batch-only", "--save"})
+	if err := batchSave.Execute(); err != nil {
+		t.Fatalf("--batch-only --save failed: %v (%s)", err, batchSaveOut.String())
+	}
+
+	overrideCmd := newMCPServerCommand()
+	var overrideOut, overrideErr syncBuffer
+	overrideCmd.SetIn(strings.NewReader(strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+	}, "\n") + "\n"))
+	overrideCmd.SetOut(&overrideOut)
+	overrideCmd.SetErr(&overrideErr)
+	overrideCmd.SetArgs([]string{"--batch-only=false"})
+	if err := overrideCmd.Execute(); err != nil {
+		t.Fatalf("mcp-server --batch-only=false failed: %v (%s)", err, overrideErr.String())
+	}
+	if !strings.Contains(overrideOut.String(), `"name":"write_file"`) {
+		t.Fatalf("expected --batch-only=false to advertise write_file despite saved batch_only=true, got:\n%s", overrideOut.String())
+	}
+
+	// 8. Corrupt mcp.json must fail --save rather than silently overwriting user file.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt-mcp.json")
+	if err := os.WriteFile(corruptPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptSave := newMCPServerCommand()
+	var corruptOut syncBuffer
+	corruptSave.SetOut(&corruptOut)
+	corruptSave.SetErr(&corruptOut)
+	corruptSave.SetArgs([]string{"--config", corruptPath, "--batch-only", "--save"})
+	if err := corruptSave.Execute(); err == nil {
+		t.Fatalf("expected error saving over corrupt mcp.json")
+	}
 }
 
 func TestMCPServerComputerUseOnlyStartsWithoutWorkspace(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv(envNoComputerUse, "")
 
 	payload := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"grok-build","version":"1.0"}}}`,
@@ -183,6 +236,32 @@ func TestMCPServerComputerUseOnlyStartsWithoutWorkspace(t *testing.T) {
 		default:
 			t.Fatalf("unexpected non-CUA tool %q in --computer-use-only tools/list", tool.Name)
 		}
+	}
+
+	// When GBX_NO_COMPUTER_USE=1 is set (e.g. inherited by a ~/.grok/config.toml
+	// child from gbx serve --no-computer-use), --computer-use-only starts cleanly
+	// and advertises 0 tools.
+	t.Setenv(envNoComputerUse, "1")
+	disabledCmd := newMCPServerCommand()
+	disabledCmd.SetIn(strings.NewReader(payload))
+	var disabledOut, disabledErr syncBuffer
+	disabledCmd.SetOut(&disabledOut)
+	disabledCmd.SetErr(&disabledErr)
+	disabledCmd.SetArgs([]string{"--computer-use-only", "--lock-workspaces"})
+	if err := disabledCmd.Execute(); err != nil {
+		t.Fatalf("mcp-server --computer-use-only with GBX_NO_COMPUTER_USE=1 failed: %v", err)
+	}
+	disabledLines := strings.Split(strings.TrimSpace(disabledOut.String()), "\n")
+	var disabledList struct {
+		Result struct {
+			Tools []any `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(disabledLines[1]), &disabledList); err != nil {
+		t.Fatalf("parse disabled tools/list: %v", err)
+	}
+	if len(disabledList.Result.Tools) != 0 {
+		t.Fatalf("expected 0 tools when GBX_NO_COMPUTER_USE=1, got %+v", disabledList.Result.Tools)
 	}
 }
 

@@ -1545,3 +1545,24 @@ func TestComputerUseMCPServerInjection(t *testing.T) {
 	checkRoundTrip("")
 	checkRoundTrip("grok-1")
 }
+
+func TestApplyComputerUseEnv(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "GBX_NO_COMPUTER_USE=0"}
+	kept := applyComputerUseEnv(base, false)
+	if strings.Join(kept, "\n") != strings.Join(base, "\n") {
+		t.Fatalf("expected env unchanged when disable=false, got %v", kept)
+	}
+	disabled := applyComputerUseEnv(base, true)
+	found := 0
+	for _, entry := range disabled {
+		if strings.HasPrefix(entry, "GBX_NO_COMPUTER_USE=") {
+			found++
+			if entry != "GBX_NO_COMPUTER_USE=1" {
+				t.Fatalf("expected GBX_NO_COMPUTER_USE=1, got %q", entry)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("expected exactly 1 GBX_NO_COMPUTER_USE entry, got %d (%v)", found, disabled)
+	}
+}

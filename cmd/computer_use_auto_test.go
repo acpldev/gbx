@@ -91,3 +91,40 @@ func TestUpsertGrokComputerUseTOMLAppendsCleanly(t *testing.T) {
 		t.Fatalf("Windows path not escaped properly:\n%s", got)
 	}
 }
+
+func TestUpsertGrokComputerUseTOMLEdgeCases(t *testing.T) {
+	newBin := filepath.Join(t.TempDir(), "new-gbx")
+	if err := os.WriteFile(newBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	missingBin := filepath.Join(t.TempDir(), "missing-gbx")
+
+	// 1. Corrupt TOML must never be modified or appended to.
+	corrupt := "[cli\nauto_update = true\n"
+	if got, changed := upsertGrokComputerUseTOML(corrupt, newBin); changed || got != corrupt {
+		t.Fatalf("expected corrupt TOML untouched, got changed=%v:\n%s", changed, got)
+	}
+
+	// 2. Commented header + single-quoted literal command path: no duplicate table, stale path healed.
+	commentedAndSingleQuoted := "[mcp_servers.gbx-computer-use] # user comment\n" +
+		"command = '" + missingBin + "' # stale\n" +
+		"args = [\"mcp-server\", \"--computer-use-only\"]\n" +
+		"enabled = false\n"
+	got, changed := upsertGrokComputerUseTOML(commentedAndSingleQuoted, newBin)
+	if !changed {
+		t.Fatalf("expected stale single-quoted path to be healed")
+	}
+	if strings.Count(got, "gbx-computer-use") != 1 {
+		t.Fatalf("expected single section without duplication, got:\n%s", got)
+	}
+	if !strings.Contains(got, newBin) || !strings.Contains(got, "enabled = false") {
+		t.Fatalf("expected healed path + preserved enabled=false, got:\n%s", got)
+	}
+
+	// 3. Inline table definition must be recognized so no duplicate section is appended.
+	inlineTable := "mcp_servers = { \"gbx-computer-use\" = { command = \"" +
+		strings.ReplaceAll(newBin, `\`, `\\`) + "\", args = [\"mcp-server\"], enabled = false } }\n"
+	if gotInline, changedInline := upsertGrokComputerUseTOML(inlineTable, newBin); changedInline || gotInline != inlineTable {
+		t.Fatalf("expected inline table untouched, got changed=%v:\n%s", changedInline, gotInline)
+	}
+}

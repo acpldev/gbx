@@ -99,6 +99,9 @@ jobs:
       - name: Compile macOS menu bar script
         if: runner.os == 'macOS'
         run: osacompile -l JavaScript -o "$RUNNER_TEMP/gbx-menubar.scpt" internal/proxymanager/menubar.jxa
+      - name: Test MCP server and compile macOS Computer Use helper
+        if: runner.os == 'macOS'
+        run: go test -race ./internal/mcpserver
       - uses: actions/setup-node@v7
         with:
           node-version: '24'

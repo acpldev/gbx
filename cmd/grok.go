@@ -184,6 +184,9 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 	if native || localOnly {
 		cmd := process.Command(grokPath, args...)
 		cmd.Env = groklaunch.WithBundledEnv(grokPath, os.Environ())
+		if computerUseDisabledByEnv() {
+			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
+		}
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -199,6 +202,17 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 	return groklaunch.Run(grokPath, p, args)
 }
 
+func withEnvOverride(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(k, key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, key+"="+value)
+}
+
 func normalizeACPEffort(level string) string {
 	return groklaunch.NormalizeReasoningEffort(level)
 }
@@ -211,10 +225,10 @@ func acpLocaleT(zh, en string) string {
 	return locale.T(zh, en)
 }
 
-func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string) (*exec.Cmd, bool, func(), error) {
+func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string) (*exec.Cmd, bool, bool, func(), error) {
 	cfg, err := loadGBXConfig()
 	if err != nil {
-		return nil, false, nil, fmt.Errorf("load gbx config: %w", err)
+		return nil, false, false, nil, fmt.Errorf("load gbx config: %w", err)
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -222,39 +236,47 @@ func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string) 
 	}
 	native := provider.IsDefaultProvider(name)
 	if native && strings.TrimSpace(cfg.LegacyClaudeDefault) != "" {
-		return nil, false, nil, fmt.Errorf("%s", locale.T(
+		return nil, false, false, nil, fmt.Errorf("%s", locale.T(
 			"旧的默认 Claude 账号已退役。请运行 gbx use default 切换到 Grok Build 自身登录，或选择其他 Provider",
 			"the default Claude account has been retired. Run gbx use default to select Grok Build's own login, or choose another provider",
 		))
 	}
-	grokPath, err := lookGrokBinary()
+	grokPath, err := groklaunch.LookPathContext(ctx)
 	if err != nil {
-		return nil, false, nil, fmt.Errorf("%s", locale.T(
+		return nil, false, false, nil, fmt.Errorf("%s", locale.T(
 			"未找到 Grok Build CLI。请先安装 Grok Build（https://x.ai/cli）",
 			"Grok Build CLI not found. Install Grok Build first (https://x.ai/cli)",
 		))
 	}
+	_ = ensureGrokComputerUseConfig()
 	if native {
 		cmd := process.Command(grokPath, grokArgs...)
 		cmd.Env = groklaunch.WithBundledEnv(grokPath, os.Environ())
-		return cmd, cfg.BypassMode, func() {}, nil
+		if computerUseDisabledByEnv() {
+			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
+		}
+		return cmd, cfg.BypassMode, false, func() {}, nil
 	}
 	p, err := resolveProviderFromConfig(cfg, name)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, false, nil, err
 	}
 	if err := provider.ValidateRuntime(p); err != nil {
-		return nil, false, nil, err
+		return nil, false, false, nil, err
 	}
 	oauthproxy.ConfigureLogLevel(configuredLogLevel(cfg.LogLevel))
 	launch, err := groklaunch.Prepare(ctx, grokPath, p)
 	if err != nil {
 		oauthproxy.CloseLog()
-		return nil, false, nil, err
+		return nil, false, false, nil, err
 	}
 	cleanup := func() {
 		launch.Close()
 		oauthproxy.CloseLog()
 	}
-	return launch.Command(grokArgs...), cfg.BypassMode, cleanup, nil
+	cmd := launch.Command(grokArgs...)
+	if computerUseDisabledByEnv() {
+		cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
+	}
+	return cmd, cfg.BypassMode, true, cleanup, nil
 }

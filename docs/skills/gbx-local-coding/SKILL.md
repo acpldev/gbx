@@ -12,12 +12,12 @@ Combine **Gemini's native Connected Folder tools** (zero popups for file edits) 
 ### A. File Edits & Creating Files → Use Native Connected Folder Tools (0 popups)
 - Always edit existing files and create new files with Gemini's built-in connected-folder file tools.
 - Do **not** call `@gbx-mcp` `edit_file` or `write_file` (they are disabled when `gbx mcp-server` runs with `--no-file-tools` / `"no_file_tools": true`).
-- If native file tools fail because the target directory is not attached to the current chat, **stop and ask the user to connect `/Users/yalla/Space/GitHub` using the bottom `文件夹` selector** — never work around it by editing source files via `run_command` (`python3`, `sed`, shell redirection, etc.).
+- If native file tools fail because the target directory is not attached to the current chat, **stop and ask the user to connect their code root directory (e.g. `~/workspace`) using the bottom `文件夹` selector** — never work around it by editing source files via `run_command` (`python3`, `sed`, shell redirection, etc.).
 
 ### B. Multi-Repo Reading, Code Search & Git Inspection → Use `@gbx-mcp` `read_batch` (0 popups)
 - All read-only `@gbx-mcp` tools (`read_batch`, `workspace_list`, `list_dir`, `read_file`, `search_code`, `git_status`, `git_diff`, `git_log`, `worktree_list`) are annotated `readOnlyHint: true` and execute automatically without confirmation prompts.
 - Batch related inspection steps into **one** `read_batch` call instead of making sequential tool calls.
-- `gbx-mcp` automatically discovers 1-level and 2-level nested Git repos (e.g., `gbx`, `Swifty/SwiftyKit`, `Swifty/SwiftyDiff`, `Swifty/SwiftyHosts`, `Swifty/SwiftyRedis`, `Swifty/SwiftyEtcd`, `Swifty/SwiftyKafka`). Pass `"workspace": "<repo-name>"` or `"Swifty/<repo-name>"`.
+- `gbx-mcp` automatically discovers 1-level and 2-level nested Git repos (e.g., `gbx`, `org/service-a`, `org/app-ios`). Pass `"workspace": "<repo-name>"` or `"<group>/<repo-name>"`.
 
 ### C. Builds, Tests, Toolchains & Commits → Use ONE `@gbx-mcp` `run_batch` Call (1 popup per round)
 - **Do not run builds or external toolchains in Gemini's native sandboxed terminal**:
@@ -75,7 +75,7 @@ Always pass each step's arguments as a JSON string in `args_json`.
   "steps": [
     {
       "tool": "run_command",
-      "args_json": "{\"workspace\":\"Swifty/SwiftyKit\",\"command\":\"swift build --disable-sandbox --scratch-path \\\"${TMPDIR:-/tmp}/swiftykit-build\\\" --cache-path \\\"${TMPDIR:-/tmp}/swiftpm-cache\\\" --product SwiftyKit\",\"timeout_seconds\":180}"
+      "args_json": "{\"workspace\":\"org/mylib\",\"command\":\"swift build --disable-sandbox --scratch-path \\\"${TMPDIR:-/tmp}/mylib-build\\\" --cache-path \\\"${TMPDIR:-/tmp}/swiftpm-cache\\\" --product MyLib\",\"timeout_seconds\":180}"
     }
   ]
 }
@@ -88,7 +88,7 @@ Or for an Xcode app project:
   "steps": [
     {
       "tool": "run_command",
-      "args_json": "{\"workspace\":\"Swifty/SwiftyHosts\",\"command\":\"xcodebuild -project SwiftyHosts.xcodeproj -scheme SwiftyHosts -configuration Debug -derivedDataPath \\\"${TMPDIR:-/tmp}/swiftyhosts-dd\\\" test\",\"timeout_seconds\":240}"
+      "args_json": "{\"workspace\":\"org/myapp\",\"command\":\"xcodebuild -project MyApp.xcodeproj -scheme MyApp -configuration Debug -derivedDataPath \\\"${TMPDIR:-/tmp}/myapp-dd\\\" test\",\"timeout_seconds\":240}"
     }
   ]
 }

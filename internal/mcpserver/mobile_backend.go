@@ -13,7 +13,9 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -266,10 +268,21 @@ type defaultMobileBackend struct {
 
 func newDefaultMobileBackend(cua CUABackend, allowMacApp func(appName, bundleName, bundleID string) bool) *defaultMobileBackend {
 	return &defaultMobileBackend{
-		cua:          cua,
-		allowMacApp:  allowMacApp,
-		runner:       osMobileCmdRunner{},
-		httpClient:   &http.Client{Timeout: 8 * time.Second},
+		cua:         cua,
+		allowMacApp: allowMacApp,
+		runner:      osMobileCmdRunner{},
+		httpClient: &http.Client{
+			Timeout: 8 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return errors.New("stopped after 3 WDA redirects")
+				}
+				if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+					return fmt.Errorf("refusing cross-host WDA redirect to %s", req.URL.Host)
+				}
+				return nil
+			},
+		},
 		snapshots:    map[string]map[int]map[string]mobileRefEntry{},
 		latestRefs:   map[string]map[string]mobileRefEntry{},
 		lastShots:    map[string]mobileShotMeta{},
@@ -393,12 +406,85 @@ func findSimulatorHostApp(ctx context.Context, runner mobileCmdRunner) string {
 	return ""
 }
 
-func effectiveWDAURL(explicit string) string {
-	u := strings.TrimSpace(explicit)
-	if u == "" {
-		u = strings.TrimSpace(os.Getenv("GBX_WDA_URL"))
+func isLoopbackWDAHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
 	}
-	return strings.TrimRight(u, "/")
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func parseCleanWDAURL(raw string) (*url.URL, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "", nil
+	}
+	if strings.ContainsAny(trimmed, "?#\r\n\t ") {
+		return nil, "", fmt.Errorf("invalid wda_url %q: query strings, fragments, and whitespace are not permitted", raw)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid wda_url %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, "", fmt.Errorf("invalid wda_url scheme %q (expected http or https)", u.Scheme)
+	}
+	if u.User != nil {
+		return nil, "", errors.New("invalid wda_url: user credentials are not permitted")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, "", fmt.Errorf("invalid wda_url %q: missing host", raw)
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." {
+			return nil, "", errors.New("invalid wda_url: path traversal is not permitted")
+		}
+	}
+	clean := (&url.URL{
+		Scheme: scheme,
+		Host:   u.Host,
+		Path:   strings.TrimRight(u.Path, "/"),
+	}).String()
+	return u, strings.TrimRight(clean, "/"), nil
+}
+
+// sanitizeWDAURL validates WDA base URLs. Explicit tool-call wda_url arguments
+// are restricted to loopback (127.0.0.1 / localhost / ::1) or the exact origin
+// configured by the user in GBX_WDA_URL so prompt injection cannot pivot WDA
+// HTTP calls into arbitrary internal or external SSRF probes.
+func sanitizeWDAURL(explicit string) (string, error) {
+	expTrimmed := strings.TrimSpace(explicit)
+	envTrimmed := strings.TrimSpace(os.Getenv("GBX_WDA_URL"))
+	if expTrimmed == "" {
+		if envTrimmed == "" {
+			return "", nil
+		}
+		_, cleanEnv, err := parseCleanWDAURL(envTrimmed)
+		if err != nil {
+			return "", err
+		}
+		return cleanEnv, nil
+	}
+
+	u, cleanExplicit, err := parseCleanWDAURL(expTrimmed)
+	if err != nil {
+		return "", err
+	}
+	if isLoopbackWDAHost(u.Hostname()) {
+		return cleanExplicit, nil
+	}
+	if envTrimmed != "" {
+		if envU, _, envErr := parseCleanWDAURL(envTrimmed); envErr == nil &&
+			strings.EqualFold(u.Scheme, envU.Scheme) &&
+			strings.EqualFold(u.Host, envU.Host) {
+			return cleanExplicit, nil
+		}
+	}
+	return "", fmt.Errorf("wda_url host %q is not allowed; tool-supplied wda_url must target loopback (127.0.0.1 / localhost / ::1) or match GBX_WDA_URL", u.Hostname())
 }
 
 func (b *defaultMobileBackend) probeWDA(ctx context.Context, baseURL string) bool {
@@ -435,6 +521,11 @@ func (b *defaultMobileBackend) ListDevices(ctx context.Context, req MobileListRe
 		platformFilter = "all"
 	}
 
+	wdaURL, wdaErr := sanitizeWDAURL(req.WDAURL)
+	if wdaErr != nil && strings.TrimSpace(req.WDAURL) != "" {
+		return MobileListResult{}, wdaErr
+	}
+
 	caps := MobileCapabilities{
 		ADBPath:      findADBPath(),
 		EmulatorPath: findAndroidEmulatorPath(),
@@ -446,7 +537,6 @@ func (b *defaultMobileBackend) ListDevices(ctx context.Context, req MobileListRe
 		caps.DevicectlAvailable = true
 		caps.SimulatorHostApp = b.simulatorHostApp(ctx)
 	}
-	wdaURL := effectiveWDAURL(req.WDAURL)
 	if wdaURL != "" && b.probeWDA(ctx, wdaURL) {
 		caps.WDAURL = wdaURL
 	}
@@ -841,6 +931,10 @@ func (b *defaultMobileBackend) resolveDevice(ctx context.Context, deviceID, plat
 // ── UI Tree Inspection ───────────────────────────────────────────────────────
 
 func (b *defaultMobileBackend) Inspect(ctx context.Context, req MobileInspectRequest) (MobileInspectResult, error) {
+	return b.inspectWithOptions(ctx, req, true)
+}
+
+func (b *defaultMobileBackend) inspectWithOptions(ctx context.Context, req MobileInspectRequest, recordSnapshot bool) (MobileInspectResult, error) {
 	dev, caps, err := b.resolveDevice(ctx, req.DeviceID, req.Platform, req.WDAURL)
 	if err != nil {
 		return MobileInspectResult{}, err
@@ -855,15 +949,15 @@ func (b *defaultMobileBackend) Inspect(ctx context.Context, req MobileInspectReq
 
 	switch dev.Platform {
 	case "android":
-		return b.inspectAndroid(ctx, dev, caps.ADBPath, query, req.InteractiveOnly, maxNodes)
+		return b.inspectAndroid(ctx, dev, caps.ADBPath, query, req.InteractiveOnly, maxNodes, recordSnapshot)
 	case "ios":
-		return b.inspectIOS(ctx, dev, caps, query, req.InteractiveOnly, maxNodes)
+		return b.inspectIOS(ctx, dev, caps, query, req.InteractiveOnly, maxNodes, recordSnapshot)
 	default:
 		return MobileInspectResult{}, fmt.Errorf("unsupported mobile platform %q", dev.Platform)
 	}
 }
 
-func (b *defaultMobileBackend) inspectAndroid(ctx context.Context, dev MobileDevice, adbPath, query string, interactiveOnly bool, maxNodes int) (MobileInspectResult, error) {
+func (b *defaultMobileBackend) inspectAndroid(ctx context.Context, dev MobileDevice, adbPath, query string, interactiveOnly bool, maxNodes int, recordSnapshot ...bool) (MobileInspectResult, error) {
 	if adbPath == "" {
 		return MobileInspectResult{}, errors.New("adb binary not found")
 	}
@@ -893,7 +987,10 @@ func (b *defaultMobileBackend) inspectAndroid(ctx context.Context, dev MobileDev
 	} else {
 		b.rememberDeviceSize(dev.DeviceID, devW, devH)
 	}
-	snapID := b.storeMobileSnapshot(dev.DeviceID, dev.Platform, nodes, nil, 0)
+	var snapID int
+	if len(recordSnapshot) == 0 || recordSnapshot[0] {
+		snapID = b.storeMobileSnapshot(dev.DeviceID, dev.Platform, nodes, nil, 0)
+	}
 	return MobileInspectResult{
 		Snapshot:     snapID,
 		DeviceID:     dev.DeviceID,
@@ -1124,20 +1221,21 @@ func (b *defaultMobileBackend) getAndroidScreenSize(ctx context.Context, adbPath
 
 // ── iOS Inspection (WDA -> idb -> DeviceHub/Simulator iOSContentGroup) ──────
 
-func (b *defaultMobileBackend) inspectIOS(ctx context.Context, dev MobileDevice, caps MobileCapabilities, query string, interactiveOnly bool, maxNodes int) (MobileInspectResult, error) {
+func (b *defaultMobileBackend) inspectIOS(ctx context.Context, dev MobileDevice, caps MobileCapabilities, query string, interactiveOnly bool, maxNodes int, recordSnapshot ...bool) (MobileInspectResult, error) {
+	rec := len(recordSnapshot) == 0 || recordSnapshot[0]
 	// Tier 1: WebDriverAgent (supports both physical iOS & Simulator).
 	if caps.WDAURL != "" {
-		return b.inspectWDA(ctx, dev, caps.WDAURL, query, interactiveOnly, maxNodes)
+		return b.inspectWDA(ctx, dev, caps.WDAURL, query, interactiveOnly, maxNodes, rec)
 	}
 	// Tier 2: Facebook open-source idb (Simulator, 100% headless).
 	if dev.Kind == "simulator" && caps.IDBAvailable {
-		if res, err := b.inspectIDB(ctx, dev, findIDBPath(), query, interactiveOnly, maxNodes); err == nil {
+		if res, err := b.inspectIDB(ctx, dev, findIDBPath(), query, interactiveOnly, maxNodes, rec); err == nil {
 			return res, nil
 		}
 	}
 	// Tier 3: Zero-dependency macOS Xcode DeviceHub / Simulator iOSContentGroup bridge.
 	if dev.Kind == "simulator" && b.cua != nil && runtime.GOOS == "darwin" {
-		return b.inspectIOSSimulatorHost(ctx, dev, caps, query, interactiveOnly, maxNodes)
+		return b.inspectIOSSimulatorHost(ctx, dev, caps, query, interactiveOnly, maxNodes, rec)
 	}
 	// Physical iOS without WDA: visual-only guidance.
 	return MobileInspectResult{
@@ -1149,7 +1247,7 @@ func (b *defaultMobileBackend) inspectIOS(ctx context.Context, dev MobileDevice,
 	}, nil
 }
 
-func (b *defaultMobileBackend) inspectWDA(ctx context.Context, dev MobileDevice, wdaURL, query string, interactiveOnly bool, maxNodes int) (MobileInspectResult, error) {
+func (b *defaultMobileBackend) inspectWDA(ctx context.Context, dev MobileDevice, wdaURL, query string, interactiveOnly bool, maxNodes int, recordSnapshot ...bool) (MobileInspectResult, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, wdaURL+"/source", nil)
@@ -1179,7 +1277,10 @@ func (b *defaultMobileBackend) inspectWDA(ctx context.Context, dev MobileDevice,
 	if devW > 0 && devH > 0 {
 		b.rememberDeviceSize(dev.DeviceID, devW, devH)
 	}
-	snapID := b.storeMobileSnapshot(dev.DeviceID, "ios", nodes, nil, 0)
+	var snapID int
+	if len(recordSnapshot) == 0 || recordSnapshot[0] {
+		snapID = b.storeMobileSnapshot(dev.DeviceID, "ios", nodes, nil, 0)
+	}
 	return MobileInspectResult{
 		Snapshot:     snapID,
 		DeviceID:     dev.DeviceID,
@@ -1315,7 +1416,7 @@ func parseWDAHierarchyXML(raw []byte, query string, interactiveOnly bool, maxNod
 	return nodes, devW, devH, truncated, nil
 }
 
-func (b *defaultMobileBackend) inspectIDB(ctx context.Context, dev MobileDevice, idbPath, query string, interactiveOnly bool, maxNodes int) (MobileInspectResult, error) {
+func (b *defaultMobileBackend) inspectIDB(ctx context.Context, dev MobileDevice, idbPath, query string, interactiveOnly bool, maxNodes int, recordSnapshot ...bool) (MobileInspectResult, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	out, stderr, err := b.runner.Run(cmdCtx, nil, idbPath, "ui", "describe-all", "--udid", dev.DeviceID, "--json")
@@ -1339,7 +1440,7 @@ func (b *defaultMobileBackend) inspectIDB(ctx context.Context, dev MobileDevice,
 	if err := json.Unmarshal(out, &items); err != nil {
 		return MobileInspectResult{}, err
 	}
-	var nodes []MobileNode
+	nodes := []MobileNode{}
 	var devW, devH int
 	var truncated bool
 	refCounter := 0
@@ -1395,7 +1496,10 @@ func (b *defaultMobileBackend) inspectIDB(ctx context.Context, dev MobileDevice,
 	if devW > 0 && devH > 0 {
 		b.rememberDeviceSize(dev.DeviceID, devW, devH)
 	}
-	snapID := b.storeMobileSnapshot(dev.DeviceID, "ios", nodes, nil, 0)
+	var snapID int
+	if len(recordSnapshot) == 0 || recordSnapshot[0] {
+		snapID = b.storeMobileSnapshot(dev.DeviceID, "ios", nodes, nil, 0)
+	}
 	return MobileInspectResult{
 		Snapshot:     snapID,
 		DeviceID:     dev.DeviceID,
@@ -1514,19 +1618,26 @@ func (b *defaultMobileBackend) getIOSSimulatorScreenSize(ctx context.Context, de
 	return cfg.Width, cfg.Height
 }
 
-func (b *defaultMobileBackend) inspectIOSSimulatorHost(ctx context.Context, dev MobileDevice, caps MobileCapabilities, query string, interactiveOnly bool, maxNodes int) (MobileInspectResult, error) {
+func (b *defaultMobileBackend) inspectIOSSimulatorHost(ctx context.Context, dev MobileDevice, caps MobileCapabilities, query string, interactiveOnly bool, maxNodes int, recordSnapshot ...bool) (MobileInspectResult, error) {
+	rec := len(recordSnapshot) == 0 || recordSnapshot[0]
 	win, err := b.ensureSimulatorHostWindow(ctx, dev, caps)
 	if err != nil {
 		return MobileInspectResult{}, err
 	}
-	respRaw, err := b.cua.Call(ctx, "inspect", map[string]any{
+	cuaParams := map[string]any{
 		"window_id":        win.WindowID,
 		"subrole_root":     "iOSContentGroup",
 		"query":            query,
 		"interactive_only": interactiveOnly,
 		"max_nodes":        maxNodes,
 		"max_depth":        20,
-	})
+	}
+	if !rec {
+		cuaParams["record_snapshot"] = false
+	} else {
+		cuaParams["preserve_latest_refs"] = true
+	}
+	respRaw, err := b.cua.Call(ctx, "inspect", cuaParams)
 	if err != nil {
 		return MobileInspectResult{}, err
 	}
@@ -1625,7 +1736,10 @@ func (b *defaultMobileBackend) inspectIOSSimulatorHost(ctx context.Context, dev 
 		}
 	}
 
-	snapID := b.storeMobileSnapshot(dev.DeviceID, "ios", nodes, axRefs, win.WindowID)
+	var snapID int
+	if rec {
+		snapID = b.storeMobileSnapshot(dev.DeviceID, "ios", nodes, axRefs, win.WindowID)
+	}
 	hint := ""
 	if !parsed.SubroleRootFound {
 		hint = fmt.Sprintf("Simulator window (%s) did not expose iOSContentGroup; select %s in %s or use mobile_screenshot + mobile_act.", win.App, dev.Name, win.App)
@@ -1669,10 +1783,11 @@ func (b *defaultMobileBackend) resolveIOSCanvasRect(ctx context.Context, dev Mob
 		return nil, err
 	}
 	respRaw, err := b.cua.Call(ctx, "inspect", map[string]any{
-		"window_id":    win.WindowID,
-		"subrole_root": "iOSContentGroup",
-		"max_nodes":    10,
-		"max_depth":    2,
+		"window_id":       win.WindowID,
+		"subrole_root":    "iOSContentGroup",
+		"max_nodes":       10,
+		"max_depth":       2,
+		"record_snapshot": false,
 	})
 	if err == nil {
 		var parsed struct {
@@ -1758,16 +1873,26 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 			if err == nil {
 				backendName = "devicectl"
 			} else if b.cua != nil && runtime.GOOS == "darwin" {
-				// Fallback to silent window capture of iPhone Mirroring.
+				// Fallback to silent window capture of iPhone Mirroring (cropping 28pt titlebar to match resolveIOSCanvasRect).
 				win, werr := b.findMacWindow(ctx, []string{"com.apple.ScreenContinuity"}, "", false)
 				if werr != nil || win == nil {
 					return MobileScreenshotResult{}, fmt.Errorf("devicectl screenshot failed (%v) and iPhone Mirroring window is not visible", err)
 				}
-				shotRaw, serr := b.cua.Call(ctx, "screenshot", map[string]any{
+				const titlebar = 28.0
+				shotParams := map[string]any{
 					"window_id": win.WindowID,
 					"max_dim":   maxDim,
 					"format":    format,
-				})
+				}
+				if win.Bounds.Width > 0 && win.Bounds.Height > titlebar+100 {
+					shotParams["region"] = map[string]any{
+						"x":      0.0,
+						"y":      titlebar,
+						"width":  win.Bounds.Width,
+						"height": win.Bounds.Height - titlebar,
+					}
+				}
+				shotRaw, serr := b.cua.Call(ctx, "screenshot", shotParams)
 				if serr != nil {
 					return MobileScreenshotResult{}, serr
 				}
@@ -1785,6 +1910,7 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 				}
 				devW := int(math.Round(float64(wShot.ImageWidth) * wShot.ScaleX))
 				devH := int(math.Round(float64(wShot.ImageHeight) * wShot.ScaleY))
+				b.rememberDeviceSize(dev.DeviceID, devW, devH)
 				b.rememberShot(dev.DeviceID, mobileShotMeta{
 					DeviceWidth: devW, DeviceHeight: devH,
 					ImageWidth: wShot.ImageWidth, ImageHeight: wShot.ImageHeight,
@@ -2205,12 +2331,12 @@ func (b *defaultMobileBackend) handleMobileWait(ctx context.Context, dev MobileD
 	started := time.Now()
 	deadline := started.Add(time.Duration(timeoutMs) * time.Millisecond)
 	for {
-		insp, err := b.Inspect(ctx, MobileInspectRequest{
+		insp, err := b.inspectWithOptions(ctx, MobileInspectRequest{
 			DeviceID: dev.DeviceID,
 			Platform: dev.Platform,
 			Query:    query,
 			WDAURL:   req.WDAURL,
-		})
+		}, false)
 		if err == nil {
 			found := insp.NodeCount > 0
 			if (until == "present" && found) || (until == "gone" && !found) {
@@ -2450,25 +2576,11 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 			_, _ = runADB("shell", "input", "keyevent", "67")
 		}
 		if req.Text != "" {
-			if isPureASCII(req.Text) {
-				escaped := escapeADBInputText(req.Text)
-				if _, err := runADB("shell", "input", "text", escaped); err != nil {
-					return err
-				}
-				res.Method = "adb_input_text"
-			} else {
-				// Try Android clipboard paste first, then ADBKeyboard broadcast if present.
-				if _, err := runADB("shell", "cmd", "clipboard", "set", "text", singleQuotePOSIX(req.Text)); err == nil {
-					if _, perr := runADB("shell", "input", "keyevent", "279"); perr != nil {
-						return perr
-					}
-					res.Method = "adb_clipboard_paste"
-				} else if out, berr := runADB("shell", "am", "broadcast", "-a", "ADB_INPUT_TEXT", "--es", "msg", singleQuotePOSIX(req.Text)); berr == nil && strings.Contains(out, "result=") {
-					res.Method = "adb_keyboard_broadcast"
-				} else {
-					return fmt.Errorf("non-ASCII text entry on Android requires Android 10+ clipboard service or ADBKeyboard IME: %w", err)
-				}
+			method, err := sendAndroidText(runADB, req.Text)
+			if err != nil {
+				return err
 			}
+			res.Method = method
 		}
 		if req.PressEnter {
 			if _, err := runADB("shell", "input", "keyevent", "66"); err != nil {
@@ -2494,12 +2606,15 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		if app == "" {
 			return errors.New("launch_app requires 'app' (Android package name or package/activity)")
 		}
+		if err := validateAndroidComponent(app); err != nil {
+			return err
+		}
 		if strings.Contains(app, "/") {
-			if _, err := runADB("shell", "am", "start", "-n", app); err != nil {
+			if _, err := runADB("shell", "am start -n "+singleQuotePOSIX(app)); err != nil {
 				return err
 			}
 		} else {
-			if _, err := runADB("shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"); err != nil {
+			if _, err := runADB("shell", "monkey -p "+singleQuotePOSIX(app)+" -c android.intent.category.LAUNCHER 1"); err != nil {
 				return err
 			}
 		}
@@ -2511,7 +2626,10 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		if app == "" {
 			return errors.New("terminate_app requires 'app' (Android package name)")
 		}
-		if _, err := runADB("shell", "am", "force-stop", app); err != nil {
+		if err := validateAndroidPackage(app); err != nil {
+			return err
+		}
+		if _, err := runADB("shell", "am force-stop "+singleQuotePOSIX(app)); err != nil {
 			return err
 		}
 		res.Method = "adb_force_stop"
@@ -2522,7 +2640,10 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		if u == "" {
 			return errors.New("open_url requires 'url'")
 		}
-		if _, err := runADB("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", u); err != nil {
+		if err := validateMobileOpenURL(u); err != nil {
+			return err
+		}
+		if _, err := runADB("shell", "am start -a android.intent.action.VIEW -d "+singleQuotePOSIX(u)); err != nil {
 			return err
 		}
 		res.Method = "adb_open_url"
@@ -2563,30 +2684,119 @@ func androidKeyCode(key string) (int, bool) {
 	}
 }
 
-func isPureASCII(s string) bool {
+var (
+	androidPkgRE       = regexp.MustCompile(`^[A-Za-z0-9_.$]+$`)
+	androidComponentRE = regexp.MustCompile(`^[A-Za-z0-9_.$]+(/[A-Za-z0-9_.$]+)?$`)
+	iosBundleIDRE      = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	urlSchemeRE        = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
+)
+
+func validateAndroidPackage(pkg string) error {
+	if strings.HasPrefix(pkg, "-") || !androidPkgRE.MatchString(pkg) {
+		return fmt.Errorf("invalid Android package name %q", pkg)
+	}
+	return nil
+}
+
+func validateAndroidComponent(app string) error {
+	if strings.HasPrefix(app, "-") || !androidComponentRE.MatchString(app) {
+		return fmt.Errorf("invalid Android package or component %q", app)
+	}
+	return nil
+}
+
+func validateIOSBundleID(bundleID string) error {
+	if strings.HasPrefix(bundleID, "-") || !iosBundleIDRE.MatchString(bundleID) {
+		return fmt.Errorf("invalid iOS bundle identifier %q", bundleID)
+	}
+	return nil
+}
+
+func validateMobileOpenURL(raw string) error {
+	if strings.HasPrefix(raw, "-") {
+		return fmt.Errorf("invalid url %q", raw)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return errors.New("invalid url: control characters are not permitted")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !urlSchemeRE.MatchString(u.Scheme) {
+		return fmt.Errorf("invalid url %q: a valid scheme (e.g. https://) is required", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "file", "javascript", "vbscript":
+		return fmt.Errorf("disallowed url scheme %q", u.Scheme)
+	}
+	return nil
+}
+
+func canUseADBInputTextSegments(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 || s[i] < 0x20 {
+		c := s[i]
+		if c == '\n' || c == '\r' || c == '\t' {
+			continue
+		}
+		if c < 0x20 || c >= 0x7f {
 			return false
+		}
+	}
+	// Android `input text` treats leading '-' as a flag and literal "%s" as a space.
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	for _, line := range strings.Split(norm, "\n") {
+		for _, seg := range strings.Split(line, "\t") {
+			if strings.HasPrefix(seg, "-") || strings.Contains(seg, "%s") {
+				return false
+			}
 		}
 	}
 	return true
 }
 
 func escapeADBInputText(s string) string {
-	var out strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
-		case ' ':
-			out.WriteString("%s")
-		case '\\', '"', '\'', '&', '|', ';', '(', ')', '<', '>', '$', '`', '*', '?', '~', '[', ']', '{', '}', '#':
-			out.WriteByte('\\')
-			out.WriteByte(c)
-		default:
-			out.WriteByte(c)
+	return singleQuotePOSIX(strings.ReplaceAll(s, " ", "%s"))
+}
+
+func sendAndroidText(runADB func(args ...string) (string, error), text string) (string, error) {
+	if canUseADBInputTextSegments(text) {
+		norm := strings.ReplaceAll(text, "\r\n", "\n")
+		norm = strings.ReplaceAll(norm, "\r", "\n")
+		lines := strings.Split(norm, "\n")
+		for li, line := range lines {
+			if li > 0 {
+				if _, err := runADB("shell", "input", "keyevent", "66"); err != nil {
+					return "", err
+				}
+			}
+			segs := strings.Split(line, "\t")
+			for si, seg := range segs {
+				if si > 0 {
+					if _, err := runADB("shell", "input", "keyevent", "61"); err != nil {
+						return "", err
+					}
+				}
+				if seg != "" {
+					if _, err := runADB("shell", "input text "+escapeADBInputText(seg)); err != nil {
+						return "", err
+					}
+				}
+			}
 		}
+		return "adb_input_text", nil
 	}
-	return out.String()
+	// Try Android clipboard paste first, then ADBKeyboard broadcast if present.
+	if _, err := runADB("shell", "cmd clipboard set text "+singleQuotePOSIX(text)); err == nil {
+		if _, perr := runADB("shell", "input", "keyevent", "279"); perr != nil {
+			return "", perr
+		}
+		return "adb_clipboard_paste", nil
+	} else if out, berr := runADB("shell", "am broadcast -a ADB_INPUT_TEXT --es msg "+singleQuotePOSIX(text)); berr == nil && strings.Contains(out, "result=") {
+		return "adb_keyboard_broadcast", nil
+	} else {
+		return "", fmt.Errorf("text entry on Android requires Android 10+ clipboard service or ADBKeyboard IME: %w", err)
+	}
 }
 
 func singleQuotePOSIX(s string) string {
@@ -2604,6 +2814,9 @@ func (b *defaultMobileBackend) actIOS(ctx context.Context, dev MobileDevice, cap
 		app := strings.TrimSpace(req.App)
 		if app == "" {
 			return errors.New("launch_app requires 'app' (iOS bundle identifier, e.g. com.apple.Preferences)")
+		}
+		if err := validateIOSBundleID(app); err != nil {
+			return err
 		}
 		if dev.Kind == "simulator" && xcrun != "" {
 			cmdCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -2631,6 +2844,9 @@ func (b *defaultMobileBackend) actIOS(ctx context.Context, dev MobileDevice, cap
 		if app == "" {
 			return errors.New("terminate_app requires 'app' (iOS bundle identifier)")
 		}
+		if err := validateIOSBundleID(app); err != nil {
+			return err
+		}
 		if dev.Kind == "simulator" && xcrun != "" {
 			cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
@@ -2655,6 +2871,9 @@ func (b *defaultMobileBackend) actIOS(ctx context.Context, dev MobileDevice, cap
 		u := strings.TrimSpace(req.URL)
 		if u == "" {
 			return errors.New("open_url requires 'url'")
+		}
+		if err := validateMobileOpenURL(u); err != nil {
+			return err
 		}
 		if dev.Kind == "simulator" && xcrun != "" {
 			cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -2947,7 +3166,7 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 		case "home":
 			// On Xcode DeviceHub, try clicking the built-in "Home" toolbar AXButton in background first!
 			if strings.EqualFold(canvas.BundleID, "com.apple.dt.Devices") {
-				if raw, ierr := b.cua.Call(ctx, "inspect", map[string]any{"window_id": canvas.WindowID, "query": "Home", "interactive_only": true, "max_nodes": 15}); ierr == nil {
+				if raw, ierr := b.cua.Call(ctx, "inspect", map[string]any{"window_id": canvas.WindowID, "query": "Home", "interactive_only": true, "max_nodes": 15, "preserve_latest_refs": true}); ierr == nil {
 					var found struct {
 						Snapshot int `json:"snapshot"`
 						Nodes    []struct {
@@ -3082,7 +3301,15 @@ func (b *defaultMobileBackend) actIDB(ctx context.Context, dev MobileDevice, cap
 	runIDB := func(args ...string) error {
 		cmdCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		full := append(args, "--udid", dev.DeviceID)
+		var full []string
+		if len(args) >= 2 {
+			full = make([]string, 0, len(args)+2)
+			full = append(full, args[:2]...)
+			full = append(full, "--udid", dev.DeviceID)
+			full = append(full, args[2:]...)
+		} else {
+			full = append(args, "--udid", dev.DeviceID)
+		}
 		_, stderr, err := b.runner.Run(cmdCtx, nil, idbPath, full...)
 		if err != nil {
 			return fmt.Errorf("idb %s failed: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(stderr)))
@@ -3156,7 +3383,11 @@ func (b *defaultMobileBackend) actIDB(ctx context.Context, dev MobileDevice, cap
 			time.Sleep(120 * time.Millisecond)
 		}
 		if req.Text != "" {
-			if err := runIDB("ui", "text", req.Text); err != nil {
+			if strings.HasPrefix(req.Text, "-") {
+				if err := runIDB("ui", "text", "--", req.Text); err != nil {
+					return err
+				}
+			} else if err := runIDB("ui", "text", req.Text); err != nil {
 				return err
 			}
 		}

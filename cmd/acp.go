@@ -12,7 +12,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/grokbuildx/gbx/internal/process"
 	"github.com/spf13/cobra"
 )
 
@@ -102,6 +104,21 @@ func resolveACPInitialMode(raw string, bypassEnabled bool) (string, error) {
 	return mode, nil
 }
 
+func resolveACPEffort(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	effort := normalizeACPEffort(trimmed)
+	if effort == "" {
+		return "", fmt.Errorf("%s", acpLocaleT(
+			fmt.Sprintf("不支持的 --effort 值 %q（可选：none、minimal、low、medium、high、xhigh、max）", raw),
+			fmt.Sprintf("unsupported --effort %q (valid: none, minimal, low, medium, high, xhigh, max)", raw),
+		))
+	}
+	return effort, nil
+}
+
 func buildACPGrokArgs(opts *acpOptions) []string {
 	args := []string{"agent"}
 	if opts != nil {
@@ -128,9 +145,12 @@ func runACPCommand(ctx context.Context, opts *acpOptions) error {
 			return err
 		}
 	}
+	if _, err := resolveACPEffort(opts.effort); err != nil {
+		return err
+	}
 
 	grokArgs := buildACPGrokArgs(opts)
-	cmd, bypassEnabled, cleanup, err := prepareGrokACPCommand(ctx, opts.providerName, grokArgs)
+	cmd, bypassEnabled, managedProvider, cleanup, err := prepareGrokACPCommand(ctx, opts.providerName, grokArgs)
 	if err != nil {
 		return err
 	}
@@ -147,35 +167,92 @@ func runACPCommand(ctx context.Context, opts *acpOptions) error {
 	}
 	agentOut, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = agentIn.Close()
 		return fmt.Errorf("open agent stdout: %w", err)
 	}
 	cmd.Stderr = os.Stderr
+	process.ConfigureGroup(cmd)
 
 	if err := cmd.Start(); err != nil {
+		_ = agentIn.Close()
 		return fmt.Errorf("start grok agent stdio: %w", err)
+	}
+
+	var (
+		reapMu    sync.Mutex
+		reaped    bool
+		reapedCh  = make(chan struct{})
+		stdinOnce sync.Once
+	)
+	closeAgentStdin := func() {
+		stdinOnce.Do(func() {
+			_ = agentIn.Close()
+		})
+	}
+	terminateAgent := func() {
+		closeAgentStdin()
+		reapMu.Lock()
+		if !reaped && cmd.Process != nil {
+			_ = cmd.Process.Signal(os.Interrupt)
+		}
+		reapMu.Unlock()
+		go func() {
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-reapedCh:
+			case <-timer.C:
+				reapMu.Lock()
+				if !reaped {
+					process.KillTree(cmd)
+				}
+				reapMu.Unlock()
+			}
+		}()
 	}
 
 	runCtx, stopSignals := acpSignalContext(ctx)
 	defer stopSignals()
+	stopCancelHook := context.AfterFunc(runCtx, terminateAgent)
+	defer stopCancelHook()
 
 	proxy := newACPProxy(os.Stdin, os.Stdout, agentIn, agentOut, initialMode)
+	proxy.autoAuthAPIKey = managedProvider
 	debugPath := strings.TrimSpace(opts.debugLog)
 	if debugPath == "" {
 		debugPath = strings.TrimSpace(os.Getenv("GBX_ACP_DEBUG_LOG"))
 	}
 	if debugPath != "" {
-		if f, openErr := os.OpenFile(debugPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); openErr == nil {
+		f, openErr := os.OpenFile(debugPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if openErr != nil {
+			fmt.Fprintf(os.Stderr, "gbx acp: open debug log %s: %v\n", debugPath, openErr)
+		} else {
 			defer f.Close()
 			proxy.debugOut = f
 		}
 	}
 	proxyErr := proxy.run(runCtx)
 
-	_ = agentIn.Close()
-	if runCtx.Err() != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(os.Interrupt)
+	closeAgentStdin()
+	waitDone := make(chan error, 1)
+	go func() {
+		wErr := cmd.Wait()
+		reapMu.Lock()
+		reaped = true
+		reapMu.Unlock()
+		close(reapedCh)
+		waitDone <- wErr
+	}()
+
+	var waitErr error
+	exitTimer := time.NewTimer(2 * time.Second)
+	select {
+	case waitErr = <-waitDone:
+		exitTimer.Stop()
+	case <-exitTimer.C:
+		terminateAgent()
+		waitErr = <-waitDone
 	}
-	waitErr := cmd.Wait()
 	if proxyErr != nil {
 		return proxyErr
 	}
@@ -203,7 +280,8 @@ func (m acpJSONRPCMessage) idKey() string {
 type acpPendingKind int
 
 const (
-	acpPendingSessionNew acpPendingKind = iota + 1
+	acpPendingInitialize acpPendingKind = iota + 1
+	acpPendingSessionNew
 	acpPendingSessionLoad
 	acpPendingSetMode
 	acpPendingSetConfigOption
@@ -218,12 +296,13 @@ type acpPendingReq struct {
 type acpSessionState struct {
 	mode          string
 	configOptions []map[string]any
-	nativeModes   bool
+	nativeModeIDs map[string]bool
 	nativeModeOpt bool
 }
 
 type acpProxy struct {
-	defaultMode string
+	defaultMode    string
+	autoAuthAPIKey bool
 
 	clientIn  io.Reader
 	clientOut io.Writer
@@ -259,16 +338,67 @@ func newACPProxy(clientIn io.Reader, clientOut io.Writer, agentIn io.Writer, age
 	}
 }
 
+type acpLineResult struct {
+	line []byte
+	err  error
+}
+
+func startACPLineReader(ctx context.Context, r io.Reader) <-chan acpLineResult {
+	ch := make(chan acpLineResult, 16)
+	go func() {
+		reader := bufio.NewReaderSize(r, 64*1024)
+		for {
+			line, err := reader.ReadBytes('\n')
+			select {
+			case ch <- acpLineResult{line: line, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return ch
+}
+
 func (p *acpProxy) run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	var agentCloseOnce sync.Once
+	closeAgentIn := func() {
+		agentCloseOnce.Do(func() {
+			if closer, ok := p.agentIn.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		})
+	}
+
 	errCh := make(chan error, 2)
+	var drainTimerMu sync.Mutex
+	var drainTimer *time.Timer
+	defer func() {
+		drainTimerMu.Lock()
+		if drainTimer != nil {
+			drainTimer.Stop()
+		}
+		drainTimerMu.Unlock()
+	}()
 
 	go func() {
 		err := p.pumpClientToAgent(ctx)
-		if closer, ok := p.agentIn.(io.Closer); ok {
-			_ = closer.Close()
+		closeAgentIn()
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+			cancel()
+		} else if ctx.Err() == nil {
+			// Client closed stdin cleanly; give the agent a bounded window to
+			// flush final JSON-RPC responses and close stdout.
+			drainTimerMu.Lock()
+			if ctx.Err() == nil {
+				drainTimer = time.AfterFunc(2*time.Second, cancel)
+			}
+			drainTimerMu.Unlock()
 		}
 		errCh <- err
 	}()
@@ -324,43 +454,45 @@ func (p *acpProxy) writeClient(line []byte) error {
 }
 
 func (p *acpProxy) pumpClientToAgent(ctx context.Context) error {
-	reader := bufio.NewReaderSize(p.clientIn, 64*1024)
+	ch := startACPLineReader(ctx, p.clientIn)
 	for {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return ctx.Err()
-		}
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			if handleErr := p.handleClientLine(line); handleErr != nil {
-				return handleErr
+		case res := <-ch:
+			if len(res.line) > 0 {
+				if handleErr := p.handleClientLine(res.line); handleErr != nil {
+					return handleErr
+				}
 			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
+			if res.err != nil {
+				if errors.Is(res.err, io.EOF) {
+					return nil
+				}
+				return res.err
 			}
-			return err
 		}
 	}
 }
 
 func (p *acpProxy) pumpAgentToClient(ctx context.Context) error {
-	reader := bufio.NewReaderSize(p.agentOut, 64*1024)
+	ch := startACPLineReader(ctx, p.agentOut)
 	for {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return ctx.Err()
-		}
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			if handleErr := p.handleAgentLine(line); handleErr != nil {
-				return handleErr
+		case res := <-ch:
+			if len(res.line) > 0 {
+				if handleErr := p.handleAgentLine(res.line); handleErr != nil {
+					return handleErr
+				}
 			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
+			if res.err != nil {
+				if errors.Is(res.err, io.EOF) {
+					return nil
+				}
+				return res.err
 			}
-			return err
 		}
 	}
 }
@@ -377,6 +509,15 @@ func (p *acpProxy) handleClientLine(raw []byte) error {
 	}
 
 	switch msg.Method {
+	case "initialize":
+		p.debugf("C->A initialize", trimmed)
+		if msg.hasID() {
+			p.mu.Lock()
+			p.pendingClient[msg.idKey()] = acpPendingReq{kind: acpPendingInitialize}
+			p.mu.Unlock()
+		}
+		return p.writeAgent(trimmed)
+
 	case "session/new", "session/fork":
 		p.debugf("C->A "+msg.Method, trimmed)
 		rewritten, initialMode := p.prepareSessionOpenRequest(trimmed, msg, false)
@@ -506,6 +647,58 @@ func (p *acpProxy) sendInternalSetMode(sessionID, mode string) {
 	}
 }
 
+func (p *acpProxy) sendInternalAuthenticateXAI() {
+	id := fmt.Sprintf("gbx-acp-auth-%d", p.nextInternal.Add(1))
+	idRaw, _ := json.Marshal(id)
+	idKey := string(idRaw)
+
+	p.mu.Lock()
+	p.internalIDs[idKey] = struct{}{}
+	p.mu.Unlock()
+
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "authenticate",
+		"params": map[string]any{
+			"methodId": "xai.api_key",
+			"_meta":    map[string]any{"headless": true},
+		},
+	}
+	if encoded, err := json.Marshal(req); err == nil {
+		p.debugf("P->A authenticate", encoded)
+		_ = p.writeAgent(encoded)
+	}
+}
+
+func acpSupportsXaiAPIKeyAuth(resultRaw json.RawMessage) bool {
+	var result map[string]any
+	if err := json.Unmarshal(resultRaw, &result); err != nil {
+		return false
+	}
+	methods, ok := result["authMethods"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range methods {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, _ := m["id"].(string); strings.TrimSpace(id) == "xai.api_key" {
+			return true
+		}
+		for _, subKey := range []string{"agent", "envVar"} {
+			if sub, ok := m[subKey].(map[string]any); ok {
+				if id, _ := sub["id"].(string); strings.TrimSpace(id) == "xai.api_key" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (p *acpProxy) emitModeUpdateNotification(sessionID, mode string) error {
 	notif := map[string]any{
 		"jsonrpc": "2.0",
@@ -548,7 +741,10 @@ func (p *acpProxy) handleAgentLine(raw []byte) error {
 
 	if msg.Method != "" && !msg.hasID() {
 		if msg.Method == "session/update" {
-			rewritten := p.handleSessionUpdateNotification(trimmed, msg.Params)
+			rewritten, drop := p.handleSessionUpdateNotification(trimmed, msg.Params)
+			if drop {
+				return nil
+			}
 			return p.writeClient(rewritten)
 		}
 		return p.writeClient(trimmed)
@@ -569,21 +765,33 @@ func (p *acpProxy) handleAgentLine(raw []byte) error {
 		p.mu.Unlock()
 
 		if hasPending {
-			rewritten := p.handlePendingResponse(trimmed, msg, pending)
-			return p.writeClient(rewritten)
+			rewritten, emitModeNotif := p.handlePendingResponse(trimmed, msg, pending)
+			if err := p.writeClient(rewritten); err != nil {
+				return err
+			}
+			if emitModeNotif && pending.sessionID != "" && pending.mode != "" {
+				_ = p.emitModeUpdateNotification(pending.sessionID, pending.mode)
+			}
+			return nil
 		}
 	}
 
 	return p.writeClient(trimmed)
 }
 
-func (p *acpProxy) handlePendingResponse(raw []byte, msg acpJSONRPCMessage, pending acpPendingReq) []byte {
+func (p *acpProxy) handlePendingResponse(raw []byte, msg acpJSONRPCMessage, pending acpPendingReq) ([]byte, bool) {
 	switch pending.kind {
+	case acpPendingInitialize:
+		if len(bytes.TrimSpace(msg.Error)) == 0 && p.autoAuthAPIKey && acpSupportsXaiAPIKeyAuth(msg.Result) {
+			p.sendInternalAuthenticateXAI()
+		}
+		return raw, false
+
 	case acpPendingSessionNew, acpPendingSessionLoad:
 		if len(bytes.TrimSpace(msg.Error)) > 0 {
-			return raw
+			return raw, false
 		}
-		return p.enrichSessionOpenResponse(raw, pending)
+		return p.enrichSessionOpenResponse(raw, pending), false
 
 	case acpPendingSetMode:
 		if len(bytes.TrimSpace(msg.Error)) > 0 {
@@ -593,19 +801,19 @@ func (p *acpProxy) handlePendingResponse(raw []byte, msg acpJSONRPCMessage, pend
 				"result":  map[string]any{},
 			}
 			if encoded, err := json.Marshal(resp); err == nil {
-				return encoded
+				return encoded, true
 			}
 		}
-		return raw
+		return raw, false
 
 	case acpPendingSetConfigOption:
 		if len(bytes.TrimSpace(msg.Error)) > 0 {
-			return raw
+			return raw, false
 		}
-		return p.enrichConfigOptionsResponse(raw, pending.sessionID)
+		return p.enrichConfigOptionsResponse(raw, pending.sessionID), false
 
 	default:
-		return raw
+		return raw, false
 	}
 }
 
@@ -632,32 +840,29 @@ func (p *acpProxy) prepareSessionOpenRequest(raw []byte, msg acpJSONRPCMessage, 
 	if meta != nil {
 		if yolo, ok := meta["yoloMode"].(bool); ok {
 			if yolo {
-				return raw, acpModeYOLO
+				initialMode = acpModeYOLO
+			} else if auto, ok := meta["autoMode"].(bool); ok && auto {
+				initialMode = acpModeAuto
+			} else {
+				initialMode = acpModeDefault
 			}
-			if auto, ok := meta["autoMode"].(bool); ok && auto {
-				return raw, acpModeAuto
-			}
-			return raw, acpModeDefault
+		} else if auto, ok := meta["autoMode"].(bool); ok && auto {
+			initialMode = acpModeAuto
 		}
 	}
 
-	switch initialMode {
-	case acpModeYOLO:
-		if meta == nil {
-			meta = map[string]any{}
-		}
-		meta["yoloMode"] = true
-		params["_meta"] = meta
-	case acpModeAuto:
-		if meta == nil {
-			meta = map[string]any{}
-		}
-		meta["autoMode"] = true
-		meta["yoloMode"] = false
-		params["_meta"] = meta
-	default:
-		return raw, initialMode
+	// Keep downstream worker yoloMode=false and autoMode=false across all
+	// proxy-managed modes so maybeAutoApprovePermission enforces YOLO/Auto
+	// dynamically and downgrading to Default/Plan mid-session takes effect
+	// immediately.
+	if meta == nil {
+		meta = map[string]any{}
 	}
+	meta["yoloMode"] = false
+	if _, hasAuto := meta["autoMode"]; hasAuto {
+		meta["autoMode"] = false
+	}
+	params["_meta"] = meta
 
 	encoded, err := json.Marshal(envelope)
 	if err != nil {
@@ -687,14 +892,17 @@ func (p *acpProxy) enrichSessionOpenResponse(raw []byte, pending acpPendingReq) 
 
 	p.debugf("A->C session_open raw", raw)
 	hasNativeModes := acpHasAvailableModes(result)
+	nativeIDs := acpExtractNativeModeIDs(result)
+	downstreamMode := acpExtractCurrentModeID(result)
 	if hasNativeModes {
-		if current := acpExtractCurrentModeID(result); current != "" {
-			if normalized, ok := normalizeACPMode(current); ok {
+		if downstreamMode != "" && pending.mode == "" {
+			if normalized, ok := normalizeACPMode(downstreamMode); ok {
 				mode = normalized
 			} else {
-				mode = current
+				mode = downstreamMode
 			}
 		}
+		result["modes"] = acpMergeModesPayload(result["modes"], mode)
 	} else {
 		result["modes"] = acpBuildModesPayload(mode)
 	}
@@ -711,10 +919,15 @@ func (p *acpProxy) enrichSessionOpenResponse(raw []byte, pending acpPendingReq) 
 		p.sessions[sessionID] = &acpSessionState{
 			mode:          mode,
 			configOptions: acpCloneConfigOptions(rawOpts),
-			nativeModes:   hasNativeModes,
+			nativeModeIDs: nativeIDs,
 			nativeModeOpt: hasNativeModeOpt,
 		}
 		p.mu.Unlock()
+
+		// Activate Plan (or non-default native modes) on the worker immediately.
+		if mode == acpModePlan && !strings.EqualFold(downstreamMode, acpModePlan) {
+			p.sendInternalSetMode(sessionID, acpModePlan)
+		}
 	}
 
 	encoded, err := json.Marshal(envelope)
@@ -756,36 +969,44 @@ func (p *acpProxy) enrichConfigOptionsResponse(raw []byte, sessionID string) []b
 	return encoded
 }
 
-func (p *acpProxy) handleSessionUpdateNotification(raw []byte, paramsRaw json.RawMessage) []byte {
+func (p *acpProxy) handleSessionUpdateNotification(raw []byte, paramsRaw json.RawMessage) ([]byte, bool) {
 	var params map[string]any
 	if err := json.Unmarshal(paramsRaw, &params); err != nil {
-		return raw
+		return raw, false
 	}
 	sessionID, _ := params["sessionId"].(string)
 	update, ok := params["update"].(map[string]any)
 	if !ok {
-		return raw
+		return raw, false
 	}
 	kind, _ := update["sessionUpdate"].(string)
 
 	switch kind {
 	case "current_mode_update":
 		if current, ok := update["currentModeId"].(string); ok && current != "" && sessionID != "" {
+			next := current
 			if normalized, ok := normalizeACPMode(current); ok {
-				p.setSessionMode(sessionID, normalized)
-			} else {
-				p.setSessionMode(sessionID, current)
+				next = normalized
 			}
+			// Ignore stale "default" echoes while the proxy is emulating Auto Edit
+			// or YOLO on a worker that does not natively advertise that mode.
+			if next == acpModeDefault {
+				cur := p.getSessionMode(sessionID)
+				if (cur == acpModeAuto || cur == acpModeYOLO) && !p.sessionSupportsNativeMode(sessionID, cur) {
+					return nil, true
+				}
+			}
+			p.setSessionMode(sessionID, next)
 		}
-		return raw
+		return raw, false
 
 	case "config_option_update":
 		if _, exists := update["configOptions"]; !exists {
-			return raw
+			return raw, false
 		}
 		var envelope map[string]any
 		if err := json.Unmarshal(raw, &envelope); err != nil {
-			return raw
+			return raw, false
 		}
 		envParams, _ := envelope["params"].(map[string]any)
 		envUpdate, _ := envParams["update"].(map[string]any)
@@ -802,21 +1023,22 @@ func (p *acpProxy) handleSessionUpdateNotification(raw []byte, paramsRaw json.Ra
 		p.updateSessionConfigOptions(sessionID, rawOpts)
 		encoded, err := json.Marshal(envelope)
 		if err != nil {
-			return raw
+			return raw, false
 		}
-		return encoded
+		return encoded, false
 
 	default:
-		return raw
+		return raw, false
 	}
 }
 
 type acpPermissionRequestParams struct {
 	SessionID string `json:"sessionId"`
 	ToolCall  struct {
-		Kind  string         `json:"kind"`
-		Title string         `json:"title"`
-		Meta  map[string]any `json:"_meta"`
+		Kind     string         `json:"kind"`
+		Title    string         `json:"title"`
+		RawInput map[string]any `json:"rawInput"`
+		Meta     map[string]any `json:"_meta"`
 	} `json:"toolCall"`
 	Options []struct {
 		OptionID string `json:"optionId"`
@@ -869,21 +1091,52 @@ func (p *acpProxy) maybeAutoApprovePermission(msg acpJSONRPCMessage) (bool, erro
 }
 
 func acpIsInteractiveToolPrompt(params acpPermissionRequestParams) bool {
+	kindLower := strings.ToLower(strings.TrimSpace(params.ToolCall.Kind))
+	if kindLower == "switch_mode" {
+		return true
+	}
 	if params.ToolCall.Meta != nil {
 		for _, key := range []string{"toolName", "tool_name", "name"} {
-			if name, ok := params.ToolCall.Meta[key].(string); ok {
-				if acpIsInteractiveToolName(name) {
+			if name, ok := params.ToolCall.Meta[key].(string); ok && acpIsInteractiveToolName(name) {
+				return true
+			}
+		}
+		if xaiTool, ok := params.ToolCall.Meta["x.ai/tool"].(map[string]any); ok {
+			for _, key := range []string{"name", "label"} {
+				if name, ok := xaiTool[key].(string); ok && acpIsInteractiveToolName(name) {
 					return true
 				}
 			}
 		}
 	}
-	return acpIsInteractiveToolName(params.ToolCall.Title)
+	if params.ToolCall.RawInput != nil {
+		if variant, ok := params.ToolCall.RawInput["variant"].(string); ok && acpIsInteractiveToolName(variant) {
+			return true
+		}
+		if _, hasQuestions := params.ToolCall.RawInput["questions"]; hasQuestions {
+			return true
+		}
+		if _, hasPlanContent := params.ToolCall.RawInput["planContent"]; hasPlanContent {
+			return true
+		}
+		if _, hasPlanSnake := params.ToolCall.RawInput["plan_content"]; hasPlanSnake {
+			return true
+		}
+	}
+	title := strings.TrimSpace(params.ToolCall.Title)
+	if acpIsInteractiveToolName(title) {
+		return true
+	}
+	if head, _, ok := strings.Cut(title, ":"); ok && acpIsInteractiveToolName(head) {
+		return true
+	}
+	return false
 }
 
 func acpIsInteractiveToolName(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "askuserquestion", "ask_user_question", "exitplanmode", "exit_plan_mode":
+	case "askuserquestion", "ask_user_question", "askquestion", "ask_question",
+		"exitplanmode", "exit_plan_mode", "enterplanmode", "enter_plan_mode":
 		return true
 	default:
 		return false
@@ -934,6 +1187,15 @@ func (p *acpProxy) setSessionMode(sessionID, mode string) {
 			st.configOptions[i]["currentValue"] = mode
 		}
 	}
+}
+
+func (p *acpProxy) sessionSupportsNativeMode(sessionID, mode string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.sessions[sessionID]; ok && st.nativeModeIDs != nil {
+		return st.nativeModeIDs[mode]
+	}
+	return false
 }
 
 func (p *acpProxy) sessionHasNativeModeOpt(sessionID string) bool {
@@ -1005,6 +1267,73 @@ func acpBuildModesPayload(currentMode string) map[string]any {
 			},
 		},
 	}
+}
+
+func acpMergeModesPayload(existingRaw any, currentMode string) map[string]any {
+	base := acpBuildModesPayload(currentMode)
+	existing, ok := existingRaw.(map[string]any)
+	if !ok {
+		return base
+	}
+	availRaw, ok := existing["availableModes"].([]any)
+	if !ok || len(availRaw) == 0 {
+		return base
+	}
+	seen := map[string]bool{}
+	merged := make([]map[string]any, 0, len(availRaw)+4)
+	for _, item := range availRaw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := m["id"].(string)
+		norm := strings.TrimSpace(id)
+		if canonical, ok := normalizeACPMode(norm); ok {
+			norm = canonical
+		}
+		if norm != "" {
+			seen[norm] = true
+		}
+		merged = append(merged, m)
+	}
+	for _, std := range base["availableModes"].([]map[string]any) {
+		id := std["id"].(string)
+		if !seen[id] {
+			merged = append(merged, std)
+		}
+	}
+	out := make(map[string]any, len(existing)+2)
+	for k, v := range existing {
+		out[k] = v
+	}
+	out["currentModeId"] = currentMode
+	out["availableModes"] = merged
+	return out
+}
+
+func acpExtractNativeModeIDs(result map[string]any) map[string]bool {
+	modes, ok := result["modes"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	avail, ok := modes["availableModes"].([]any)
+	if !ok || len(avail) == 0 {
+		return nil
+	}
+	ids := make(map[string]bool, len(avail))
+	for _, item := range avail {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := m["id"].(string)
+		if normalized, ok := normalizeACPMode(id); ok {
+			ids[normalized] = true
+		} else if trimmed := strings.TrimSpace(id); trimmed != "" {
+			ids[trimmed] = true
+		}
+	}
+	return ids
 }
 
 func acpBuildModeConfigOption(currentMode string) map[string]any {

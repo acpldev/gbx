@@ -315,12 +315,65 @@ func (s *Server) registerCUATools() {
 	s.registerMobileTools()
 }
 
+func nonNilStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	return in
+}
+
+func (s *Server) callCUA(ctx context.Context, op string, params map[string]any) (json.RawMessage, error) {
+	merged := make(map[string]any, len(params)+1)
+	for k, v := range params {
+		merged[k] = v
+	}
+	if _, exists := merged["allowed_apps"]; !exists {
+		merged["allowed_apps"] = nonNilStrings(s.allowedApps)
+	}
+	return s.cua.Call(ctx, op, merged)
+}
+
+func (s *Server) recordFilteredSnapshotRefs(snapID int, blocked map[string]string) {
+	s.refGuardMu.Lock()
+	defer s.refGuardMu.Unlock()
+	if s.latestRefAllowed == nil {
+		s.latestRefAllowed = make(map[string]bool)
+	}
+	// Clear bare eN entries from the previous latest snapshot while preserving
+	// snapshot-qualified s<id>:e<N> entries from recent snapshots.
+	for k := range s.latestRefAllowed {
+		if !strings.HasPrefix(k, "s") || !strings.Contains(k, ":") {
+			delete(s.latestRefAllowed, k)
+		}
+	}
+	for ref := range blocked {
+		s.latestRefAllowed[ref] = false
+		if snapID > 0 {
+			s.latestRefAllowed[fmt.Sprintf("s%d:%s", snapID, ref)] = false
+		}
+	}
+}
+
+func (s *Server) isSnapshotRefBlocked(ref string) bool {
+	key := strings.TrimSpace(ref)
+	if key == "" {
+		return false
+	}
+	s.refGuardMu.Lock()
+	defer s.refGuardMu.Unlock()
+	if s.latestRefAllowed == nil {
+		return false
+	}
+	allowed, exists := s.latestRefAllowed[key]
+	return exists && !allowed
+}
+
 func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, app string, pid int) (*cuaWindowInfo, error) {
 	// Reject explicitly blocked app names up front.
 	if app != "" && isBlockedCUAApp(app, app) {
 		return nil, fmt.Errorf("access to sensitive system application %q is blocked", app)
 	}
-	raw, err := s.cua.Call(ctx, "list_windows", map[string]any{"include_offscreen": true})
+	raw, err := s.callCUA(ctx, "list_windows", map[string]any{"include_offscreen": true})
 	if err != nil {
 		return nil, err
 	}
@@ -398,6 +451,8 @@ func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, ap
 		if !s.isAppAllowed(target.App, target.BundleName, target.BundleID) {
 			return nil, fmt.Errorf("application %q (%s) is not permitted by --allow-app (%s)", target.App, target.BundleID, strings.Join(s.allowedApps, ", "))
 		}
+	} else if len(s.allowedApps) > 0 {
+		return nil, fmt.Errorf("no permitted window found for --allow-app (%s)", strings.Join(s.allowedApps, ", "))
 	}
 	return target, nil
 }
@@ -410,7 +465,7 @@ func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (st
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", err
 	}
-	respRaw, err := s.cua.Call(ctx, "list_windows", map[string]any{
+	respRaw, err := s.callCUA(ctx, "list_windows", map[string]any{
 		"app":               strings.TrimSpace(args.App),
 		"include_offscreen": args.IncludeOffscreen,
 	})
@@ -434,7 +489,7 @@ func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (st
 	return marshalToolJSON(map[string]any{
 		"accessibility":    parsed.Accessibility,
 		"screen_recording": parsed.ScreenRecording,
-		"allowed_apps":     s.allowedApps,
+		"allowed_apps":     nonNilStrings(s.allowedApps),
 		"windows":          filtered,
 	})
 }
@@ -447,7 +502,7 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 	scope, _ := args["scope"].(string)
 	scope = strings.ToLower(strings.TrimSpace(scope))
 	if scope == "dock" || scope == "menubar" {
-		respRaw, err := s.cua.Call(ctx, "inspect", args)
+		respRaw, err := s.callCUA(ctx, "inspect", args)
 		if err != nil {
 			return "", err
 		}
@@ -455,29 +510,8 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 		if err := json.Unmarshal(respRaw, &obj); err != nil {
 			return string(respRaw), nil
 		}
-		if len(s.allowedApps) > 0 {
-			if rawNodes, ok := obj["nodes"].([]any); ok {
-				filtered := make([]any, 0, len(rawNodes))
-				for _, rn := range rawNodes {
-					nm, ok := rn.(map[string]any)
-					if !ok {
-						continue
-					}
-					appName, _ := nm["app"].(string)
-					title, _ := nm["title"].(string)
-					bid, _ := nm["bundle_id"].(string)
-					if scope == "dock" {
-						if s.isAppAllowed(title, title, bid) || s.isAppAllowed("Dock", "Dock", "com.apple.dock") {
-							filtered = append(filtered, nm)
-						}
-					} else if s.isAppAllowed(appName, appName, bid) {
-						filtered = append(filtered, nm)
-					}
-				}
-				obj["nodes"] = filtered
-				obj["node_count"] = len(filtered)
-			}
-		}
+		blockedRefs := s.filterScopeInspectNodes(scope, obj)
+		s.recordFilteredSnapshotRefs(jsonInt(obj["snapshot"]), blockedRefs)
 		return marshalToolJSON(obj)
 	}
 
@@ -491,15 +525,25 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 	if target != nil && wid == 0 {
 		args["window_id"] = target.WindowID
 	}
-	respRaw, err := s.cua.Call(ctx, "inspect", args)
+	respRaw, err := s.callCUA(ctx, "inspect", args)
 	if err != nil {
 		return "", err
 	}
-	var obj any
+	var obj map[string]any
 	if err := json.Unmarshal(respRaw, &obj); err != nil {
 		return string(respRaw), nil
 	}
+	s.recordFilteredSnapshotRefs(jsonInt(obj["snapshot"]), nil)
 	return marshalToolJSON(obj)
+}
+
+func firstNonEmptyCUA(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 func (s *Server) toolUIScreenshot(ctx context.Context, raw json.RawMessage) (toolOutput, error) {
@@ -525,9 +569,15 @@ func (s *Server) toolUIScreenshot(ctx context.Context, raw json.RawMessage) (too
 		}
 	}
 
-	respRaw, err := s.cua.Call(ctx, "screenshot", args)
+	respRaw, err := s.callCUA(ctx, "screenshot", args)
 	if err != nil {
 		return toolOutput{}, err
+	}
+	if annotate, _ := args["annotate"].(bool); annotate {
+		var m map[string]any
+		if json.Unmarshal(respRaw, &m) == nil {
+			s.recordFilteredSnapshotRefs(jsonInt(m["snapshot"]), nil)
+		}
 	}
 	return extractScreenshotOutput(respRaw)
 }
@@ -570,6 +620,20 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 	app, _ := args["app"].(string)
 	ref, _ := args["ref"].(string)
 	coordSpace, _ := args["coord_space"].(string)
+	coordLower := strings.ToLower(strings.TrimSpace(coordSpace))
+	inspectAfter, _ := args["inspect_after"].(bool)
+	screenshotAfter, _ := args["screenshot_after"].(bool)
+	fullScreen, _ := args["full_screen"].(bool)
+
+	if fullScreen && screenshotAfter && len(s.allowedApps) > 0 {
+		return toolOutput{}, errors.New("full_screen capture is disabled when --allow-app restricts target apps; specify window_id or app")
+	}
+	if s.isSnapshotRefBlocked(ref) {
+		return toolOutput{}, fmt.Errorf("ui ref %q belongs to a blocked or non-permitted application", strings.TrimSpace(ref))
+	}
+
+	hasWaitQuery := args["wait_for_query"] != nil && strings.TrimSpace(fmt.Sprint(args["wait_for_query"])) != ""
+	validatedTarget := false
 
 	// Enforce app allowlist & sensitive-app blocklist before executing actions.
 	if action == "open_app" || action == "quit_app" {
@@ -577,38 +641,69 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 		if trimmedApp == "" {
 			return toolOutput{}, fmt.Errorf("%s requires 'app'", action)
 		}
+		if strings.ContainsAny(trimmedApp, `/\`) || strings.Contains(trimmedApp, "..") {
+			return toolOutput{}, fmt.Errorf("invalid application name %q: file paths are not permitted", trimmedApp)
+		}
 		if isBlockedCUAApp(trimmedApp, trimmedApp) {
 			return toolOutput{}, fmt.Errorf("access to sensitive system application %q is blocked", trimmedApp)
 		}
 		if !s.isAppAllowed(trimmedApp, trimmedApp, trimmedApp) {
 			return toolOutput{}, fmt.Errorf("application %q is not permitted by --allow-app (%s)", trimmedApp, strings.Join(s.allowedApps, ", "))
 		}
-	} else if action != "wait" || (strings.TrimSpace(fmt.Sprint(args["wait_for_query"])) != "" && args["wait_for_query"] != nil) {
-		if strings.TrimSpace(ref) == "" && strings.ToLower(coordSpace) != "image" {
-			if strings.ToLower(coordSpace) == "screen" && len(s.allowedApps) > 0 && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" {
+		validatedTarget = true
+	} else if action != "wait" || hasWaitQuery {
+		if strings.TrimSpace(ref) == "" && coordLower != "image" {
+			if coordLower == "screen" && len(s.allowedApps) > 0 && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" {
 				return toolOutput{}, errors.New("global coord_space='screen' without window_id/app is disallowed when --allow-app is configured")
 			}
-			if wid > 0 || pid > 0 || strings.TrimSpace(app) != "" || strings.ToLower(coordSpace) != "screen" {
+			if wid > 0 || pid > 0 || strings.TrimSpace(app) != "" || coordLower != "screen" {
 				target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
 				if err != nil {
 					return toolOutput{}, err
 				}
+				validatedTarget = true
 				if target != nil && wid == 0 && (action == "activate" || action == "raise" || action == "menu" ||
 					action == "move_window" || action == "resize_window" || action == "minimize_window" ||
-					action == "unminimize_window" || action == "close_window" || strings.ToLower(coordSpace) != "screen") {
+					action == "unminimize_window" || action == "close_window" || coordLower != "screen") {
 					args["window_id"] = target.WindowID
+					wid = target.WindowID
 				}
 			}
+		} else if coordLower == "image" && (wid > 0 || pid > 0 || strings.TrimSpace(app) != "") {
+			if _, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid); err != nil {
+				return toolOutput{}, err
+			}
+			validatedTarget = true
 		}
 	}
 
-	respRaw, err := s.cua.Call(ctx, "act", args)
+	// Guard post-action inspect_after / screenshot_after even when action='wait' or coord_space='screen'.
+	if (inspectAfter || (screenshotAfter && !fullScreen)) && !validatedTarget && strings.TrimSpace(ref) == "" && coordLower != "image" {
+		target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
+		if err != nil {
+			return toolOutput{}, err
+		}
+		if target != nil && wid == 0 {
+			args["window_id"] = target.WindowID
+		}
+	}
+
+	respRaw, err := s.callCUA(ctx, "act", args)
 	if err != nil {
 		return toolOutput{}, err
 	}
 	var m map[string]any
 	if err := json.Unmarshal(respRaw, &m); err != nil {
 		return toolOutput{Text: string(respRaw)}, nil
+	}
+	if insp, ok := m["inspect"].(map[string]any); ok {
+		inspScope, _ := insp["scope"].(string)
+		inspScope = strings.ToLower(strings.TrimSpace(inspScope))
+		var blocked map[string]string
+		if inspScope == "dock" || inspScope == "menubar" {
+			blocked = s.filterScopeInspectNodes(inspScope, insp)
+		}
+		s.recordFilteredSnapshotRefs(jsonInt(insp["snapshot"]), blocked)
 	}
 	var imgs []imageContent
 	if shot, ok := m["screenshot"].(map[string]any); ok {
@@ -627,6 +722,53 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 		return toolOutput{}, err
 	}
 	return toolOutput{Text: txt, Images: imgs}, nil
+}
+
+func (s *Server) filterScopeInspectNodes(scope string, obj map[string]any) map[string]string {
+	blockedRefs := map[string]string{}
+	rawNodes, ok := obj["nodes"].([]any)
+	if !ok {
+		return blockedRefs
+	}
+	filtered := make([]any, 0, len(rawNodes))
+	for _, rn := range rawNodes {
+		nm, ok := rn.(map[string]any)
+		if !ok {
+			continue
+		}
+		ref, _ := nm["ref"].(string)
+		appName, _ := nm["app"].(string)
+		bundleName, _ := nm["bundle_name"].(string)
+		title, _ := nm["title"].(string)
+		bid, _ := nm["bundle_id"].(string)
+		if bundleName == "" {
+			if scope == "dock" {
+				bundleName = title
+			} else {
+				bundleName = appName
+			}
+		}
+		var permitted bool
+		if scope == "dock" {
+			if isBlockedCUAApp(title, bid) || isBlockedCUAApp(bundleName, bid) {
+				permitted = false
+			} else if len(s.allowedApps) == 0 {
+				permitted = true
+			} else {
+				permitted = s.isAppAllowed(title, bundleName, bid) || s.isAppAllowed("Dock", "Dock", "com.apple.dock")
+			}
+		} else {
+			permitted = s.isAppAllowed(appName, bundleName, bid)
+		}
+		if permitted {
+			filtered = append(filtered, nm)
+		} else if strings.TrimSpace(ref) != "" {
+			blockedRefs[strings.TrimSpace(ref)] = firstNonEmptyCUA(title, appName, bid)
+		}
+	}
+	obj["nodes"] = filtered
+	obj["node_count"] = len(filtered)
+	return blockedRefs
 }
 
 func jsonInt(v any) int {

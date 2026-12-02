@@ -55,12 +55,13 @@ Workspace discovery & persistence:
 			_ = os.Unsetenv("GBX_SERVE_TOKEN")
 			_ = os.Unsetenv("GBX_SERVE_INSTANCE_ID")
 
+			batchChanged := cmd.Flags().Changed("batch-only")
+			noFileChanged := cmd.Flags().Changed("no-file-tools")
+			cuaChanged := cmd.Flags().Changed("enable-computer-use")
+			cuaOnlyChanged := cmd.Flags().Changed("computer-use-only")
+			allowAppsChanged := cmd.Flags().Changed("allow-app")
+
 			if opts.save {
-				batchChanged := cmd.Flags().Changed("batch-only")
-				noFileChanged := cmd.Flags().Changed("no-file-tools")
-				cuaChanged := cmd.Flags().Changed("enable-computer-use")
-				cuaOnlyChanged := cmd.Flags().Changed("computer-use-only")
-				allowAppsChanged := cmd.Flags().Changed("allow-app")
 				if len(opts.workspaces) == 0 && len(opts.workspaceRoots) == 0 && !batchChanged && !noFileChanged && !cuaChanged && !cuaOnlyChanged && !allowAppsChanged {
 					return fmt.Errorf("%s", locale.T(
 						"--save 需要配合 --workspace、--workspace-root、--batch-only、--no-file-tools、--enable-computer-use、--computer-use-only 或 --allow-app",
@@ -76,15 +77,23 @@ Workspace discovery & persistence:
 						return err
 					}
 				}
-				existing, _ := mcpserver.LoadPersistedConfig(opts.configPath)
+				existing, err := mcpserver.LoadPersistedConfig(opts.configPath)
+				if err != nil {
+					return err
+				}
 				nextCfg := mcpserver.PersistedConfig{
-					Workspaces:      append(existing.Workspaces, opts.workspaces...),
-					WorkspaceRoots:  append(existing.WorkspaceRoots, opts.workspaceRoots...),
-					BatchOnly:       existing.BatchOnly,
-					NoFileTools:     existing.NoFileTools,
-					ComputerUse:     existing.ComputerUse,
-					ComputerUseOnly: existing.ComputerUseOnly,
-					AllowedApps:     existing.AllowedApps,
+					Workspaces:         append(existing.Workspaces, opts.workspaces...),
+					WorkspaceRoots:     append(existing.WorkspaceRoots, opts.workspaceRoots...),
+					BatchOnly:          existing.BatchOnly,
+					NoFileTools:        existing.NoFileTools,
+					ComputerUse:        existing.ComputerUse,
+					ComputerUseOnly:    existing.ComputerUseOnly,
+					AllowedApps:        existing.AllowedApps,
+					BatchOnlySet:       batchChanged,
+					NoFileToolsSet:     noFileChanged,
+					ComputerUseSet:     cuaChanged,
+					ComputerUseOnlySet: cuaOnlyChanged,
+					AllowedAppsSet:     allowAppsChanged,
 				}
 				if batchChanged {
 					nextCfg.BatchOnly = opts.batchOnly
@@ -94,6 +103,9 @@ Workspace discovery & persistence:
 				}
 				if cuaChanged {
 					nextCfg.ComputerUse = opts.enableComputerUse
+					if !opts.enableComputerUse && !cuaOnlyChanged {
+						nextCfg.ComputerUseOnly = false
+					}
 				}
 				if cuaOnlyChanged {
 					nextCfg.ComputerUseOnly = opts.computerUseOnly
@@ -116,19 +128,25 @@ Workspace discovery & persistence:
 			}
 
 			srv, err := mcpserver.New(mcpserver.Config{
-				Workspaces:        opts.workspaces,
-				WorkspaceRoots:    opts.workspaceRoots,
-				LockWorkspaces:    opts.lockWorkspaces,
-				DisableExec:       opts.noExec,
-				BatchOnly:         opts.batchOnly,
-				NoFileTools:       opts.noFileTools,
-				EnableComputerUse: opts.enableComputerUse || opts.computerUseOnly,
-				ComputerUseOnly:   opts.computerUseOnly,
-				AllowedApps:       opts.allowedApps,
-				WorktreeDir:       opts.worktreeDir,
-				ConfigPath:        opts.configPath,
-				Version:           Version,
-				LogOut:            cmd.ErrOrStderr(),
+				Workspaces:           opts.workspaces,
+				WorkspaceRoots:       opts.workspaceRoots,
+				LockWorkspaces:       opts.lockWorkspaces,
+				DisableExec:          opts.noExec,
+				BatchOnly:            opts.batchOnly,
+				BatchOnlySet:         batchChanged,
+				NoFileTools:          opts.noFileTools,
+				NoFileToolsSet:       noFileChanged,
+				EnableComputerUse:    opts.enableComputerUse || opts.computerUseOnly,
+				EnableComputerUseSet: cuaChanged,
+				ComputerUseOnly:      opts.computerUseOnly,
+				ComputerUseOnlySet:   cuaOnlyChanged,
+				ComputerUseDisabled:  computerUseDisabledByEnv(),
+				AllowedApps:          opts.allowedApps,
+				AllowedAppsSet:       allowAppsChanged,
+				WorktreeDir:          opts.worktreeDir,
+				ConfigPath:           opts.configPath,
+				Version:              Version,
+				LogOut:               cmd.ErrOrStderr(),
 			})
 			if err != nil {
 				return err

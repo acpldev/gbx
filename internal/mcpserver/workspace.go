@@ -36,6 +36,12 @@ type PersistedConfig struct {
 	ComputerUse     bool     `json:"computer_use,omitempty"`
 	ComputerUseOnly bool     `json:"computer_use_only,omitempty"`
 	AllowedApps     []string `json:"allowed_apps,omitempty"`
+
+	BatchOnlySet       bool `json:"-"`
+	NoFileToolsSet     bool `json:"-"`
+	ComputerUseSet     bool `json:"-"`
+	ComputerUseOnlySet bool `json:"-"`
+	AllowedAppsSet     bool `json:"-"`
 }
 
 // LoadPersistedConfig reads ~/.gbx/mcp.json (or custom path if non-empty).
@@ -76,7 +82,10 @@ func SavePersistedConfig(configPath string, incoming PersistedConfig, merge bool
 	}
 	var merged PersistedConfig
 	if merge {
-		existing, _ := LoadPersistedConfig(configPath)
+		existing, err := LoadPersistedConfig(configPath)
+		if err != nil {
+			return configPath, PersistedConfig{}, err
+		}
 		merged.Workspaces = append(merged.Workspaces, existing.Workspaces...)
 		merged.WorkspaceRoots = append(merged.WorkspaceRoots, existing.WorkspaceRoots...)
 		merged.BatchOnly = existing.BatchOnly
@@ -84,23 +93,51 @@ func SavePersistedConfig(configPath string, incoming PersistedConfig, merge bool
 		merged.ComputerUse = existing.ComputerUse
 		merged.ComputerUseOnly = existing.ComputerUseOnly
 		merged.AllowedApps = append(merged.AllowedApps, existing.AllowedApps...)
-	}
-	if incoming.BatchOnly {
-		merged.BatchOnly = true
-	}
-	if incoming.NoFileTools {
-		merged.NoFileTools = true
-	}
-	if incoming.ComputerUse {
-		merged.ComputerUse = true
-	}
-	if incoming.ComputerUseOnly {
-		merged.ComputerUseOnly = true
-		merged.ComputerUse = true
+
+		if incoming.BatchOnlySet {
+			merged.BatchOnly = incoming.BatchOnly
+		} else if incoming.BatchOnly {
+			merged.BatchOnly = true
+		}
+		if incoming.NoFileToolsSet {
+			merged.NoFileTools = incoming.NoFileTools
+		} else if incoming.NoFileTools {
+			merged.NoFileTools = true
+		}
+		if incoming.ComputerUseSet {
+			merged.ComputerUse = incoming.ComputerUse
+			if !incoming.ComputerUse && !incoming.ComputerUseOnly {
+				merged.ComputerUseOnly = false
+			}
+		} else if incoming.ComputerUse {
+			merged.ComputerUse = true
+		}
+		if incoming.ComputerUseOnlySet {
+			merged.ComputerUseOnly = incoming.ComputerUseOnly
+			if incoming.ComputerUseOnly {
+				merged.ComputerUse = true
+			}
+		} else if incoming.ComputerUseOnly {
+			merged.ComputerUseOnly = true
+			merged.ComputerUse = true
+		}
+		if incoming.AllowedAppsSet {
+			merged.AllowedApps = cleanAllowedApps(incoming.AllowedApps)
+		} else {
+			merged.AllowedApps = cleanAllowedApps(append(merged.AllowedApps, incoming.AllowedApps...))
+		}
+	} else {
+		merged.BatchOnly = incoming.BatchOnly
+		merged.NoFileTools = incoming.NoFileTools
+		merged.ComputerUse = incoming.ComputerUse
+		merged.ComputerUseOnly = incoming.ComputerUseOnly
+		if merged.ComputerUseOnly {
+			merged.ComputerUse = true
+		}
+		merged.AllowedApps = cleanAllowedApps(incoming.AllowedApps)
 	}
 	merged.Workspaces = dedupeCleanPaths(append(merged.Workspaces, incoming.Workspaces...))
 	merged.WorkspaceRoots = dedupeCleanPaths(append(merged.WorkspaceRoots, incoming.WorkspaceRoots...))
-	merged.AllowedApps = cleanAllowedApps(append(merged.AllowedApps, incoming.AllowedApps...))
 
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
 		return configPath, merged, err

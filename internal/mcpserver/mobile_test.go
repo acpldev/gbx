@@ -239,8 +239,8 @@ func TestMobileScreenshotAnnotationsOverlay(t *testing.T) {
 }
 
 func TestEscapeADBInputText(t *testing.T) {
-	got := escapeADBInputText(`hello world "a&b"`)
-	want := `hello%sworld%s\"a\&b\"`
+	got := escapeADBInputText(`hello world "a&b" 'c'`)
+	want := `'hello%sworld%s"a&b"%s'\''c'\'''`
 	if got != want {
 		t.Fatalf("escapeADBInputText = %q, want %q", got, want)
 	}
@@ -491,4 +491,173 @@ func TestDefaultMobileBackendAndroidAndWDARoundTrip(t *testing.T) {
 		t.Fatalf("expected screen_point [950, 500], got %+v", coordRes.Detail)
 	}
 	_ = os.Getenv("HOME")
+}
+
+func TestMobileSecurityGuardrailsAndRegressionFixes(t *testing.T) {
+	// 1. WDA URL SSRF & fragment smuggling guardrails.
+	t.Setenv("GBX_WDA_URL", "")
+	for _, allowed := range []string{
+		"http://127.0.0.1:8100",
+		"http://localhost:8100/",
+		"http://[::1]:8100",
+	} {
+		if got, err := sanitizeWDAURL(allowed); err != nil || got == "" {
+			t.Fatalf("expected %q allowed, got (%q, %v)", allowed, got, err)
+		}
+	}
+	for _, blocked := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://10.0.0.5:8100",
+		"http://example.com:8100",
+		"file:///etc/passwd",
+		"http://127.0.0.1:8100/secret#",
+		"http://127.0.0.1:8100?foo=bar",
+		"http://user:pass@127.0.0.1:8100",
+		"http://127.0.0.1:8100/../admin",
+	} {
+		if got, err := sanitizeWDAURL(blocked); err == nil {
+			t.Fatalf("expected %q rejected by sanitizeWDAURL, got %q", blocked, got)
+		}
+	}
+	// User-configured GBX_WDA_URL permits that LAN WDA origin.
+	t.Setenv("GBX_WDA_URL", "http://192.168.1.50:8100/")
+	if got, err := sanitizeWDAURL(""); err != nil || got != "http://192.168.1.50:8100" {
+		t.Fatalf("expected env GBX_WDA_URL allowed, got (%q, %v)", got, err)
+	}
+	if got, err := sanitizeWDAURL("http://192.168.1.50:8100"); err != nil || got != "http://192.168.1.50:8100" {
+		t.Fatalf("expected matching explicit WDA URL allowed, got (%q, %v)", got, err)
+	}
+	if _, err := sanitizeWDAURL("http://192.168.1.99:8100"); err == nil {
+		t.Fatalf("expected mismatched LAN host rejected")
+	}
+	t.Setenv("GBX_WDA_URL", "")
+
+	// Cross-host redirect from loopback WDA server must be blocked.
+	evilTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"value":{"ready":true}}`))
+	}))
+	defer evilTarget.Close()
+	redirectWDA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, strings.Replace(evilTarget.URL, "127.0.0.1", "localhost", 1)+r.URL.Path, http.StatusFound)
+	}))
+	defer redirectWDA.Close()
+	b := newDefaultMobileBackend(nil, nil)
+	if b.probeWDA(context.Background(), redirectWDA.URL) {
+		t.Fatalf("expected cross-host WDA redirect to be blocked")
+	}
+
+	// 2. Android shell quoting (& query URL, multiline/tab ASCII text) & package/URL validation.
+	runner := &fakeMobileCmdRunner{}
+	b.runner = runner
+	dev := MobileDevice{DeviceID: "emulator-5554", Platform: "android", Kind: "emulator", State: "connected", Backend: "adb"}
+	caps := MobileCapabilities{ADBPath: "/fake/adb"}
+
+	for _, bad := range []MobileActRequest{
+		{Action: "launch_app", App: "com.app; id"},
+		{Action: "launch_app", App: "-n"},
+		{Action: "terminate_app", App: "com.app && rm -rf /"},
+		{Action: "open_url", URL: "javascript:alert(1)"},
+		{Action: "open_url", URL: "file:///sdcard/secret"},
+		{Action: "open_url", URL: "-d"},
+	} {
+		r := MobileActResult{Action: bad.Action, Detail: map[string]any{}}
+		if err := b.actAndroid(context.Background(), dev, caps, bad, &r); err == nil {
+			t.Fatalf("expected Android validation error for %+v", bad)
+		}
+	}
+
+	// Query URL with '&' must be passed inside single quotes as a single shell command.
+	urlRes := MobileActResult{Action: "open_url", Detail: map[string]any{}}
+	if err := b.actAndroid(context.Background(), dev, caps, MobileActRequest{
+		Action: "open_url",
+		URL:    "https://example.com/callback?code=1&state=2",
+	}, &urlRes); err != nil {
+		t.Fatalf("open_url with & failed: %v", err)
+	}
+	lastCall := runner.calls[len(runner.calls)-1]
+	wantShellCmd := "am start -a android.intent.action.VIEW -d 'https://example.com/callback?code=1&state=2'"
+	if len(lastCall) != 5 || lastCall[3] != "shell" || lastCall[4] != wantShellCmd {
+		t.Fatalf("unexpected open_url adb args: %#v (want shell %q)", lastCall, wantShellCmd)
+	}
+
+	// Multiline + tab ASCII text uses input text + keyevent 61/66 without requiring clipboard.
+	runner.calls = nil
+	typeRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := b.actAndroid(context.Background(), dev, caps, MobileActRequest{
+		Action: "type",
+		Text:   "ab\tcd\nef",
+	}, &typeRes); err != nil {
+		t.Fatalf("multiline Android type failed: %v", err)
+	}
+	if len(runner.calls) != 5 {
+		t.Fatalf("expected 5 adb shell commands (ab, tab, cd, enter, ef), got %d: %#v", len(runner.calls), runner.calls)
+	}
+
+	// 3. inspectIDB with 0 matching nodes serializes "nodes": [] (never null).
+	idbRunner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, _ string, _ ...string) ([]byte, []byte, error) {
+			return []byte(`[]`), nil, nil
+		},
+	}
+	b.runner = idbRunner
+	idbInsp, err := b.inspectIDB(context.Background(), MobileDevice{DeviceID: "SIM-EMPTY", Platform: "ios", Kind: "simulator"}, "/fake/idb", "", true, 50)
+	if err != nil {
+		t.Fatalf("inspectIDB failed: %v", err)
+	}
+	rawJSON, _ := json.Marshal(idbInsp)
+	if strings.Contains(string(rawJSON), `"nodes":null`) || !strings.Contains(string(rawJSON), `"nodes":[]`) {
+		t.Fatalf("expected non-null empty nodes array, got: %s", rawJSON)
+	}
+
+	// 4. actIDB with text starting with '-' places --udid before '--'.
+	idbRunner.calls = nil
+	idbActRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := b.actIDB(context.Background(), MobileDevice{DeviceID: "SIM-1", Platform: "ios", Kind: "simulator"}, MobileCapabilities{}, "/fake/idb", MobileActRequest{
+		Action: "type",
+		Text:   "--flag-looking-text",
+	}, &idbActRes); err != nil {
+		t.Fatalf("actIDB dashed text failed: %v", err)
+	}
+	if len(idbRunner.calls) != 1 || strings.Join(idbRunner.calls[0], "|") != "/fake/idb|ui|text|--udid|SIM-1|--|--flag-looking-text" {
+		t.Fatalf("unexpected idb args for dashed text: %#v", idbRunner.calls)
+	}
+
+	// 5. handleMobileWait(wait_for_query) does not overwrite prior latestRefs!
+	xmlSeq := 0
+	waitRunner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, _ string, args ...string) ([]byte, []byte, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "devices -l") {
+				return []byte("List of devices attached\nemulator-5554 device model:Pixel_9 transport_id:1\n"), nil, nil
+			}
+			xmlSeq++
+			if xmlSeq == 1 {
+				return []byte(`<hierarchy><node class="android.widget.Button" text="InitialBtn" clickable="true" enabled="true" bounds="[10,20][110,80]"/></hierarchy>`), nil, nil
+			}
+			return []byte(`<hierarchy><node class="android.widget.TextView" text="LoadedToast" clickable="false" enabled="true" bounds="[500,500][700,560]"/></hierarchy>`), nil, nil
+		},
+	}
+	wb := newDefaultMobileBackend(nil, nil)
+	wb.runner = waitRunner
+	firstInsp, err := wb.inspectAndroid(context.Background(), dev, "/fake/adb", "", false, 150)
+	if err != nil || firstInsp.NodeCount != 1 {
+		t.Fatalf("initial inspect failed: %+v %v", firstInsp, err)
+	}
+	wb.cachedList = MobileListResult{
+		Capabilities: MobileCapabilities{ADBPath: "/fake/adb"},
+		Devices:      []MobileDevice{dev},
+	}
+	wb.cachedListAt = wb.cachedListAt.Add(0) // force fresh via Act -> resolveDevice -> ListDevices
+	waitRes := MobileActResult{Action: "wait", Detail: map[string]any{}}
+	if err := wb.handleMobileWait(context.Background(), dev, MobileActRequest{
+		Action:       "wait",
+		WaitForQuery: "LoadedToast",
+		TimeoutMs:    1000,
+	}, &waitRes); err != nil {
+		t.Fatalf("handleMobileWait failed: %v", err)
+	}
+	entry, ok := wb.lookupMobileRef(dev.DeviceID, "e1")
+	if !ok || entry.CenterX != 60 || entry.CenterY != 50 {
+		t.Fatalf("wait_for_query clobbered prior latestRefs e1: ok=%v entry=%+v", ok, entry)
+	}
 }

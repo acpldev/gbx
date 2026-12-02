@@ -12,6 +12,7 @@ import (
 )
 
 type acpTestHarness struct {
+	proxy       *acpProxy
 	clientWrite io.WriteCloser
 	clientRead  *bufio.Reader
 	agentRead   *bufio.Reader
@@ -21,6 +22,10 @@ type acpTestHarness struct {
 }
 
 func newACPTestHarness(t *testing.T, defaultMode string) *acpTestHarness {
+	return newACPTestHarnessWithConfig(t, defaultMode, nil)
+}
+
+func newACPTestHarnessWithConfig(t *testing.T, defaultMode string, configure func(*acpProxy)) *acpTestHarness {
 	t.Helper()
 	clientInR, clientInW := io.Pipe()
 	clientOutR, clientOutW := io.Pipe()
@@ -29,6 +34,9 @@ func newACPTestHarness(t *testing.T, defaultMode string) *acpTestHarness {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	proxy := newACPProxy(clientInR, clientOutW, agentInW, agentOutR, defaultMode)
+	if configure != nil {
+		configure(proxy)
+	}
 	done := make(chan error, 1)
 	go func() {
 		done <- proxy.run(ctx)
@@ -50,6 +58,7 @@ func newACPTestHarness(t *testing.T, defaultMode string) *acpTestHarness {
 	})
 
 	return &acpTestHarness{
+		proxy:       proxy,
 		clientWrite: clientInW,
 		clientRead:  bufio.NewReaderSize(clientOutR, 256*1024),
 		agentRead:   bufio.NewReaderSize(agentInR, 256*1024),
@@ -121,6 +130,18 @@ func TestResolveACPInitialMode(t *testing.T) {
 	}
 	if _, err := resolveACPInitialMode("invalid", false); err == nil {
 		t.Fatalf("expected error for invalid --mode")
+	}
+}
+
+func TestResolveACPEffort(t *testing.T) {
+	if got, err := resolveACPEffort(""); err != nil || got != "" {
+		t.Fatalf("empty effort = (%q, %v), want (\"\", nil)", got, err)
+	}
+	if got, err := resolveACPEffort("HIGH"); err != nil || got != "high" {
+		t.Fatalf("HIGH effort = (%q, %v), want (\"high\", nil)", got, err)
+	}
+	if _, err := resolveACPEffort("turbo-invalid"); err == nil {
+		t.Fatalf("expected error for invalid --effort")
 	}
 }
 
@@ -239,8 +260,10 @@ func TestACPProxyYOLOInjectsMetaAndAutoApprovesPermissions(t *testing.T) {
 	req := acpReadJSONLine(t, h.agentRead)
 	params := req["params"].(map[string]any)
 	meta := params["_meta"].(map[string]any)
-	if meta["yoloMode"] != true {
-		t.Fatalf("expected _meta.yoloMode=true, got %#v", meta)
+	// Worker receives yoloMode=false so live downgrades out of YOLO mid-session
+	// still intercept session/request_permission on the proxy.
+	if meta["yoloMode"] != false {
+		t.Fatalf("expected worker _meta.yoloMode=false, got %#v", meta)
 	}
 
 	acpWriteJSONLine(t, h.agentWrite, map[string]any{
@@ -278,20 +301,84 @@ func TestACPProxyYOLOInjectsMetaAndAutoApprovesPermissions(t *testing.T) {
 		t.Fatalf("unexpected auto-approve outcome: %#v", outcome)
 	}
 
-	// Interactive AskUserQuestion is still forwarded to client even in YOLO mode.
+	// Interactive prompts across Grok Build ACP payload shapes are forwarded to client even in YOLO mode.
+	interactiveCases := []struct {
+		id       int
+		toolCall map[string]any
+	}{
+		{
+			id:       100,
+			toolCall: map[string]any{"kind": "other", "title": "AskUserQuestion"},
+		},
+		{
+			id: 101,
+			toolCall: map[string]any{
+				"kind":  "other",
+				"title": "Which database should we use?",
+				"_meta": map[string]any{"x.ai/tool": map[string]any{"name": "ask_user_question"}},
+			},
+		},
+		{
+			id:       102,
+			toolCall: map[string]any{"kind": "switch_mode", "title": "Ready to implement plan"},
+		},
+		{
+			id: 103,
+			toolCall: map[string]any{
+				"kind":     "other",
+				"title":    "Clarify requirements",
+				"rawInput": map[string]any{"questions": []any{map[string]any{"q": "Pick one"}}},
+			},
+		},
+	}
+	for _, tc := range interactiveCases {
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      tc.id,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "sess-yolo",
+				"toolCall":  tc.toolCall,
+				"options":   []map[string]any{{"optionId": "allow_once_id", "kind": "allow_once"}},
+			},
+		})
+		forwarded := acpReadJSONLine(t, h.clientRead)
+		if forwarded["method"] != "session/request_permission" || int(forwarded["id"].(float64)) != tc.id {
+			t.Fatalf("expected interactive toolCall %d to be forwarded to client, got %#v", tc.id, forwarded)
+		}
+	}
+
+	// Live downgrade YOLO -> Default via session/set_mode must stop auto-approving shell commands.
+	acpWriteJSONLine(t, h.clientWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      104,
+		"method":  "session/set_mode",
+		"params":  map[string]any{"sessionId": "sess-yolo", "modeId": acpModeDefault},
+	})
+	setModeReq := acpReadJSONLine(t, h.agentRead)
+	if setModeReq["method"] != "session/set_mode" {
+		t.Fatalf("expected session/set_mode forwarded to worker, got %#v", setModeReq)
+	}
 	acpWriteJSONLine(t, h.agentWrite, map[string]any{
 		"jsonrpc": "2.0",
-		"id":      100,
+		"id":      104,
+		"result":  map[string]any{},
+	})
+	_ = acpReadJSONLine(t, h.clientRead)
+
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      105,
 		"method":  "session/request_permission",
 		"params": map[string]any{
 			"sessionId": "sess-yolo",
-			"toolCall":  map[string]any{"kind": "other", "title": "AskUserQuestion"},
+			"toolCall":  map[string]any{"kind": "execute", "title": "Run git clean -fdx"},
 			"options":   []map[string]any{{"optionId": "allow_once_id", "kind": "allow_once"}},
 		},
 	})
-	forwarded := acpReadJSONLine(t, h.clientRead)
-	if forwarded["method"] != "session/request_permission" || forwarded["id"].(float64) != 100 {
-		t.Fatalf("expected AskUserQuestion to be forwarded to client, got %#v", forwarded)
+	downgraded := acpReadJSONLine(t, h.clientRead)
+	if downgraded["method"] != "session/request_permission" || int(downgraded["id"].(float64)) != 105 {
+		t.Fatalf("expected execute permission to be forwarded after YOLO->Default downgrade, got %#v", downgraded)
 	}
 }
 
@@ -360,7 +447,20 @@ func TestACPProxyLiveSwitchAndAutoEditMode(t *testing.T) {
 		t.Fatalf("expected session/update notification, got %#v", notif)
 	}
 
-	// Edit tool is auto-approved in Auto Edit mode.
+	// Stale "default" echo from a single-mode worker must not clobber Auto Edit.
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "sess-switch",
+			"update": map[string]any{
+				"sessionUpdate": "current_mode_update",
+				"currentModeId": "default",
+			},
+		},
+	})
+
+	// Edit tool is still auto-approved in Auto Edit mode.
 	acpWriteJSONLine(t, h.agentWrite, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      201,
@@ -391,6 +491,160 @@ func TestACPProxyLiveSwitchAndAutoEditMode(t *testing.T) {
 	if execReq["method"] != "session/request_permission" || execReq["id"].(float64) != 202 {
 		t.Fatalf("expected execute permission to be forwarded to client, got %#v", execReq)
 	}
+}
+
+func TestACPProxyInitializeAutoAuthenticatesXAIKey(t *testing.T) {
+	h := newACPTestHarnessWithConfig(t, acpModeDefault, func(p *acpProxy) {
+		p.autoAuthAPIKey = true
+	})
+
+	acpWriteJSONLine(t, h.clientWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": 1},
+	})
+	initReq := acpReadJSONLine(t, h.agentRead)
+	if initReq["method"] != "initialize" {
+		t.Fatalf("expected initialize forwarded to agent, got %#v", initReq)
+	}
+
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"protocolVersion": 1,
+			"authMethods": []map[string]any{
+				{"id": "xai.api_key", "name": "xAI API Key"},
+			},
+		},
+	})
+
+	// Proxy sends internal authenticate(xai.api_key, headless=true) to worker.
+	authReq := acpReadJSONLine(t, h.agentRead)
+	if authReq["method"] != "authenticate" {
+		t.Fatalf("expected internal authenticate request, got %#v", authReq)
+	}
+	authParams := authReq["params"].(map[string]any)
+	if authParams["methodId"] != "xai.api_key" {
+		t.Fatalf("unexpected methodId: %#v", authParams)
+	}
+	if authMeta, _ := authParams["_meta"].(map[string]any); authMeta["headless"] != true {
+		t.Fatalf("expected _meta.headless=true, got %#v", authParams)
+	}
+
+	// Client receives the original initialize response and does not see the internal authenticate response.
+	initResp := acpReadJSONLine(t, h.clientRead)
+	if int(initResp["id"].(float64)) != 1 {
+		t.Fatalf("expected initialize response id=1, got %#v", initResp)
+	}
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      authReq["id"],
+		"result":  map[string]any{},
+	})
+}
+
+func TestACPProxyPlanInitialModeActivatesWorker(t *testing.T) {
+	h := newACPTestHarness(t, acpModePlan)
+
+	acpWriteJSONLine(t, h.clientWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "session/new",
+		"params":  map[string]any{"cwd": "/tmp"},
+	})
+	_ = acpReadJSONLine(t, h.agentRead)
+
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"sessionId": "sess-plan",
+			"modes": map[string]any{
+				"currentModeId": "default",
+				"availableModes": []map[string]any{
+					{"id": "default", "name": "Default"},
+					{"id": "plan", "name": "Plan"},
+				},
+			},
+		},
+	})
+
+	// Proxy must immediately activate plan mode on the worker.
+	setPlanReq := acpReadJSONLine(t, h.agentRead)
+	if setPlanReq["method"] != "session/set_mode" {
+		t.Fatalf("expected internal session/set_mode(plan), got %#v", setPlanReq)
+	}
+	if setPlanReq["params"].(map[string]any)["modeId"] != acpModePlan {
+		t.Fatalf("expected modeId=%q, got %#v", acpModePlan, setPlanReq["params"])
+	}
+
+	resp := acpReadJSONLine(t, h.clientRead)
+	if resp["result"].(map[string]any)["modes"].(map[string]any)["currentModeId"] != acpModePlan {
+		t.Fatalf("expected client response currentModeId=%q, got %#v", acpModePlan, resp["result"])
+	}
+}
+
+func TestACPProxyExitsWhenAgentClosesOrContextCancelsWithOpenStdin(t *testing.T) {
+	t.Run("agent_eof_unblocks_open_stdin", func(t *testing.T) {
+		clientInR, clientInW := io.Pipe()
+		defer clientInW.Close()
+		defer clientInR.Close()
+		clientOutR, clientOutW := io.Pipe()
+		defer clientOutR.Close()
+		defer clientOutW.Close()
+		agentInR, agentInW := io.Pipe()
+		defer agentInR.Close()
+		defer agentInW.Close()
+		agentOutR, agentOutW := io.Pipe()
+		defer agentOutR.Close()
+
+		proxy := newACPProxy(clientInR, io.Discard, io.Discard, agentOutR, acpModeDefault)
+		done := make(chan error, 1)
+		go func() {
+			done <- proxy.run(context.Background())
+		}()
+
+		// Simulate child grok exiting while IDE keeps stdin open.
+		_ = agentOutW.Close()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected clean exit on agent EOF, got %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatalf("proxy.run hung on open clientIn after agentOut closed")
+		}
+	})
+
+	t.Run("context_cancel_unblocks_open_pipes", func(t *testing.T) {
+		clientInR, clientInW := io.Pipe()
+		defer clientInW.Close()
+		defer clientInR.Close()
+		agentOutR, agentOutW := io.Pipe()
+		defer agentOutW.Close()
+		defer agentOutR.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		proxy := newACPProxy(clientInR, io.Discard, io.Discard, agentOutR, acpModeDefault)
+		done := make(chan error, 1)
+		go func() {
+			done <- proxy.run(ctx)
+		}()
+
+		cancel()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected nil error on context cancel, got %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatalf("proxy.run hung after context cancellation")
+		}
+	})
 }
 
 func TestACPProxyConfigOptionUpdateAndLargeLines(t *testing.T) {

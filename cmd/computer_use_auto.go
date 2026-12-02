@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/grokbuildx/gbx/internal/fsutil"
+	toml "github.com/pelletier/go-toml/v2"
 )
 
 const (
@@ -66,11 +67,56 @@ func resolveComputerUseBinary() string {
 	return exe
 }
 
+func stripTOMLComment(line string) string {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
 func isComputerUseHeader(line string) bool {
-	trimmed := strings.TrimSpace(line)
+	trimmed := stripTOMLComment(line)
 	return trimmed == "[mcp_servers."+grokComputerUseServerName+"]" ||
 		trimmed == `[mcp_servers."`+grokComputerUseServerName+`"]` ||
 		trimmed == `[mcp_servers.'`+grokComputerUseServerName+`']`
+}
+
+func isAbsBinaryPath(p string) bool {
+	if filepath.IsAbs(p) {
+		return true
+	}
+	return len(p) >= 3 &&
+		((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+		p[1] == ':' && (p[2] == '\\' || p[2] == '/')
 }
 
 func formatComputerUseTOMLBlock(bin string) string {
@@ -79,6 +125,26 @@ func formatComputerUseTOMLBlock(bin string) string {
 		grokComputerUseServerName,
 		strconv.Quote(bin),
 	)
+}
+
+func isValidComputerUseTOML(doc, expectedBin string) bool {
+	var parsed map[string]any
+	if err := toml.Unmarshal([]byte(doc), &parsed); err != nil {
+		return false
+	}
+	servers, ok := parsed["mcp_servers"].(map[string]any)
+	if !ok {
+		return false
+	}
+	entry, ok := servers[grokComputerUseServerName].(map[string]any)
+	if !ok {
+		return false
+	}
+	if expectedBin != "" {
+		cmdStr, _ := entry["command"].(string)
+		return cmdStr == expectedBin
+	}
+	return true
 }
 
 // ensureGrokComputerUseConfig registers gbx's built-in computer-use MCP server
@@ -114,6 +180,50 @@ func ensureGrokComputerUseConfig() error {
 }
 
 func upsertGrokComputerUseTOML(existing, bin string) (string, bool) {
+	trimmed := strings.TrimRight(existing, " \t\r\n")
+	if trimmed == "" {
+		block := formatComputerUseTOMLBlock(bin)
+		if !isValidComputerUseTOML(block, bin) {
+			return existing, false
+		}
+		return block, true
+	}
+
+	var parsed map[string]any
+	if err := toml.Unmarshal([]byte(existing), &parsed); err != nil {
+		// Never touch a user config.toml that has syntax errors.
+		return existing, false
+	}
+
+	var existingEntry any
+	hasEntry := false
+	if servers, ok := parsed["mcp_servers"].(map[string]any); ok {
+		existingEntry, hasEntry = servers[grokComputerUseServerName]
+	}
+
+	if !hasEntry {
+		candidate := trimmed + "\n\n" + formatComputerUseTOMLBlock(bin)
+		if !isValidComputerUseTOML(candidate, bin) {
+			return existing, false
+		}
+		return candidate, true
+	}
+
+	// Entry already exists (table, commented header, or inline table): preserve
+	// user settings (enabled = false, custom --allow-app flags, etc.), healing
+	// only a stale absolute command path that no longer exists on disk.
+	entryMap, ok := existingEntry.(map[string]any)
+	if !ok {
+		return existing, false
+	}
+	cmdStr, ok := entryMap["command"].(string)
+	if !ok || !isAbsBinaryPath(cmdStr) || cmdStr == bin {
+		return existing, false
+	}
+	if _, statErr := os.Stat(cmdStr); !os.IsNotExist(statErr) {
+		return existing, false
+	}
+
 	lines := strings.Split(existing, "\n")
 	headerIdx := -1
 	for i, line := range lines {
@@ -123,43 +233,33 @@ func upsertGrokComputerUseTOML(existing, bin string) (string, bool) {
 		}
 	}
 	if headerIdx < 0 {
-		block := formatComputerUseTOMLBlock(bin)
-		trimmed := strings.TrimRight(existing, " \t\r\n")
-		if trimmed == "" {
-			return block, true
-		}
-		return trimmed + "\n\n" + block, true
+		// Defined via inline table (e.g. mcp_servers = { "gbx-computer-use" = ... }); leave untouched.
+		return existing, false
 	}
 
-	// Section already exists: preserve user settings (enabled = false, custom
-	// --allow-app flags, etc.), healing only a stale absolute command path that
-	// no longer exists on disk.
 	endIdx := len(lines)
 	for i := headerIdx + 1; i < len(lines); i++ {
-		t := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(t, "[") && !strings.HasPrefix(t, "[[") || strings.HasPrefix(t, "[[") {
+		t := stripTOMLComment(lines[i])
+		if strings.HasPrefix(t, "[") {
 			endIdx = i
 			break
 		}
 	}
 	for i := headerIdx + 1; i < endIdx; i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if !strings.HasPrefix(trimmed, "command") {
+		noComment := stripTOMLComment(lines[i])
+		if !strings.HasPrefix(noComment, "command") {
 			continue
 		}
-		key, val, ok := strings.Cut(trimmed, "=")
+		key, _, ok := strings.Cut(noComment, "=")
 		if !ok || strings.TrimSpace(key) != "command" {
 			continue
 		}
-		unquoted, err := strconv.Unquote(strings.TrimSpace(val))
-		if err != nil || !filepath.IsAbs(unquoted) || unquoted == bin {
-			return existing, false
-		}
-		if _, statErr := os.Stat(unquoted); !os.IsNotExist(statErr) {
-			return existing, false
-		}
 		lines[i] = "command = " + strconv.Quote(bin)
-		return strings.Join(lines, "\n"), true
+		candidate := strings.Join(lines, "\n")
+		if !isValidComputerUseTOML(candidate, bin) {
+			return existing, false
+		}
+		return candidate, true
 	}
 	return existing, false
 }

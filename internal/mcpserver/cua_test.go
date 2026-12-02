@@ -34,6 +34,35 @@ func (f *fakeCUABackend) Call(_ context.Context, op string, params map[string]an
 		})
 		return b, nil
 	case "inspect":
+		scope, _ := params["scope"].(string)
+		if scope == "dock" {
+			b, _ := json.Marshal(map[string]any{
+				"snapshot":   7,
+				"scope":      "dock",
+				"node_count": 3,
+				"truncated":  false,
+				"nodes": []map[string]any{
+					{"ref": "e1", "role": "AXDockItem", "title": "Calculator", "app": "Calculator", "bundle_id": "com.apple.calculator", "depth": 0},
+					{"ref": "e2", "role": "AXDockItem", "title": "Keychain Access", "app": "Keychain Access", "bundle_id": "com.apple.keychainaccess", "depth": 0},
+					{"ref": "e3", "role": "AXDockItem", "title": "Safari", "app": "Safari", "bundle_id": "com.apple.Safari", "depth": 0},
+				},
+			})
+			return b, nil
+		}
+		if scope == "menubar" {
+			b, _ := json.Marshal(map[string]any{
+				"snapshot":   8,
+				"scope":      "menubar",
+				"node_count": 3,
+				"truncated":  false,
+				"nodes": []map[string]any{
+					{"ref": "e1", "role": "AXMenuBarItem", "title": "Calc", "app": "Calculator", "bundle_id": "com.apple.calculator", "depth": 0},
+					{"ref": "e2", "role": "AXMenuBarItem", "title": "Auth", "app": "SecurityAgent", "bundle_id": "com.apple.securityagent", "depth": 0},
+					{"ref": "e3", "role": "AXMenuBarItem", "title": "Browser", "app": "Safari", "bundle_id": "com.apple.Safari", "depth": 0},
+				},
+			})
+			return b, nil
+		}
 		b, _ := json.Marshal(map[string]any{
 			"snapshot":   1,
 			"node_count": 2,
@@ -507,6 +536,8 @@ func TestCUAWindowAppGuardrailsAndScopeFiltering(t *testing.T) {
 	cua := &fakeCUABackend{
 		windows: []map[string]any{
 			{"window_id": 101, "pid": 10, "app": "Calculator", "bundle_name": "Calculator", "bundle_id": "com.apple.calculator", "title": "Calculator", "is_on_screen": true, "frontmost": true},
+			{"window_id": 202, "pid": 20, "app": "Safari", "bundle_name": "Safari", "bundle_id": "com.apple.Safari", "title": "Browser", "is_on_screen": true, "frontmost": false},
+			{"window_id": 303, "pid": 30, "app": "SecurityAgent", "bundle_name": "SecurityAgent", "bundle_id": "com.apple.securityagent", "title": "Auth", "is_on_screen": true, "frontmost": false},
 		},
 	}
 	host := startTestServer(t, mcpserver.Config{
@@ -518,7 +549,13 @@ func TestCUAWindowAppGuardrailsAndScopeFiltering(t *testing.T) {
 	}, nil)
 	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
 
-	// open_app / quit_app enforce both blocked system apps and --allow-app.
+	// open_app / quit_app enforce path traversal rejection, blocked system apps, and --allow-app.
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "open_app", "app": "../Calculator"}); !errFlag || !strings.Contains(out, "paths are not permitted") {
+		t.Fatalf("expected path traversal blocked on open_app, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "quit_app", "app": "/Applications/Calculator.app"}); !errFlag || !strings.Contains(out, "paths are not permitted") {
+		t.Fatalf("expected path blocked on quit_app, got err=%v out=%s", errFlag, out)
+	}
 	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "open_app", "app": "Keychain Access"}); !errFlag {
 		t.Fatalf("expected Keychain Access blocked on open_app, got %s", out)
 	}
@@ -533,5 +570,61 @@ func TestCUAWindowAppGuardrailsAndScopeFiltering(t *testing.T) {
 	}
 	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "resize_window", "app": "Calculator", "width": 500, "height": 600}); errFlag {
 		t.Fatalf("expected resize_window allowed on Calculator, got err=%v out=%s", errFlag, out)
+	}
+
+	// action='wait' must not bypass --allow-app or sensitive-app checks via screenshot_after / inspect_after / full_screen.
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "wait", "wait_ms": 10, "window_id": 202, "screenshot_after": true}); !errFlag || !strings.Contains(out, "--allow-app") {
+		t.Fatalf("expected wait+screenshot_after on Safari to be rejected, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "wait", "wait_ms": 10, "window_id": 303, "inspect_after": true}); !errFlag || !strings.Contains(out, "sensitive system application") {
+		t.Fatalf("expected wait+inspect_after on SecurityAgent to be rejected, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "wait", "wait_ms": 10, "full_screen": true, "screenshot_after": true}); !errFlag || !strings.Contains(out, "full_screen") {
+		t.Fatalf("expected wait+full_screen+screenshot_after under --allow-app to be rejected, got err=%v out=%s", errFlag, out)
+	}
+
+	// Dock scope under --allow-app filters out Safari (e3) and Keychain Access (e2), and blocks pressing their refs.
+	dockOut, errFlag := host.callTool("ui_inspect", map[string]any{"scope": "dock"})
+	if errFlag || !strings.Contains(dockOut, "Calculator") || strings.Contains(dockOut, "Safari") || strings.Contains(dockOut, "Keychain Access") {
+		t.Fatalf("unexpected dock inspect output under --allow-app: err=%v out=%s", errFlag, dockOut)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "press", "ref": "e3"}); !errFlag || !strings.Contains(out, "blocked or non-permitted") {
+		t.Fatalf("expected filtered Safari dock ref e3 to be rejected, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "press", "ref": "s7:e2"}); !errFlag || !strings.Contains(out, "blocked or non-permitted") {
+		t.Fatalf("expected snapshot-qualified Keychain dock ref s7:e2 to be rejected, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "press", "ref": "e1"}); errFlag {
+		t.Fatalf("expected permitted Calculator dock ref e1 to succeed, got err=%v out=%s", errFlag, out)
+	}
+
+	// Verify empty AllowedApps:
+	// 1. ui_list_windows emits "allowed_apps":[] (valid JSON array, never null)
+	// 2. dock & menubar still strip blocked sensitive apps (Keychain Access / SecurityAgent) and reject their refs.
+	unrestrictedHost := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		CUABackend:      cua,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	unrestrictedHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+
+	listOut, errFlag := unrestrictedHost.callTool("ui_list_windows", map[string]any{})
+	if errFlag || !strings.Contains(listOut, `"allowed_apps": []`) || strings.Contains(listOut, `"allowed_apps": null`) {
+		t.Fatalf("expected non-null empty allowed_apps array, got err=%v out=%s", errFlag, listOut)
+	}
+	dockUnrestricted, errFlag := unrestrictedHost.callTool("ui_inspect", map[string]any{"scope": "dock"})
+	if errFlag || !strings.Contains(dockUnrestricted, "Safari") || strings.Contains(dockUnrestricted, "Keychain Access") {
+		t.Fatalf("expected unrestricted dock inspect to keep Safari and strip Keychain Access: err=%v out=%s", errFlag, dockUnrestricted)
+	}
+	if out, errFlag := unrestrictedHost.callTool("ui_act", map[string]any{"action": "press", "ref": "e2"}); !errFlag || !strings.Contains(out, "blocked or non-permitted") {
+		t.Fatalf("expected Keychain Access dock ref e2 rejected even without --allow-app, got err=%v out=%s", errFlag, out)
+	}
+	menubarUnrestricted, errFlag := unrestrictedHost.callTool("ui_inspect", map[string]any{"scope": "menubar"})
+	if errFlag || !strings.Contains(menubarUnrestricted, "Safari") || strings.Contains(menubarUnrestricted, "SecurityAgent") {
+		t.Fatalf("expected unrestricted menubar inspect to keep Safari and strip SecurityAgent: err=%v out=%s", errFlag, menubarUnrestricted)
+	}
+	if out, errFlag := unrestrictedHost.callTool("ui_act", map[string]any{"action": "press", "ref": "s8:e2"}); !errFlag || !strings.Contains(out, "blocked or non-permitted") {
+		t.Fatalf("expected SecurityAgent menubar ref s8:e2 rejected even without --allow-app, got err=%v out=%s", errFlag, out)
 	}
 }

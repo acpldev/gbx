@@ -33,21 +33,27 @@ var supportedProtocolVersions = map[string]bool{
 
 // Config configures a provider-free MCP coding server.
 type Config struct {
-	Workspaces        []string
-	WorkspaceRoots    []string
-	LockWorkspaces    bool
-	DisableExec       bool
-	BatchOnly         bool
-	NoFileTools       bool
-	EnableComputerUse bool
-	ComputerUseOnly   bool
-	AllowedApps       []string
-	CUABackend        CUABackend
-	MobileBackend     MobileBackend
-	WorktreeDir       string
-	ConfigPath        string
-	Version           string
-	LogOut            io.Writer
+	Workspaces           []string
+	WorkspaceRoots       []string
+	LockWorkspaces       bool
+	DisableExec          bool
+	BatchOnly            bool
+	BatchOnlySet         bool
+	NoFileTools          bool
+	NoFileToolsSet       bool
+	EnableComputerUse    bool
+	EnableComputerUseSet bool
+	ComputerUseOnly      bool
+	ComputerUseOnlySet   bool
+	ComputerUseDisabled  bool
+	AllowedApps          []string
+	AllowedAppsSet       bool
+	CUABackend           CUABackend
+	MobileBackend        MobileBackend
+	WorktreeDir          string
+	ConfigPath           string
+	Version              string
+	LogOut               io.Writer
 	// WatchInterval and ProgressInterval override the mcp.json poll and
 	// long-command progress cadences (tests).
 	WatchInterval    time.Duration
@@ -68,9 +74,9 @@ type Server struct {
 	protoVersion      atomic.Value // negotiated protocol version string
 	initialized       atomic.Bool
 	batchOnly         atomic.Bool
-	batchOnlyPinned   bool // set explicitly by the caller (--batch-only)
+	batchOnlyPinned   bool // set explicitly by the caller (--batch-only / --batch-only=false)
 	noFileTools       atomic.Bool
-	noFileToolsPinned bool // set explicitly by the caller (--no-file-tools)
+	noFileToolsPinned bool // set explicitly by the caller (--no-file-tools / --no-file-tools=false)
 
 	nextReqID atomic.Int64
 	pendingMu sync.Mutex
@@ -92,6 +98,9 @@ type Server struct {
 	cua         CUABackend
 	mobile      MobileBackend
 	allowedApps []string
+
+	refGuardMu       sync.Mutex
+	latestRefAllowed map[string]bool // non-nil after dock/menubar/window inspect to block disallowed refs in Go
 }
 
 type toolHandler func(ctx context.Context, raw json.RawMessage) (string, error)
@@ -215,29 +224,32 @@ type contentBlock struct {
 
 // New constructs a configured MCP coding server.
 func New(cfg Config) (*Server, error) {
-	batchPinned := cfg.BatchOnly
-	noFilePinned := cfg.NoFileTools
-	if !cfg.LockWorkspaces && (!cfg.BatchOnly || !cfg.NoFileTools || !cfg.EnableComputerUse || !cfg.ComputerUseOnly || len(cfg.AllowedApps) == 0) {
+	batchPinned := cfg.BatchOnly || cfg.BatchOnlySet
+	noFilePinned := cfg.NoFileTools || cfg.NoFileToolsSet
+	if !cfg.LockWorkspaces {
 		if persisted, err := LoadPersistedConfig(cfg.ConfigPath); err == nil {
-			if !cfg.BatchOnly && persisted.BatchOnly {
+			if !cfg.BatchOnlySet && !cfg.BatchOnly && persisted.BatchOnly {
 				cfg.BatchOnly = true
 			}
-			if !cfg.NoFileTools && persisted.NoFileTools {
+			if !cfg.NoFileToolsSet && !cfg.NoFileTools && persisted.NoFileTools {
 				cfg.NoFileTools = true
 			}
-			if !cfg.EnableComputerUse && persisted.ComputerUse {
+			if !cfg.EnableComputerUseSet && !cfg.EnableComputerUse && persisted.ComputerUse {
 				cfg.EnableComputerUse = true
 			}
-			if !cfg.ComputerUseOnly && persisted.ComputerUseOnly {
+			if !cfg.ComputerUseOnlySet && !cfg.ComputerUseOnly && !(cfg.EnableComputerUseSet && !cfg.EnableComputerUse) && persisted.ComputerUseOnly {
 				cfg.ComputerUseOnly = true
 			}
-			if len(cfg.AllowedApps) == 0 && len(persisted.AllowedApps) > 0 {
+			if !cfg.AllowedAppsSet && len(cfg.AllowedApps) == 0 && len(persisted.AllowedApps) > 0 {
 				cfg.AllowedApps = append([]string(nil), persisted.AllowedApps...)
 			}
 		}
 	}
 	if cfg.ComputerUseOnly {
 		cfg.EnableComputerUse = true
+	}
+	if cfg.ComputerUseDisabled {
+		cfg.EnableComputerUse = false
 	}
 	wm, err := newWorkspaceManager(cfg)
 	if err != nil {
@@ -729,7 +741,11 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 		s.logf("initialize (protocol=%s client_roots=%v)", protoVer, hasRoots)
 		instructions := "GBX local coding server. Use 'read_batch' to group several read-only inspection steps (workspace_list, list_dir, search_code, read_file, git_status, git_diff, git_log) into ONE call, and 'run_batch' to group edits/tests/commits (worktree_create, edit_file, write_file, run_command, git_commit) into ONE call. Pass each step's arguments as a JSON string in 'args_json'."
 		if s.cfg.ComputerUseOnly {
-			instructions = "GBX computer-use server (macOS desktop + Android/iOS mobile). For macOS desktop: start with 'ui_list_windows' and 'ui_inspect' (Accessibility handles e1/e2...) before 'ui_screenshot' + 'ui_act' (prefer AX press/set_value/menu to avoid focus stealing). For Android/iOS devices & simulators: start with 'mobile_list_devices', then 'mobile_inspect' / 'mobile_screenshot' / 'mobile_act'. Group multi-step reads with 'read_batch' and actions with 'run_batch'."
+			if s.cfg.ComputerUseDisabled {
+				instructions = "GBX computer-use server is disabled for this session (GBX_NO_COMPUTER_USE)."
+			} else {
+				instructions = "GBX computer-use server (macOS desktop + Android/iOS mobile). For macOS desktop: start with 'ui_list_windows' and 'ui_inspect' (Accessibility handles e1/e2...) before 'ui_screenshot' + 'ui_act' (prefer AX press/set_value/menu to avoid focus stealing). For Android/iOS devices & simulators: start with 'mobile_list_devices', then 'mobile_inspect' / 'mobile_screenshot' / 'mobile_act'. Group multi-step reads with 'read_batch' and actions with 'run_batch'."
+			}
 		} else {
 			if s.noFileTools.Load() {
 				instructions = "GBX local coding server (file write tools disabled). Edit and create files with your host's native file tools. Use GBX 'read_batch' for multi-step read-only inspection (workspace_list, list_dir, search_code, read_file, git_status, git_diff, git_log) and 'run_batch' to group host toolchain commands, Git commits, and worktree operations (run_command, git_commit, worktree_create/merge/remove) into ONE call. Pass each step's arguments as a JSON string in 'args_json'."

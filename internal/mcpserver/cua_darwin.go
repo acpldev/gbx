@@ -25,18 +25,56 @@ import (
 //go:embed cua_helper_darwin.swift
 var darwinCUAHelperSource string
 
+type boundedTailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *boundedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	limit := b.max
+	if limit <= 0 {
+		limit = 16 << 10
+	}
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > limit {
+		b.buf = append([]byte(nil), b.buf[len(b.buf)-limit:]...)
+	}
+	return len(p), nil
+}
+
+func (b *boundedTailBuffer) Reset() {
+	b.mu.Lock()
+	b.buf = b.buf[:0]
+	b.mu.Unlock()
+}
+
+func (b *boundedTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+type cuaHelperLine struct {
+	line []byte
+	err  error
+}
+
 type darwinCUABackend struct {
-	mu       sync.Mutex
-	binPath  string
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	stdout   *bufio.Reader
-	stderr   bytes.Buffer
-	cacheDir string
+	mu         sync.Mutex
+	binPath    string
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	lines      <-chan cuaHelperLine
+	readerDone <-chan struct{}
+	stderr     boundedTailBuffer
+	cacheDir   string
 }
 
 func newDefaultCUABackend() CUABackend {
-	return &darwinCUABackend{}
+	return &darwinCUABackend{stderr: boundedTailBuffer{max: 16 << 10}}
 }
 
 func (b *darwinCUABackend) ensureBinary(ctx context.Context) (string, error) {
@@ -114,7 +152,7 @@ func (b *darwinCUABackend) ensureBinary(ctx context.Context) (string, error) {
 }
 
 func (b *darwinCUABackend) ensureProcess(ctx context.Context) error {
-	if b.cmd != nil && b.cmd.Process != nil && b.cmd.ProcessState == nil && b.stdin != nil && b.stdout != nil {
+	if b.cmd != nil && b.cmd.Process != nil && b.cmd.ProcessState == nil && b.stdin != nil && b.lines != nil {
 		return nil
 	}
 	b.stopLocked()
@@ -139,9 +177,24 @@ func (b *darwinCUABackend) ensureProcess(ctx context.Context) error {
 		_ = stdin.Close()
 		return fmt.Errorf("start macOS CUA helper: %w", err)
 	}
+	lines := make(chan cuaHelperLine, 4)
+	readerDone := make(chan struct{})
+	go func(r io.Reader) {
+		defer close(readerDone)
+		br := bufio.NewReaderSize(r, 1<<20)
+		for {
+			line, rErr := br.ReadBytes('\n')
+			lines <- cuaHelperLine{line: line, err: rErr}
+			if rErr != nil {
+				return
+			}
+		}
+	}(stdout)
+
 	b.cmd = cmd
 	b.stdin = stdin
-	b.stdout = bufio.NewReaderSize(stdout, 1<<20)
+	b.lines = lines
+	b.readerDone = readerDone
 	return nil
 }
 
@@ -154,10 +207,14 @@ func (b *darwinCUABackend) stopLocked() {
 		if b.cmd.Process != nil {
 			_ = b.cmd.Process.Kill()
 		}
+		if b.readerDone != nil {
+			<-b.readerDone
+			b.readerDone = nil
+		}
 		_ = b.cmd.Wait()
 		b.cmd = nil
 	}
-	b.stdout = nil
+	b.lines = nil
 }
 
 func (b *darwinCUABackend) Close() error {
@@ -194,22 +251,12 @@ func (b *darwinCUABackend) Call(ctx context.Context, op string, params map[strin
 		}
 	}
 
-	type lineResult struct {
-		line []byte
-		err  error
-	}
-	ch := make(chan lineResult, 1)
-	go func(r *bufio.Reader) {
-		line, rErr := r.ReadBytes('\n')
-		ch <- lineResult{line: line, err: rErr}
-	}(b.stdout)
-
 	var line []byte
 	select {
 	case <-ctx.Done():
 		b.stopLocked()
 		return nil, ctx.Err()
-	case res := <-ch:
+	case res := <-b.lines:
 		if res.err != nil {
 			errMsg := strings.TrimSpace(b.stderr.String())
 			b.stopLocked()

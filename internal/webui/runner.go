@@ -53,6 +53,9 @@ type LaunchSpec struct {
 	// MCPServers are session-scoped MCP servers injected into Grok Build via ACP
 	// (such as gbx's built-in computer-use server when `gbx serve --computer-use` is enabled).
 	MCPServers []acp.McpServer
+	// DisableComputerUse propagates GBX_NO_COMPUTER_USE=1 to the child Grok Build
+	// process so any ~/.grok/config.toml gbx-computer-use server is also suppressed.
+	DisableComputerUse bool
 	// Attachments are files sent with the prompt.
 	Attachments []LaunchAttachment
 	// attachmentViews is what the stored user message shows of them.
@@ -158,6 +161,21 @@ func applyWorkspaceSandboxEnv(env []string, workspace, sandbox string) []string 
 	return append(out, "GROK_SANDBOX="+profile)
 }
 
+func applyComputerUseEnv(env []string, disable bool) []string {
+	if !disable {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(key, "GBX_NO_COMPUTER_USE") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, "GBX_NO_COMPUTER_USE=1")
+}
+
 // DefaultLauncher prepares Grok Build over ACP stdio with the conversation's
 // selected provider, model, effort and permission mode. It never writes
 // ~/.gbx/config.yaml.
@@ -189,7 +207,7 @@ func defaultLauncherWithPool(ctx context.Context, spec LaunchSpec, pool *runtime
 		}
 		args := buildArgs(spec)
 		cmd := process.Command(grokPath, args...)
-		cmd.Env = applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(groklaunch.NativeBrowserEnv(os.Environ(), mode)), spec.Workspace, sandbox)
+		cmd.Env = applyComputerUseEnv(applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(groklaunch.NativeBrowserEnv(os.Environ(), mode)), spec.Workspace, sandbox), spec.DisableComputerUse)
 		return cmd, func() {}, nil
 	}
 	p, ok := cfg.Providers[name]
@@ -251,7 +269,7 @@ func defaultLauncherWithPool(ctx context.Context, spec LaunchSpec, pool *runtime
 	}
 	args := buildArgs(spec)
 	cmd := launch.Command(args...)
-	cmd.Env = applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(cmd.Env), spec.Workspace, sandbox)
+	cmd.Env = applyComputerUseEnv(applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(cmd.Env), spec.Workspace, sandbox), spec.DisableComputerUse)
 	cleanup := launch.Close
 	if release != nil {
 		cleanup = func() {

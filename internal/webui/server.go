@@ -1205,15 +1205,16 @@ func (s *Server) sessionMCPServers() []acp.McpServer {
 func (s *Server) startMessageTurn(ctx context.Context, session *Session, text string, attachments []Attachment, now bool) (*TurnHandle, error) {
 	meta := session.Meta()
 	spec := LaunchSpec{
-		Provider:     meta.Provider,
-		Subscription: s.isSubscription(meta.Provider),
-		Model:        meta.Model,
-		Effort:       meta.Effort,
-		Workspace:    meta.Workspace,
-		Resume:       meta.AgentSessionID,
-		Sandbox:      sessionSandbox(meta),
-		MCPServers:   s.sessionMCPServers(),
-		Prompt:       text,
+		Provider:           meta.Provider,
+		Subscription:       s.isSubscription(meta.Provider),
+		Model:              meta.Model,
+		Effort:             meta.Effort,
+		Workspace:          meta.Workspace,
+		Resume:             meta.AgentSessionID,
+		Sandbox:            sessionSandbox(meta),
+		MCPServers:         s.sessionMCPServers(),
+		DisableComputerUse: !s.computerUse,
+		Prompt:             text,
 		// An empty mode follows the server default.
 		PermissionMode: firstNonEmpty(meta.PermissionMode, s.defaultPermissionMode()),
 	}

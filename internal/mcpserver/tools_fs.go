@@ -33,6 +33,9 @@ const (
 
 func (s *Server) registerTools() {
 	if s.cfg.ComputerUseOnly {
+		if s.cfg.ComputerUseDisabled {
+			return
+		}
 		s.registerCUATools()
 		s.registerBatchTool()
 		return
