@@ -249,6 +249,7 @@ func TestQoderRuntimeRefreshesCredentialDiscoversModelsAndTranslatesMessages(t *
 	var modelCatalog struct {
 		Data []struct {
 			ID                 string   `json:"id"`
+			Name               string   `json:"name"`
 			DisplayName        string   `json:"display_name"`
 			RateMultiplier     *float64 `json:"rate_multiplier"`
 			IsNew              bool     `json:"is_new"`
@@ -260,13 +261,28 @@ func TestQoderRuntimeRefreshesCredentialDiscoversModelsAndTranslatesMessages(t *
 		t.Fatal(err)
 	}
 	_ = modelsResponse.Body.Close()
-	if len(modelCatalog.Data) != 1 || modelCatalog.Data[0].ID != "qmodel" || modelCatalog.Data[0].DisplayName != "Qwen Plus" {
+	if len(modelCatalog.Data) != 1 || modelCatalog.Data[0].ID != "qmodel" || modelCatalog.Data[0].Name != "Qwen Plus" || modelCatalog.Data[0].DisplayName != "Qwen Plus" {
 		t.Fatalf("local model catalog = %#v", modelCatalog.Data)
+	}
+	singleReq, _ := http.NewRequest(http.MethodGet, runtime.Endpoint()+"/models/Qwen%20Plus", nil)
+	singleReq.Header.Set("x-api-key", runtime.APIKey())
+	singleResp, err := http.DefaultClient.Do(singleReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var singleEntry map[string]any
+	if err := json.NewDecoder(singleResp.Body).Decode(&singleEntry); err != nil {
+		_ = singleResp.Body.Close()
+		t.Fatal(err)
+	}
+	_ = singleResp.Body.Close()
+	if singleResp.StatusCode != http.StatusOK || singleEntry["id"] != "qmodel" || singleEntry["name"] != "Qwen Plus" {
+		t.Fatalf("GET /models/Qwen%%20Plus = %d %#v", singleResp.StatusCode, singleEntry)
 	}
 	if names := runtime.ModelDisplayNames(); names["qmodel"] != "Qwen Plus" {
 		t.Fatalf("runtime model display names = %#v", names)
 	}
-	if info := runtime.ModelDetails()["qmodel"]; info.ContextWindow != 1_000_000 || info.MaxOutputTokens != 32768 {
+	if info := runtime.ModelDetails()["qmodel"]; info.ContextWindow != 1_000_000 || info.MaxOutputTokens != 32768 || info.DisplayName != "Qwen Plus" {
 		t.Fatalf("model detail context = %+v", info)
 	}
 	if modelCatalog.Data[0].RateMultiplier == nil || *modelCatalog.Data[0].RateMultiplier != 0.5 || !modelCatalog.Data[0].IsNew || !modelCatalog.Data[0].PromotionAvailable {
@@ -408,6 +424,89 @@ func TestQoderSelectModelAcceptsDisplayAlias(t *testing.T) {
 	selected, ok := qoderSelectModel("DeepSeek-V4-Flash[1m]", catalog)
 	if !ok || selected.ID != "dfmodel" {
 		t.Fatalf("selected = %+v, ok=%t", selected, ok)
+	}
+}
+
+func TestQoderStartProviderLiveCatalogOverridesStaleModelLabels(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	authDir, err := ensureAuthDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentialPath := filepath.Join(authDir, "qoder-labels.json")
+	raw, _ := json.Marshal(map[string]any{
+		"type": ProviderQoder, "access_token": "valid-access", "refresh_token": "refresh",
+		"user_id": "user-1", "machine_id": "machine-1", "email": "qoder@example.com",
+		"expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+	})
+	if err := os.WriteFile(credentialPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/algo/api/v2/model/list" {
+			http.NotFound(writer, request)
+			return
+		}
+		_ = json.NewEncoder(writer).Encode(map[string]any{"chat": []any{
+			map[string]any{"key": "smodel", "enable": true, "display_name": "Sonus", "source": "system"},
+			map[string]any{"key": "qmodel_latest", "enable": true, "display_name": "Qwen4-Max", "source": "system"},
+			map[string]any{"key": "unlabeled", "enable": true, "source": "system"},
+		}})
+	}))
+	defer server.Close()
+
+	originalAPI, originalCenter := qoderAPIBaseURL, qoderCenterBaseURL
+	qoderAPIBaseURL, qoderCenterBaseURL = server.URL, server.URL
+	t.Cleanup(func() { qoderAPIBaseURL, qoderCenterBaseURL = originalAPI, originalCenter })
+
+	rt, err := StartProvider(context.Background(), StartOptions{
+		OAuthProvider:          ProviderQoder,
+		OAuthAccountCredential: filepath.Base(credentialPath),
+		ModelLabels: map[string]string{
+			"qmodel_latest": "Qwen3.5-Max",
+			"unlabeled":     "Fallback Label",
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProvider: %v", err)
+	}
+	defer rt.Stop()
+
+	names := rt.ModelDisplayNames()
+	if names["smodel"] != "Sonus" || names["qmodel_latest"] != "Qwen4-Max" || names["unlabeled"] != "Fallback Label" {
+		t.Fatalf("ModelDisplayNames = %#v", names)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, rt.Endpoint()+"/models", nil)
+	req.Header.Set("x-api-key", rt.APIKey())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		_ = resp.Body.Close()
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	got := make(map[string]string, len(payload.Data))
+	for _, entry := range payload.Data {
+		id, _ := entry["id"].(string)
+		name, _ := entry["name"].(string)
+		display, _ := entry["display_name"].(string)
+		if name != display {
+			t.Fatalf("entry %q name=%q display_name=%q", id, name, display)
+		}
+		got[id] = name
+	}
+	if got["smodel"] != "Sonus" || got["qmodel_latest"] != "Qwen4-Max" || got["unlabeled"] != "Fallback Label" {
+		t.Fatalf("/v1/models labels = %#v", got)
 	}
 }
 

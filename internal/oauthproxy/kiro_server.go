@@ -219,6 +219,7 @@ func (s *kiroService) handleModels(writer http.ResponseWriter, request *http.Req
 			displayName = model.ModelID
 		}
 		item := modelListEntry(model.ModelID)
+		item["name"] = displayName
 		item["display_name"] = displayName
 		if model.Description != "" {
 			item["description"] = model.Description

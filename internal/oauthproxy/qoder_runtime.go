@@ -175,7 +175,10 @@ func (service *qoderService) handleModels(writer http.ResponseWriter, request *h
 	data := make([]map[string]any, 0, len(service.models))
 	for _, model := range service.models {
 		item := modelListEntry(model.ID)
-		item["display_name"] = model.Name
+		if name := strings.TrimSpace(model.Name); name != "" {
+			item["name"] = name
+			item["display_name"] = name
+		}
 		if model.ContextWindow > 0 {
 			item["max_input_tokens"] = model.ContextWindow
 			item["context_window"] = model.ContextWindow
@@ -605,7 +608,7 @@ func qoderModelDetail(model qoderModel) (protocol.ModelInfo, bool) {
 		return protocol.ModelInfo{}, false
 	}
 	info := protocol.ModelInfo{
-		ID: model.ID, ContextWindow: model.ContextWindow, MaxOutputTokens: model.MaxTokens,
+		ID: model.ID, DisplayName: strings.TrimSpace(model.Name), ContextWindow: model.ContextWindow, MaxOutputTokens: model.MaxTokens,
 		ReasoningLevels: levels, DefaultReasoningLevel: defaultLevel, ReasoningKnown: true,
 	}
 	if model.Vision {

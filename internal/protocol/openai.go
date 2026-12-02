@@ -62,6 +62,7 @@ type ModelResponse struct {
 		} `json:"features"`
 		Id                           string           `json:"id"`
 		Name                         string           `json:"name"`
+		DisplayName                  string           `json:"display_name,omitempty"`
 		Object                       string           `json:"object"`
 		Status                       string           `json:"status,omitempty"`
 		Version                      string           `json:"version"`
@@ -198,9 +199,13 @@ func GetOpenAIModelInfosContext(ctx context.Context, baseURL, apiKey string) ([]
 			levels = append([]ReasoningLevel(nil), levels...)
 			SortReasoningLevels(levels)
 		}
+		displayName := strings.TrimSpace(m.DisplayName)
+		if displayName == "" {
+			displayName = strings.TrimSpace(m.Name)
+		}
 		models = append(models, ModelInfo{
 			ID:                    m.Id,
-			DisplayName:           strings.TrimSpace(m.Name),
+			DisplayName:           displayName,
 			ContextWindow:         window,
 			MaxOutputTokens:       maxOutput,
 			InputModalities:       modelInputModalities(m.InputModalities, m.SupportedInputTypes, m.Modalities.InputModalities, m.Modalities.Input),

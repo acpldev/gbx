@@ -27,9 +27,154 @@ func loopbackFrontMuxForContext(ctx context.Context, key string, models, respons
 	return loopbackFrontMuxWithCompact(ctx, key, models, responses, nil)
 }
 
+type fallbackModelLabelsKey struct{}
+
+func withFallbackModelLabels(ctx context.Context, labels map[string]string) context.Context {
+	if len(labels) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	copied := make(map[string]string, len(labels))
+	for k, v := range labels {
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if k != "" && v != "" {
+			copied[k] = v
+		}
+	}
+	if len(copied) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, fallbackModelLabelsKey{}, copied)
+}
+
+func fallbackModelLabelsFromContext(ctx context.Context) map[string]string {
+	if ctx == nil {
+		return nil
+	}
+	labels, _ := ctx.Value(fallbackModelLabelsKey{}).(map[string]string)
+	return labels
+}
+
+func lookupFallbackModelLabel(labels map[string]string, id string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return ""
+	}
+	if name := strings.TrimSpace(labels[trimmed]); name != "" {
+		return name
+	}
+	for k, v := range labels {
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if v != "" && strings.EqualFold(k, trimmed) {
+			return v
+		}
+	}
+	bare := strings.TrimSpace(stripContextModelSuffix(trimmed))
+	if bare != "" && bare != trimmed {
+		if name := strings.TrimSpace(labels[bare]); name != "" {
+			return name
+		}
+		for k, v := range labels {
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if v != "" && strings.EqualFold(k, bare) {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func withModelListFallbackLabels(next http.HandlerFunc, fallbackLabels map[string]string) http.HandlerFunc {
+	if len(fallbackLabels) == 0 {
+		return next
+	}
+	return func(writer http.ResponseWriter, request *http.Request) {
+		rec := &modelBufferWriter{}
+		next(rec, request)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if status != http.StatusOK {
+			for k, vals := range rec.header {
+				for _, v := range vals {
+					writer.Header().Add(k, v)
+				}
+			}
+			writer.WriteHeader(status)
+			_, _ = writer.Write(rec.body.Bytes())
+			return
+		}
+		var payload map[string]any
+		if decodeProtocolJSON(rec.body.Bytes(), &payload) != nil || payload == nil {
+			for k, vals := range rec.header {
+				for _, v := range vals {
+					writer.Header().Add(k, v)
+				}
+			}
+			writer.WriteHeader(status)
+			_, _ = writer.Write(rec.body.Bytes())
+			return
+		}
+		rawData, ok := payload["data"].([]any)
+		if !ok || len(rawData) == 0 {
+			for k, vals := range rec.header {
+				for _, v := range vals {
+					writer.Header().Add(k, v)
+				}
+			}
+			writer.WriteHeader(status)
+			_, _ = writer.Write(rec.body.Bytes())
+			return
+		}
+		entries := make([]map[string]any, 0, len(rawData))
+		changed := false
+		for _, raw := range rawData {
+			entry, isMap := raw.(map[string]any)
+			if !isMap {
+				continue
+			}
+			id := strings.TrimSpace(stringValue(entry["id"]))
+			name := strings.TrimSpace(stringValue(entry["name"]))
+			display := strings.TrimSpace(stringValue(entry["display_name"]))
+			if id != "" && (name == "" || name == id) && (display == "" || display == id) {
+				if fallback := lookupFallbackModelLabel(fallbackLabels, id); fallback != "" && fallback != id {
+					entry["name"] = fallback
+					entry["display_name"] = fallback
+					changed = true
+				}
+			}
+			entries = append(entries, entry)
+		}
+		if !changed {
+			for k, vals := range rec.header {
+				for _, v := range vals {
+					writer.Header().Add(k, v)
+				}
+			}
+			writer.WriteHeader(status)
+			_, _ = writer.Write(rec.body.Bytes())
+			return
+		}
+		finalizeModelListNames(entries)
+		payload["data"] = entries
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(status)
+		_ = json.NewEncoder(writer).Encode(payload)
+	}
+}
+
 func loopbackFrontMuxWithCompact(ctx context.Context, key string, models, responses, compact http.HandlerFunc) *http.ServeMux {
 	if compact == nil {
 		compact = localCompactionHandler(key, responses)
+	}
+	if fallbackLabels := fallbackModelLabelsFromContext(ctx); len(fallbackLabels) > 0 {
+		models = withModelListFallbackLabels(models, fallbackLabels)
 	}
 	statefulResponses := responses
 	statefulCompact := compact
@@ -116,7 +261,7 @@ func singleModelHandler(key string, listHandler http.HandlerFunc) http.HandlerFu
 			writeProxyError(writer, http.StatusBadGateway, "api_error", "invalid model catalog response")
 			return
 		}
-		var ciMatch, bareMatch map[string]any
+		var ciMatch, bareMatch, nameMatch map[string]any
 		reqBare := stripContextModelSuffix(requestedID)
 		for _, entry := range payload.Data {
 			id, _ := entry["id"].(string)
@@ -135,10 +280,21 @@ func singleModelHandler(key string, listHandler http.HandlerFunc) http.HandlerFu
 			if bareMatch == nil && reqBare != "" && strings.EqualFold(stripContextModelSuffix(id), reqBare) {
 				bareMatch = entry
 			}
+			if nameMatch == nil {
+				for _, field := range []string{"name", "display_name"} {
+					if label := strings.TrimSpace(stringValue(entry[field])); label != "" && strings.EqualFold(label, requestedID) {
+						nameMatch = entry
+						break
+					}
+				}
+			}
 		}
 		chosen := ciMatch
 		if chosen == nil {
 			chosen = bareMatch
+		}
+		if chosen == nil {
+			chosen = nameMatch
 		}
 		if chosen != nil {
 			writer.Header().Set("Content-Type", "application/json")
@@ -249,8 +405,11 @@ func serveModelListWithProvider(writer http.ResponseWriter, request *http.Reques
 		}
 		displayName := strings.TrimSpace(info.DisplayName)
 		if hasDetail {
-			if displayName != "" && !strings.EqualFold(displayName, model) {
-				entry["display_name"] = displayName
+			if displayName != "" {
+				entry["name"] = displayName
+				if displayName != model {
+					entry["display_name"] = displayName
+				}
 			}
 			if info.ContextWindow > 0 {
 				entry["context_window"] = info.ContextWindow
@@ -472,7 +631,60 @@ func lookupModelDetail(details map[string]protocol.ModelInfo, model string) (pro
 	return protocol.ModelInfo{}, false
 }
 
+// finalizeModelListNames ensures every /v1/models row carries both "name"
+// (read by Grok Build TUI/ACP) and "display_name" (read by GBX/Codex probes)
+// whenever a human-readable label is known, and disambiguates duplicate names
+// with " [id]" so pickers and name-based lookups never collide.
+func finalizeModelListNames(data []map[string]any) {
+	if len(data) == 0 {
+		return
+	}
+	counts := make(map[string]int, len(data))
+	effectiveNames := make([]string, len(data))
+	for i, entry := range data {
+		if entry == nil {
+			continue
+		}
+		id := strings.TrimSpace(stringValue(entry["id"]))
+		name := strings.TrimSpace(stringValue(entry["name"]))
+		display := strings.TrimSpace(stringValue(entry["display_name"]))
+		label := firstNonEmptyString(name, display)
+		if label != "" {
+			if name == "" {
+				entry["name"] = label
+			}
+			if display == "" && label != id {
+				entry["display_name"] = label
+			}
+		}
+		effective := firstNonEmptyString(label, id)
+		effectiveNames[i] = effective
+		if effective != "" {
+			counts[strings.ToLower(effective)]++
+		}
+	}
+	for i, entry := range data {
+		if entry == nil {
+			continue
+		}
+		id := strings.TrimSpace(stringValue(entry["id"]))
+		effective := effectiveNames[i]
+		if id == "" || effective == "" || counts[strings.ToLower(effective)] < 2 {
+			continue
+		}
+		if strings.EqualFold(effective, id) {
+			continue
+		}
+		disambiguated := effective + " [" + id + "]"
+		entry["name"] = disambiguated
+		if _, hasDisplay := entry["display_name"]; hasDisplay {
+			entry["display_name"] = disambiguated
+		}
+	}
+}
+
 func writeModelList(writer http.ResponseWriter, data []map[string]any) {
+	finalizeModelListNames(data)
 	writer.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(writer).Encode(map[string]any{"object": "list", "data": data})
 }

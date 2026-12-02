@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/grokbuildx/gbx/internal/oauthproxy"
+	"github.com/grokbuildx/gbx/internal/protocol"
 	"github.com/grokbuildx/gbx/internal/provider"
 	"github.com/klauspost/compress/zstd"
 )
@@ -180,6 +181,7 @@ func buildProviderCatalog(runtime *oauthproxy.Runtime, configured provider.Provi
 	p := configured
 	p.Type = provider.EffectiveType(p)
 	details, names := runtime.ModelDetails(), runtime.ModelDisplayNames()
+	names = mergeFallbackDisplayNames(names, details, p.ModelLabels)
 	rawModels := runtime.Models()
 	models := make([]string, 0, len(rawModels))
 	seenModels := make(map[string]bool, len(rawModels))
@@ -230,11 +232,37 @@ func buildProviderCatalog(runtime *oauthproxy.Runtime, configured provider.Provi
 	return catalogModels, routes, nil
 }
 
+func mergeFallbackDisplayNames(names map[string]string, details map[string]protocol.ModelInfo, fallback map[string]string) map[string]string {
+	if len(fallback) == 0 {
+		return names
+	}
+	out := make(map[string]string, len(names)+len(fallback))
+	for k, v := range names {
+		out[k] = v
+	}
+	for rawID, rawLabel := range fallback {
+		id, label := strings.TrimSpace(rawID), strings.TrimSpace(rawLabel)
+		if id == "" || label == "" || label == id {
+			continue
+		}
+		if existing := strings.TrimSpace(lookupModelDisplayName(out, id)); existing != "" && existing != id {
+			continue
+		}
+		if _, info, ok := lookupModelInfo(details, id); ok {
+			if existing := strings.TrimSpace(info.DisplayName); existing != "" && existing != id {
+				continue
+			}
+		}
+		out[id] = label
+	}
+	return out
+}
+
 func promoteDefaultCatalogModel(models []Model, routes map[string]Route, names map[string]string, def string) {
 	for i := range models {
 		slug, _ := models[i]["slug"].(string)
 		modelID := routes[slug].Model
-		if strings.EqualFold(provider.StripContextSuffix(modelID), def) || strings.EqualFold(strings.TrimSpace(names[modelID]), def) {
+		if strings.EqualFold(provider.StripContextSuffix(modelID), def) || strings.EqualFold(strings.TrimSpace(lookupModelDisplayName(names, modelID)), def) {
 			if i > 0 {
 				chosen := models[i]
 				copy(models[1:i+1], models[:i])

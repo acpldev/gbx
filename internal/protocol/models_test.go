@@ -463,3 +463,32 @@ func TestVerifyOpenAIGatewayModelContext(t *testing.T) {
 		}
 	})
 }
+
+func TestGetOpenAIModelInfosExtractsDisplayNames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[` +
+			`{"id":"smodel","name":"Sonus Name","display_name":"Sonus"},` +
+			`{"id":"cmodel","name":"Cantus"},` +
+			`{"id":"plain"}` +
+			`]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	infos, err := protocol.GetOpenAIModelInfosContext(context.Background(), server.URL+"/v1", "sk-test")
+	if err != nil {
+		t.Fatalf("GetOpenAIModelInfosContext: %v", err)
+	}
+	if len(infos) != 3 {
+		t.Fatalf("infos = %+v", infos)
+	}
+	if infos[0].ID != "smodel" || infos[0].DisplayName != "Sonus" {
+		t.Fatalf("infos[0] = %+v, want DisplayName=Sonus", infos[0])
+	}
+	if infos[1].ID != "cmodel" || infos[1].DisplayName != "Cantus" {
+		t.Fatalf("infos[1] = %+v, want DisplayName=Cantus", infos[1])
+	}
+	if infos[2].ID != "plain" || infos[2].DisplayName != "" {
+		t.Fatalf("infos[2] = %+v, want empty DisplayName", infos[2])
+	}
+}

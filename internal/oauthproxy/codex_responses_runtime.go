@@ -183,8 +183,12 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 	// mappings do not limit the choices shown by gbx map and gbx set.
 	effectiveModelSpec := strings.Join(append([]string{modelSpec}, models...), ",")
 	details := make(map[string]protocol.ModelInfo, len(modelInfos))
+	modelNames := make(map[string]string, len(modelInfos))
 	for _, info := range modelInfos {
 		details[strings.ToLower(info.ID)] = info
+		if name := strings.TrimSpace(info.DisplayName); name != "" {
+			modelNames[info.ID] = name
+		}
 	}
 	runtime, err := startCodexResponsesRuntimeWithService(parent, codexOAuthBaseURL, effectiveModelSpec, authorizer,
 		func(apiKey, endpoint string, routes []runtimeModelRoute, auth codexResponsesAuthorizer, usage *UsageTracker) *codexResponsesService {
@@ -198,6 +202,9 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 		return nil, err
 	}
 	runtime.listAuths = authorizer.listAuths
+	if len(modelNames) > 0 {
+		runtime.modelNames = modelNames
+	}
 	runtime.modelDetails = details
 	runtime.catalogFallback = catalogFallback
 	LogInfof("runtime start oauth provider=gpt backend=codex protocol=codex_responses port=%s credential_file=%s model_count=%d",

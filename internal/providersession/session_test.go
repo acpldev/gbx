@@ -2,6 +2,7 @@ package providersession
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -128,5 +129,72 @@ func TestPrepareAutoClawReportsMissingCredential(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "gbx oauth autoclaw") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestPreparePropagatesConfiguredAndDiscoveredModelLabels(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[` +
+			`{"id":"smodel","name":"Upstream Sonus"},` +
+			`{"id":"cmodel","display_name":"Cantus"}` +
+			`]}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	original := provider.Provider{
+		Name:        "gateway",
+		Type:        "openai",
+		Endpoint:    upstream.URL + "/v1",
+		APIKey:      "upstream-key",
+		ModelLabels: map[string]string{"smodel": "Custom Sonus"},
+	}
+
+	session, err := Prepare(context.Background(), original)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	t.Cleanup(session.Close)
+
+	if len(original.ModelLabels) != 1 || original.ModelLabels["smodel"] != "Custom Sonus" {
+		t.Fatalf("Prepare mutated caller ModelLabels: %#v", original.ModelLabels)
+	}
+	if session.Provider.ModelLabels["smodel"] != "Custom Sonus" || session.Provider.ModelLabels["cmodel"] != "Cantus" {
+		t.Fatalf("session.Provider.ModelLabels = %#v", session.Provider.ModelLabels)
+	}
+	if names := session.Runtime.ModelDisplayNames(); names["smodel"] != "Custom Sonus" || names["cmodel"] != "Cantus" {
+		t.Fatalf("runtime.ModelDisplayNames = %#v", names)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, session.Provider.Endpoint+"/models", nil)
+	req.Header.Set("Authorization", "Bearer "+session.Provider.APIKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /models: %v", err)
+	}
+	var catalog struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&catalog); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode /models: %v", err)
+	}
+	_ = resp.Body.Close()
+	got := make(map[string]string, len(catalog.Data))
+	for _, entry := range catalog.Data {
+		id, _ := entry["id"].(string)
+		name, _ := entry["name"].(string)
+		if entry["display_name"] != name {
+			t.Fatalf("entry %q name=%q display_name=%v", id, name, entry["display_name"])
+		}
+		got[id] = name
+	}
+	if got["smodel"] != "Custom Sonus" || got["cmodel"] != "Cantus" {
+		t.Fatalf("loopback /models labels = %#v", got)
 	}
 }

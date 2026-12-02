@@ -149,6 +149,11 @@ type StartOptions struct {
 	// loopback /v1/models and request-side effort clamping when upstream
 	// metadata does not declare per-model reasoning tiers.
 	ModelsDevProvider string
+	// ModelLabels supplies persisted or user-configured display names keyed by
+	// model ID. Live upstream catalog names take precedence; labels here act as
+	// global fallbacks for loopback /v1/models ("name" / "display_name") and
+	// Runtime.ModelDisplayNames().
+	ModelLabels map[string]string
 	// DisableHistoryCache bypasses the loopback previous_response_id history
 	// cache when an outer gateway (such as codex.Gateway) already owns history.
 	DisableHistoryCache bool
@@ -169,6 +174,9 @@ func StartProvider(parent context.Context, options StartOptions) (*Runtime, erro
 	if options.DisableHistoryCache {
 		parent = withDisableHistoryCache(parent)
 	}
+	if len(options.ModelLabels) > 0 {
+		parent = withFallbackModelLabels(parent, options.ModelLabels)
+	}
 	runtime, err := startProvider(parent, options)
 	if err != nil {
 		// Successful starts are logged by each start function; failures were only
@@ -180,8 +188,51 @@ func StartProvider(parent context.Context, options StartOptions) (*Runtime, erro
 		releaseLog()
 		return nil, err
 	}
+	mergeRuntimeFallbackModelLabels(runtime, options.ModelLabels)
 	runtime.releaseLog = releaseLog
 	return runtime, nil
+}
+
+func mergeRuntimeFallbackModelLabels(rt *Runtime, fallback map[string]string) {
+	if rt == nil || len(fallback) == 0 {
+		return
+	}
+	hasLiveName := func(id string) bool {
+		if len(rt.modelNames) > 0 {
+			if name := lookupFallbackModelLabel(rt.modelNames, id); name != "" && name != id {
+				return true
+			}
+		}
+		if info, ok := lookupModelDetail(rt.modelDetails, id); ok {
+			if name := strings.TrimSpace(info.DisplayName); name != "" && name != id {
+				return true
+			}
+		}
+		return false
+	}
+	ensureNames := func() {
+		if rt.modelNames == nil {
+			rt.modelNames = make(map[string]string, len(fallback))
+		}
+	}
+	for _, model := range rt.models {
+		id := strings.TrimSpace(model)
+		if id == "" || hasLiveName(id) {
+			continue
+		}
+		if label := lookupFallbackModelLabel(fallback, id); label != "" && label != id {
+			ensureNames()
+			rt.modelNames[id] = label
+		}
+	}
+	for rawID, rawLabel := range fallback {
+		id, label := strings.TrimSpace(rawID), strings.TrimSpace(rawLabel)
+		if id == "" || label == "" || label == id || hasLiveName(id) {
+			continue
+		}
+		ensureNames()
+		rt.modelNames[id] = label
+	}
 }
 
 func startProvider(parent context.Context, options StartOptions) (*Runtime, error) {

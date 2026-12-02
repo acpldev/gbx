@@ -575,3 +575,63 @@ func TestGatewayXaiRouteStripsOutputEncryptedContentAndCodexFields(t *testing.T)
 		t.Fatalf("expected 2 direct upstream calls without retries, got %d", calls.Load())
 	}
 }
+
+func TestGatewayAppliesFallbackModelLabelsAndPreservesLiveNames(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	p := provider.Provider{
+		Name:         "custom-gw",
+		Type:         "openai",
+		Endpoint:     "http://127.0.0.1:1/v1",
+		APIKey:       "fake-key",
+		Model:        "auto,smodel",
+		DefaultModel: "Sonus",
+		ModelLabels: map[string]string{
+			"auto":   "Auto",
+			"smodel": "Sonus",
+		},
+	}
+	runtime, err := oauthproxy.StartProvider(context.Background(), oauthproxy.StartOptions{
+		Protocol:            oauthproxy.ProtocolOpenAIChat,
+		Endpoint:            p.Endpoint,
+		APIKey:              p.APIKey,
+		ModelSpec:           p.Model,
+		DisableHistoryCache: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.Stop)
+
+	catalogModels, routes, err := buildProviderCatalog(runtime, p)
+	if err != nil {
+		t.Fatalf("buildProviderCatalog: %v", err)
+	}
+	if len(catalogModels) != 2 {
+		t.Fatalf("catalogModels = %#v", catalogModels)
+	}
+	// DefaultModel="Sonus" should match the configured label and promote smodel to index 0.
+	firstSlug, _ := catalogModels[0]["slug"].(string)
+	if routes[firstSlug].Model != "smodel" || catalogModels[0]["display_name"] != "Sonus" {
+		t.Fatalf("first catalog model = slug:%q route:%+v display:%v", firstSlug, routes[firstSlug], catalogModels[0]["display_name"])
+	}
+	secondSlug, _ := catalogModels[1]["slug"].(string)
+	if routes[secondSlug].Model != "auto" || catalogModels[1]["display_name"] != "Auto" {
+		t.Fatalf("second catalog model = slug:%q route:%+v display:%v", secondSlug, routes[secondSlug], catalogModels[1]["display_name"])
+	}
+
+	merged := mergeFallbackDisplayNames(
+		map[string]string{"qmodel_latest": "Qwen4-Max"},
+		map[string]protocol.ModelInfo{"smodel": {ID: "smodel", DisplayName: "Live Sonus"}},
+		map[string]string{
+			"qmodel_latest": "Stale Qwen",
+			"smodel":        "Stale Sonus",
+			"cmodel":        "Fallback Cantus",
+		},
+	)
+	if merged["qmodel_latest"] != "Qwen4-Max" || merged["cmodel"] != "Fallback Cantus" {
+		t.Fatalf("mergeFallbackDisplayNames = %#v", merged)
+	}
+	if _, overridden := merged["smodel"]; overridden {
+		t.Fatalf("mergeFallbackDisplayNames overrode live detail DisplayName: %#v", merged)
+	}
+}

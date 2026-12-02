@@ -53,11 +53,27 @@ func PrepareWithOptions(ctx context.Context, configured provider.Provider, optio
 	// The provider has not declared its own model pool: discover it from the
 	// gateway's OpenAI-shaped model list before the runtime starts.
 	if resolved.OAuthProvider == "" && strings.TrimSpace(resolved.Model) == "" {
-		models, err := protocol.GetOpenAIModelsContext(ctx, resolved.Endpoint, resolved.APIKey)
+		infos, err := protocol.GetOpenAIModelInfosContext(ctx, resolved.Endpoint, resolved.APIKey)
 		if err != nil {
 			return nil, fmt.Errorf("discover OpenAI models before starting the provider runtime: %w", err)
 		}
-		resolved.Model = models
+		models := make([]string, 0, len(infos))
+		for _, info := range infos {
+			id := strings.TrimSpace(info.ID)
+			if id == "" {
+				continue
+			}
+			models = append(models, id)
+			if label := strings.TrimSpace(info.DisplayName); label != "" && label != id {
+				if resolved.ModelLabels == nil {
+					resolved.ModelLabels = make(map[string]string)
+				}
+				if !hasModelLabelKey(resolved.ModelLabels, id) {
+					resolved.ModelLabels[id] = label
+				}
+			}
+		}
+		resolved.Model = strings.Join(models, ",")
 	}
 
 	runtime, err := oauthproxy.StartProvider(ctx, oauthproxy.StartOptions{
@@ -70,6 +86,7 @@ func PrepareWithOptions(ctx context.Context, configured provider.Provider, optio
 		ModelProtocols:         resolved.ModelProtocols,
 		ModelEndpoints:         resolved.ModelEndpoints,
 		ModelsDevProvider:      oauthproxy.ModelsDevProviderID(resolved),
+		ModelLabels:            resolved.ModelLabels,
 		DisableHistoryCache:    options.DisableHistoryCache,
 	})
 	if err != nil {
@@ -87,7 +104,48 @@ func PrepareWithOptions(ctx context.Context, configured provider.Provider, optio
 			resolved.Model = strings.Join(runtimeModels, ",")
 		}
 	}
+	if runtimeNames := runtime.ModelDisplayNames(); len(runtimeNames) > 0 {
+		if resolved.ModelLabels == nil {
+			resolved.ModelLabels = make(map[string]string, len(runtimeNames))
+		}
+		authoritative := strings.TrimSpace(resolved.OAuthProvider) != "" && !runtime.ModelCatalogIsFallback()
+		for rawID, rawName := range runtimeNames {
+			id, name := strings.TrimSpace(rawID), strings.TrimSpace(rawName)
+			if id == "" || name == "" || name == id {
+				continue
+			}
+			if authoritative {
+				setModelLabelCI(resolved.ModelLabels, id, name)
+			} else if !hasModelLabelKey(resolved.ModelLabels, id) {
+				resolved.ModelLabels[id] = name
+			}
+		}
+	}
 	return &Session{Provider: resolved, Runtime: runtime}, nil
+}
+
+func setModelLabelCI(labels map[string]string, id, name string) {
+	for k := range labels {
+		if k != id && strings.EqualFold(strings.TrimSpace(k), id) {
+			delete(labels, k)
+		}
+	}
+	labels[id] = name
+}
+
+func hasModelLabelKey(labels map[string]string, id string) bool {
+	if len(labels) == 0 {
+		return false
+	}
+	if strings.TrimSpace(labels[id]) != "" {
+		return true
+	}
+	for k, v := range labels {
+		if strings.TrimSpace(v) != "" && strings.EqualFold(strings.TrimSpace(k), id) {
+			return true
+		}
+	}
+	return false
 }
 
 func upstreamProtocol(p provider.Provider) oauthproxy.UpstreamProtocol {

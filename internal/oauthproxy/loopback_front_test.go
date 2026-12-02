@@ -1,11 +1,14 @@
 package oauthproxy
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/grokbuildx/gbx/internal/protocol"
 )
 
 func TestLoopbackAuthorized(t *testing.T) {
@@ -100,5 +103,167 @@ func TestLoopbackFrontsServeTheSameShape(t *testing.T) {
 		if health.Code != http.StatusOK {
 			t.Fatalf("%s: /healthz = %d", name, health.Code)
 		}
+	}
+}
+
+func TestServeModelListEmitsNameAndDisambiguatesDuplicates(t *testing.T) {
+	details := map[string]protocol.ModelInfo{
+		"auto":   {ID: "auto", DisplayName: "Auto"},
+		"smodel": {ID: "smodel", DisplayName: "Sonus"},
+		"rev-1":  {ID: "rev-1", DisplayName: "Hy4 preview"},
+		"rev-2":  {ID: "rev-2", DisplayName: "Hy4 preview"},
+	}
+	mux := loopbackFrontMux("key", func(w http.ResponseWriter, r *http.Request) {
+		serveModelListWithDetails(w, r, "key", []string{"auto", "smodel", "rev-1", "rev-2"}, details)
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("x-api-key", "key")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models = %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /v1/models: %v", err)
+	}
+	want := map[string]string{
+		"auto":   "Auto",
+		"smodel": "Sonus",
+		"rev-1":  "Hy4 preview [rev-1]",
+		"rev-2":  "Hy4 preview [rev-2]",
+	}
+	if len(payload.Data) != len(want) {
+		t.Fatalf("entries = %#v", payload.Data)
+	}
+	for _, entry := range payload.Data {
+		id, _ := entry["id"].(string)
+		wantLabel := want[id]
+		if entry["name"] != wantLabel || entry["display_name"] != wantLabel {
+			t.Fatalf("entry %q = name:%v display_name:%v, want %q", id, entry["name"], entry["display_name"], wantLabel)
+		}
+	}
+
+	singleReq := httptest.NewRequest(http.MethodGet, "/v1/models/sonus", nil)
+	singleReq.Header.Set("x-api-key", "key")
+	singleRec := httptest.NewRecorder()
+	mux.ServeHTTP(singleRec, singleReq)
+	if singleRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models/sonus = %d: %s", singleRec.Code, singleRec.Body.String())
+	}
+	var single map[string]any
+	if err := json.Unmarshal(singleRec.Body.Bytes(), &single); err != nil {
+		t.Fatalf("decode single model: %v", err)
+	}
+	if single["id"] != "smodel" || single["name"] != "Sonus" {
+		t.Fatalf("single model = %#v", single)
+	}
+}
+
+func TestStartProviderAppliesFallbackModelLabels(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	rt, err := StartProvider(context.Background(), StartOptions{
+		Protocol:  ProtocolOpenAIChat,
+		Endpoint:  "http://127.0.0.1:1/v1",
+		APIKey:    "upstream-key",
+		ModelSpec: "auto,smodel",
+		ModelLabels: map[string]string{
+			"auto":   "Auto",
+			"smodel": "Sonus",
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProvider: %v", err)
+	}
+	defer rt.Stop()
+
+	names := rt.ModelDisplayNames()
+	if names["auto"] != "Auto" || names["smodel"] != "Sonus" {
+		t.Fatalf("ModelDisplayNames = %#v", names)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, rt.Endpoint()+"/models", nil)
+	req.Header.Set("Authorization", "Bearer "+rt.APIKey())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /models: %v", err)
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode /models: %v", err)
+	}
+	_ = resp.Body.Close()
+	got := make(map[string]string, len(payload.Data))
+	for _, entry := range payload.Data {
+		id, _ := entry["id"].(string)
+		name, _ := entry["name"].(string)
+		display, _ := entry["display_name"].(string)
+		if name != display {
+			t.Fatalf("entry %q name=%q display_name=%q mismatch", id, name, display)
+		}
+		got[id] = name
+	}
+	if got["auto"] != "Auto" || got["smodel"] != "Sonus" {
+		t.Fatalf("/models labels = %#v", got)
+	}
+
+	singleReq, _ := http.NewRequest(http.MethodGet, rt.Endpoint()+"/models/Sonus", nil)
+	singleReq.Header.Set("Authorization", "Bearer "+rt.APIKey())
+	singleResp, err := http.DefaultClient.Do(singleReq)
+	if err != nil {
+		t.Fatalf("GET /models/Sonus: %v", err)
+	}
+	var single map[string]any
+	if err := json.NewDecoder(singleResp.Body).Decode(&single); err != nil {
+		_ = singleResp.Body.Close()
+		t.Fatalf("decode /models/Sonus: %v", err)
+	}
+	_ = singleResp.Body.Close()
+	if singleResp.StatusCode != http.StatusOK || single["id"] != "smodel" || single["name"] != "Sonus" {
+		t.Fatalf("GET /models/Sonus = %d %#v", singleResp.StatusCode, single)
+	}
+}
+
+func TestWithModelListFallbackLabelsPrefersLiveNames(t *testing.T) {
+	base := func(w http.ResponseWriter, r *http.Request) {
+		serveModelListWithDetails(w, r, "key", []string{"qmodel_latest", "plain_model"}, map[string]protocol.ModelInfo{
+			"qmodel_latest": {ID: "qmodel_latest", DisplayName: "Qwen4-Max"},
+		})
+	}
+	ctx := withFallbackModelLabels(context.Background(), map[string]string{
+		"qmodel_latest": "Qwen3.5-Max",
+		"plain_model":   "Plain Display",
+	})
+	mux := loopbackFrontMuxForContext(ctx, "key", base, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("x-api-key", "key")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models = %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /v1/models: %v", err)
+	}
+	got := make(map[string]string, len(payload.Data))
+	for _, entry := range payload.Data {
+		id, _ := entry["id"].(string)
+		got[id], _ = entry["name"].(string)
+	}
+	if got["qmodel_latest"] != "Qwen4-Max" || got["plain_model"] != "Plain Display" {
+		t.Fatalf("fallback labels did not preserve live priority: %#v", got)
 	}
 }
