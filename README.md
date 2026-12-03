@@ -2,6 +2,13 @@
 
 **[中文](#中文) · [English](#english)**
 
+> [!IMPORTANT]
+> **Unofficial Third-Party Launcher / 非官方第三方启动器**
+>
+> `gbx` is an independent, unofficial open-source launcher and local provider proxy. It is **not** affiliated with, endorsed by, sponsored by, or an official distribution channel of X.AI LLC (xAI), OpenAI, or any other third-party provider. "Grok" and "Grok Build" are trademarks or product names of X.AI LLC, and all other third-party names belong to their respective owners; they are mentioned solely to describe compatibility.
+>
+> `gbx` 是独立的非官方开源启动器与本地协议代理，与 X.AI LLC（xAI）、OpenAI 或其他任何第三方服务商均**无隶属、授权或背书关系**，亦**非**任何官方分发渠道。文中提及的 “Grok”、“Grok Build”、“Codex” 等均为各自权利人的商标或产品名称，仅用于说明兼容性。
+
 ---
 
 ## 中文
