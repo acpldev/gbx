@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/codexidentity"
-	"github.com/grokbuildx/gbx/internal/fsutil"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/codexidentity"
+	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/protocol"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )

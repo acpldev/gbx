@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/provider"
 	tui "github.com/grindlemire/go-tui"
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/provider"
 )
 
 // statusSpinners is the frame cycle every in-flight status line shares, so the

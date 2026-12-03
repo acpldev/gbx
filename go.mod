@@ -1,4 +1,4 @@
-module github.com/grokbuildx/gbx
+module github.com/acpldev/gbx
 
 go 1.26.0
 

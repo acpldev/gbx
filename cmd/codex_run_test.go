@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/codex"
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/proxymanager"
+	"github.com/acpldev/gbx/internal/codex"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/proxymanager"
 )
 
 type mockCodexDesktop struct {

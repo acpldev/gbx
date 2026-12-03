@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/acpldev/gbx/internal/modelrouting"
 	"github.com/google/uuid"
-	"github.com/grokbuildx/gbx/internal/modelrouting"
 )
 
 type qoderModel struct {

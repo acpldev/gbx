@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 // TestModelsDevPickKeepsTheNameTheUserGave pins `gbx set oc`: picking a

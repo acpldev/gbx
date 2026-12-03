@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func TestRunBypassToggleAndShow(t *testing.T) {

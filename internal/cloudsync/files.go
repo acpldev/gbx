@@ -14,8 +14,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/fsutil"
-	"github.com/grokbuildx/gbx/internal/paths"
+	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/paths"
 )
 
 var ErrNoLocalData = errors.New("no gbx configuration or OAuth credentials found to sync")

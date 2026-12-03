@@ -22,9 +22,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/paths"
 	"github.com/google/uuid"
-	"github.com/grokbuildx/gbx/internal/fsutil"
-	"github.com/grokbuildx/gbx/internal/paths"
 )
 
 // Usage is token, cost and time accounting, for one turn or a whole

@@ -1,10 +1,10 @@
-// Package grokbundle manages the open-source Grok Build that a gbx release
-// pins. Releases build Grok Build from the xai-org/grok-build commit in
+// Package grokbundle manages the open-source upstream agent runtime that a gbx
+// release pins. Releases build it from the xai-org/grok-build commit in
 // third_party/grok-build/REVISION, publish it once per commit as the GitHub
-// release grok-build-<commit>, and stamp the commit and each platform's
+// release gbx-runtime-<commit>, and stamp the commit and each platform's
 // archive digest into gbx with -ldflags. gbx downloads the archive on first
 // use, so upgrades that keep the same commit download nothing.
-// Development builds pin nothing and use a system Grok Build.
+// Development builds pin nothing and use a system binary.
 package grokbundle
 
 import (
@@ -23,7 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/fsutil"
 )
 
 // Set with -ldflags -X by scripts/build-release.sh.
@@ -32,7 +32,7 @@ var (
 	Version = ""
 	// Revision is the full xai-org/grok-build commit gbx pins.
 	Revision = ""
-	// SHA256 is the digest of this platform's grok-<platform>.gz archive.
+	// SHA256 is the digest of this platform's gbx-runtime-<platform>.gz archive.
 	SHA256 = ""
 )
 
@@ -42,7 +42,7 @@ const SourceRepository = "https://github.com/xai-org/grok-build"
 // DownloadEnv overrides the release download base, for mirrors and tests.
 const DownloadEnv = "GBX_GROK_DOWNLOAD_URL"
 
-const defaultDownloadBase = "https://github.com/grokbuildx/gbx/releases/download"
+const defaultDownloadBase = "https://github.com/acpldev/gbx/releases/download"
 
 // maxBinaryBytes caps the unpacked size of a download.
 var maxBinaryBytes int64 = 512 << 20
@@ -76,7 +76,7 @@ func ShortRevision() string {
 }
 
 // ReleaseTag names the GitHub release that hosts this commit's binaries.
-func ReleaseTag() string { return "grok-build-" + ShortRevision() }
+func ReleaseTag() string { return "gbx-runtime-" + ShortRevision() }
 
 // platform is the release asset suffix, matching the gbx assets.
 func platform() string {
@@ -87,8 +87,8 @@ func platform() string {
 	return ""
 }
 
-// AssetName is this platform's archive in the Grok Build release.
-func AssetName() string { return "grok-" + platform() + ".gz" }
+// AssetName is this platform's archive in the pinned runtime release.
+func AssetName() string { return "gbx-runtime-" + platform() + ".gz" }
 
 // Describe is the one-line summary printed by gbx version and doctor.
 func Describe() string {

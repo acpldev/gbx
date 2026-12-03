@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/modelrouting"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/protocol"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/modelrouting"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/provider"
 	"github.com/spf13/cobra"
 )
 

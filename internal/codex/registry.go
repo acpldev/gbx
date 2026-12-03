@@ -11,9 +11,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 // RuntimeBinding gives each provider an explicit account/runtime owner. The

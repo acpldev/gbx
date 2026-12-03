@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/protocol"
 	"github.com/google/uuid"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/protocol"
 )
 
 const (

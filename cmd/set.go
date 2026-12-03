@@ -13,13 +13,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/config"
 	// 🔥 引入 gbx 统一的国际化组件
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/modelrouting"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/protocol"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/modelrouting"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/provider"
 	"github.com/spf13/cobra"
 
 	// 统一使用指定的私有域 v2 包

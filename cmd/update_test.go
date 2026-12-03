@@ -3,7 +3,7 @@ package cmd
 import (
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/selfupdate"
+	"github.com/acpldev/gbx/internal/selfupdate"
 )
 
 func TestReleaseAssetName(t *testing.T) {
@@ -25,10 +25,10 @@ func TestReleaseAssetName(t *testing.T) {
 }
 
 func TestReleaseDownloadURL(t *testing.T) {
-	if got := selfupdate.ReleaseDownloadURL("v1.5.6", "gbx-darwin-arm64"); got != "https://github.com/grokbuildx/gbx/releases/download/v1.5.6/gbx-darwin-arm64" {
+	if got := selfupdate.ReleaseDownloadURL("v1.5.6", "gbx-darwin-arm64"); got != "https://github.com/acpldev/gbx/releases/download/v1.5.6/gbx-darwin-arm64" {
 		t.Errorf("versioned URL = %q", got)
 	}
-	if got := selfupdate.ReleaseDownloadURL("unknown", "gbx-linux-amd64"); got != "https://github.com/grokbuildx/gbx/releases/latest/download/gbx-linux-amd64" {
+	if got := selfupdate.ReleaseDownloadURL("unknown", "gbx-linux-amd64"); got != "https://github.com/acpldev/gbx/releases/latest/download/gbx-linux-amd64" {
 		t.Errorf("latest URL = %q", got)
 	}
 }

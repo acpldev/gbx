@@ -4,8 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/protocol"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func TestBatch4CodexCatalogCapabilitiesContextAndMixedNativeScope(t *testing.T) {

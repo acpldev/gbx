@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/fsutil"
-	"github.com/grokbuildx/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/process"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/pelletier/go-toml/v2/unstable"
 )

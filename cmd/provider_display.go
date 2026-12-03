@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func providerAuthLabel(p provider.Provider) string {

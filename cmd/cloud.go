@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/acpldev/gbx/internal/cloudsync"
 	"github.com/charmbracelet/x/term"
-	"github.com/grokbuildx/gbx/internal/cloudsync"
 	"github.com/spf13/cobra"
 )
 

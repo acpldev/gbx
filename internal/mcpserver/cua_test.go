@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/mcpserver"
+	"github.com/acpldev/gbx/internal/mcpserver"
 )
 
 type fakeCUABackend struct {

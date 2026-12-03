@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/modelrouting"
-	"github.com/grokbuildx/gbx/internal/protocol"
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/runtimelog"
+	"github.com/acpldev/gbx/internal/modelrouting"
+	"github.com/acpldev/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/runtimelog"
 )
 
 const (

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/codexidentity"
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/codexidentity"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 func TestGetOpenAIModelsContextAppendsModelsToRootEndpoint(t *testing.T) {

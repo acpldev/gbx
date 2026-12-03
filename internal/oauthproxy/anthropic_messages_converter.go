@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 // Anthropic Messages upstream for mixed models.dev gateways. Grok Build and

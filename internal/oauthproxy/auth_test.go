@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/codexidentity"
+	"github.com/acpldev/gbx/internal/codexidentity"
 )
 
 func writeTestJSON(writer http.ResponseWriter, value any) {

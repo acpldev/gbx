@@ -9,8 +9,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/codexidentity"
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/codexidentity"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 func discoverCodexModels(ctx context.Context, endpoint string, authorizer *codexOAuthAuthorizer) ([]string, error) {

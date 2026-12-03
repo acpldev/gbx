@@ -5,8 +5,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/modelsdev"
 )
 
 // TestMain keeps the whole package away from the developer's real ~/.gbx and

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/codexidentity"
+	"github.com/acpldev/gbx/internal/codexidentity"
 )
 
 // ModelInfo is one entry from an OpenAI-compatible /models response.

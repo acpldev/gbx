@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/webui"
+	"github.com/acpldev/gbx/internal/webui"
 )
 
 func TestServeStartStatusStopLifecycle(t *testing.T) {

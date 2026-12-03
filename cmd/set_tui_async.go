@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 // keyVerifyAsync sends one minimal, authenticated inference request for the

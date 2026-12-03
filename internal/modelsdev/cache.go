@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/fsutil"
-	"github.com/grokbuildx/gbx/internal/paths"
+	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/paths"
 )
 
 // Snapshot is a validated catalog fetched during configuration. Offline means

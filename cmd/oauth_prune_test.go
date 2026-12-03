@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func seedCredentials(t *testing.T, files ...string) string {

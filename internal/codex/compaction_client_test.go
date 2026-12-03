@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/process"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 // Exercise remote compaction with the real client's streaming decoder and

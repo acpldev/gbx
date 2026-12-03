@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/codex"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/codex"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func TestCatalogCapabilityPolicyAndJournalCompatibility(t *testing.T) {

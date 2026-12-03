@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 // handleOAuthRuntimeDone folds the background start into the page. A failure is

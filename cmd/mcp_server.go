@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/mcpserver"
-	"github.com/grokbuildx/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/mcpserver"
+	"github.com/acpldev/gbx/internal/process"
 	"github.com/spf13/cobra"
 )
 

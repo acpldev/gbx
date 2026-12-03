@@ -38,7 +38,7 @@ func pin(t *testing.T, home, revision string, archive []byte) *atomic.Int32 {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		if r.URL.Path != "/grok-build-"+revision[:12]+"/grok-linux-amd64.gz" {
+		if r.URL.Path != "/gbx-runtime-"+revision[:12]+"/gbx-runtime-linux-amd64.gz" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}

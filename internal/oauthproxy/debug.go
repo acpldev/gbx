@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/runtimelog"
+	"github.com/acpldev/gbx/internal/runtimelog"
 )
 
 const defaultLogName = runtimelog.DefaultLogName

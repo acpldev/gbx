@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/modelsdev"
 	tui "github.com/grindlemire/go-tui"
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
 )
 
 func assertFrameFits(t *testing.T, frame string, width, height int) {

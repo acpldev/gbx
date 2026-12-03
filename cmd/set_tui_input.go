@@ -6,11 +6,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/provider"
 	"github.com/atotto/clipboard"
 	tui "github.com/grindlemire/go-tui"
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/provider"
 )
 
 // handleModelsDevPickerKey handles a key press while the models.dev overlay is

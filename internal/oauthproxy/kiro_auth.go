@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/browser"
+	"github.com/acpldev/gbx/internal/browser"
 )
 
 const (

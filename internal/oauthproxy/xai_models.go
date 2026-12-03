@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 type xaiModel struct {

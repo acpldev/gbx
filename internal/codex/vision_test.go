@@ -3,7 +3,7 @@ package codex
 import (
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 func TestCodexCatalogKeepsAdvertisedImageCapabilities(t *testing.T) {

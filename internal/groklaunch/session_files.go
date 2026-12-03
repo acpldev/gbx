@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/paths"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/paths"
 )
 
 // Per-session auth files live

@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/oauthproxy"
 )
 
 type responseRequest struct {

@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 // TestDoctorOnlyProbesModelsOnRequest pins S5: a plain doctor run sends no

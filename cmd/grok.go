@@ -7,11 +7,11 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/groklaunch"
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/process"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/groklaunch"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 const grokAlwaysApproveFlag = "--always-approve"

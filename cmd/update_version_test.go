@@ -7,135 +7,66 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/selfupdate"
+	"github.com/acpldev/gbx/internal/selfupdate"
 )
 
-// withReleaseAndNpm points both version lookups at local servers. A status of
-// 0 makes the endpoint fail, standing for an unreachable service.
-func withReleaseAndNpm(t *testing.T, releaseStatus int, releaseBody string, npmStatus int, npmBody string) {
+func withReleaseEndpoint(t *testing.T, status int, body string) {
 	t.Helper()
 	release := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if releaseStatus == 0 {
+		if status == 0 {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		w.WriteHeader(releaseStatus)
-		_, _ = w.Write([]byte(releaseBody))
-	}))
-	npm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if npmStatus == 0 {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(npmStatus)
-		_, _ = w.Write([]byte(npmBody))
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(release.Close)
-	t.Cleanup(npm.Close)
 
 	previousAPI, previousClient := selfupdate.LatestReleaseAPI, selfupdate.HTTPClient
 	selfupdate.LatestReleaseAPI = release.URL
-	selfupdate.HTTPClient = &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: roundTripTo(map[string]string{
-			"https://registry.npmjs.org/": npm.URL + "/",
-		}),
-	}
+	selfupdate.HTTPClient = &http.Client{Timeout: 5 * time.Second}
 	t.Cleanup(func() { selfupdate.LatestReleaseAPI, selfupdate.HTTPClient = previousAPI, previousClient })
 }
 
-// roundTripTo rewrites requests for the given hosts to a local server.
-func roundTripTo(routes map[string]string) http.RoundTripper {
-	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		original := req.URL.Scheme + "://" + req.URL.Host + "/"
-		if target, ok := routes[original]; ok {
-			rewritten := *req.URL
-			rewritten.Scheme = "http"
-			rewritten.Host = strings.TrimPrefix(strings.TrimSuffix(target, "/"), "http://")
-			req = req.Clone(req.Context())
-			req.URL = &rewritten
-		}
-		return http.DefaultTransport.RoundTrip(req)
-	})
-}
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
-
-func TestLatestVersionsPrefersTheRelease(t *testing.T) {
-	// The GitHub release exists before the npm job has published: the release
-	// version is what update installs, and npm is not offered yet.
-	withReleaseAndNpm(t, http.StatusOK, `{"tag_name":"v1.6.6"}`, http.StatusOK, `{"version":"1.6.5"}`)
-	latest, npmReady := selfupdate.LatestVersions()
-	if latest != "v1.6.6" || npmReady {
-		t.Fatalf("LatestVersions() = %q, %v; want v1.6.6, false", latest, npmReady)
+func TestFetchLatestReleaseVersion(t *testing.T) {
+	withReleaseEndpoint(t, http.StatusOK, `{"tag_name":"v1.6.6"}`)
+	got, err := selfupdate.FetchLatestReleaseVersion()
+	if err != nil || got != "v1.6.6" {
+		t.Fatalf("FetchLatestReleaseVersion() = (%q, %v); want (v1.6.6, nil)", got, err)
 	}
 
-	withReleaseAndNpm(t, http.StatusOK, `{"tag_name":"v1.6.6"}`, http.StatusOK, `{"version":"1.6.6"}`)
-	if latest, npmReady = selfupdate.LatestVersions(); latest != "v1.6.6" || !npmReady {
-		t.Fatalf("LatestVersions() = %q, %v; want v1.6.6, true", latest, npmReady)
+	withReleaseEndpoint(t, http.StatusForbidden, ``)
+	if _, err := selfupdate.FetchLatestReleaseVersion(); err == nil {
+		t.Fatal("expected error when release endpoint returns 403")
 	}
 }
 
-func TestLatestVersionsFallsBackToNpm(t *testing.T) {
-	// The GitHub API is blocked on some networks; npm still answers.
-	withReleaseAndNpm(t, http.StatusForbidden, ``, http.StatusOK, `{"version":"1.6.5"}`)
-	latest, npmReady := selfupdate.LatestVersions()
-	if latest != "v1.6.5" || !npmReady {
-		t.Fatalf("LatestVersions() = %q, %v; want v1.6.5, true", latest, npmReady)
+// Draft and prerelease tags are not treated as the latest stable release.
+func TestFetchLatestReleaseVersionRejectsUnstableRelease(t *testing.T) {
+	withReleaseEndpoint(t, http.StatusOK, `{"tag_name":"v1.6.6","draft":true}`)
+	if got, err := selfupdate.FetchLatestReleaseVersion(); err == nil {
+		t.Fatalf("draft release was used: %q", got)
 	}
-
-	withReleaseAndNpm(t, http.StatusForbidden, ``, http.StatusNotFound, `{}`)
-	if latest, npmReady = selfupdate.LatestVersions(); latest != "unknown" || npmReady {
-		t.Fatalf("LatestVersions() = %q, %v; want unknown, false", latest, npmReady)
+	withReleaseEndpoint(t, http.StatusOK, `{"tag_name":"v1.6.6","prerelease":true}`)
+	if got, err := selfupdate.FetchLatestReleaseVersion(); err == nil {
+		t.Fatalf("prerelease was used: %q", got)
 	}
 }
 
-// A draft release is not something to install.
-func TestLatestVersionsRejectsUnstableRelease(t *testing.T) {
-	withReleaseAndNpm(t, http.StatusOK, `{"tag_name":"v1.6.6","draft":true}`, http.StatusOK, `{"version":"1.6.5"}`)
-	if latest, _ := selfupdate.LatestVersions(); latest != "v1.6.5" {
-		t.Fatalf("draft release was used: %q", latest)
-	}
-	withReleaseAndNpm(t, http.StatusOK, `{"tag_name":"v1.6.6","prerelease":true}`, http.StatusOK, `{"version":"1.6.6"}`)
-	if latest, _ := selfupdate.LatestVersions(); latest != "v1.6.6" {
-		t.Fatalf("prerelease was used: %q", latest)
+func TestUpdateChoices(t *testing.T) {
+	choices := updateChoices()
+	if len(choices) != 2 || choices[0].method != "self" || choices[1].method != "go" {
+		t.Fatalf("choices = %+v", choices)
 	}
 }
 
-func TestUpdateChoicesDropNpmUntilPublished(t *testing.T) {
-	without := updateChoices(false)
-	if len(without) != 2 || without[0].method != "self" || without[1].method != "go" {
-		t.Fatalf("choices without npm = %+v", without)
-	}
-	with := updateChoices(true)
-	if len(with) != 3 || with[1].method != "npm" {
-		t.Fatalf("choices with npm = %+v", with)
-	}
-}
-
-func TestRunUpdateNpmDoesNotSkipRepairWhenBinaryIsCurrent(t *testing.T) {
-	withReleaseAndNpm(t, http.StatusOK, `{"tag_name":"v1.6.7"}`, http.StatusOK, `{"version":"1.6.6"}`)
-	previous := Version
-	Version = "v1.6.7"
-	t.Cleanup(func() { Version = previous })
-	// No install can run in this fixture: npm is deliberately behind. Before
-	// the fix, this returned success without even considering the npm repair.
-	if err := runUpdate(" npm "); err == nil || !strings.Contains(err.Error(), "npm does not have") {
-		t.Fatalf("explicit npm repair was skipped: %v", err)
-	}
-}
-
-func TestRunUpdateUnknownVersionKeepsNpmAvailable(t *testing.T) {
-	// Both GitHub and npm version checks fail: update must NOT claim npm lacks
-	// the version and must keep npm selectable (installing @latest).
-	withReleaseAndNpm(t, http.StatusForbidden, ``, http.StatusNotFound, `{}`)
+func TestRunUpdateNonTTYRequiresSelfOrGo(t *testing.T) {
+	withReleaseEndpoint(t, http.StatusForbidden, ``)
 	err := runUpdate("")
 	if err == nil {
 		t.Fatal("expected non-TTY error asking for --method")
 	}
-	if !strings.Contains(err.Error(), "self|npm|go") {
-		t.Fatalf("npm was falsely removed when version lookup failed: %v", err)
+	if !strings.Contains(err.Error(), "self|go") {
+		t.Fatalf("unexpected non-TTY error: %v", err)
 	}
 }

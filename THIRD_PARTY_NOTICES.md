@@ -88,13 +88,13 @@ SOFTWARE.
 
 ## Grok Build
 
-gbx release binaries for macOS and Linux download and run Grok Build,
-compiled without modification from
+gbx release binaries for macOS and Linux download and run an unmodified
+open-source runtime compiled from
 [xai-org/grok-build](https://github.com/xai-org/grok-build) at the commit in
-`third_party/grok-build/REVISION` and published as the GitHub release
-`grok-build-<commit>`. Grok Build is licensed under the Apache License 2.0
+`third_party/grok-build/REVISION` and published as the GitHub pre-release
+`gbx-runtime-<commit>`. Upstream source is licensed under the Apache License 2.0
 (`third_party/grok-build/LICENSE`); that release ships it as
-`GROK_BUILD_LICENSE` together with `GROK_BUILD_THIRD_PARTY_NOTICES`.
+`UPSTREAM_LICENSE` together with `UPSTREAM_THIRD_PARTY_NOTICES`.
 
 ## Coder ACP Go SDK
 

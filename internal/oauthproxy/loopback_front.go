@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 // loopbackFrontMux serves Responses and adapts Chat Completions to it.

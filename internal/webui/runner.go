@@ -17,16 +17,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/groklaunch"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/providersession"
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/google/uuid"
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/groklaunch"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/process"
-	"github.com/grokbuildx/gbx/internal/protocol"
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/providersession"
 )
 
 // EffortLevels are the reasoning effort levels Grok Build accepts.

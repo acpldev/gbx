@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/provider"
 	acp "github.com/coder/acp-go-sdk"
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/provider"
 )
 
 func TestBuildArgs(t *testing.T) {

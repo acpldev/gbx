@@ -1,6 +1,5 @@
 // Package selfupdate resolves gbx release versions, downloads and verifies
-// release binaries against SHA256SUMS, and performs atomic in-place or npm
-// package updates.
+// release binaries against SHA256SUMS, and performs atomic in-place updates.
 package selfupdate
 
 import (
@@ -24,12 +23,11 @@ import (
 )
 
 // RepoReleasesBase is the base URL for gbx's GitHub release asset downloads.
-// Asset names are produced by .github/workflows/release.yml and consumed by bin/wrapper.js.
-const RepoReleasesBase = "https://github.com/grokbuildx/gbx/releases/download"
+// Asset names are produced by .github/workflows/release.yml.
+const RepoReleasesBase = "https://github.com/acpldev/gbx/releases/download"
 
 // ReleaseArchiveSuffix is appended to a binary's asset name on GitHub releases:
-// binaries ship gzip-compressed (about a third of their size). The npm package
-// still carries them uncompressed.
+// binaries ship gzip-compressed (about a third of their size).
 const ReleaseArchiveSuffix = ".gz"
 
 // MaxReleaseBinaryBytes caps the decompressed download so a corrupt or hostile
@@ -37,27 +35,21 @@ const ReleaseArchiveSuffix = ".gz"
 var MaxReleaseBinaryBytes int64 = 256 << 20
 
 const (
-	defaultLatestReleaseAPI    = "https://api.github.com/repos/grokbuildx/gbx/releases/latest"
-	defaultLatestReleaseWebURL = "https://github.com/grokbuildx/gbx/releases/latest"
-	defaultNpmRegistryBase     = "https://registry.npmjs.org"
+	defaultLatestReleaseAPI    = "https://api.github.com/repos/acpldev/gbx/releases/latest"
+	defaultLatestReleaseWebURL = "https://github.com/acpldev/gbx/releases/latest"
 )
 
 // LatestReleaseAPI is the GitHub endpoint naming the newest published release.
-// It is the version source of truth: the GitHub release and its assets exist
-// before the npm job that publishes the matching package has run.
 var LatestReleaseAPI = defaultLatestReleaseAPI
 
 // LatestReleaseWebURL is the non-API GitHub release redirect fallback used when
 // LatestReleaseAPI is rate-limited (HTTP 403/429) or unreachable.
 var LatestReleaseWebURL = defaultLatestReleaseWebURL
 
-// NpmRegistryBase is the default npm registry used for version checks.
-var NpmRegistryBase = defaultNpmRegistryBase
-
-// HTTPClient is used for version metadata lookups (GitHub release and npm registry).
+// HTTPClient is used for GitHub release metadata lookups.
 var HTTPClient = &http.Client{Timeout: 10 * time.Second}
 
-// RunCommand executes an external update command (npm/go) attached to stdio.
+// RunCommand executes an external update command (go) attached to stdio.
 func RunCommand(name string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -67,8 +59,7 @@ func RunCommand(name string, args ...string) error {
 }
 
 // DetectInstallMethod infers how this gbx was installed from where its binary
-// lives: inside an npm package, in a Go bin directory, or anywhere else
-// (a downloaded release binary).
+// lives: in a Go bin directory, or anywhere else (a downloaded release binary).
 func DetectInstallMethod() string {
 	path, err := os.Executable()
 	if err != nil {
@@ -80,17 +71,8 @@ func DetectInstallMethod() string {
 	return InstallMethodForPath(path, GoBinDirs())
 }
 
-// InstallMethodForPath classifies an executable path as "npm", "go", or "self".
+// InstallMethodForPath classifies an executable path as "go" or "self".
 func InstallMethodForPath(path string, goBins []string) string {
-	slashed := filepath.ToSlash(path)
-	if strings.Contains(slashed, "/node_modules/@grokbuildx/gbx/") {
-		return "npm"
-	}
-	for _, platform := range []string{"darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64", "win32-x64", "win32-arm64"} {
-		if strings.Contains(slashed, "/node_modules/@grokbuildx/gbx-"+platform+"/") {
-			return "npm"
-		}
-	}
 	dir := filepath.Dir(path)
 	for _, bin := range goBins {
 		if bin != "" && filepath.Clean(bin) == dir {
@@ -116,41 +98,6 @@ func GoBinDirs() []string {
 		dirs = append(dirs, filepath.Join(entry, "bin"))
 	}
 	return dirs
-}
-
-// LatestVersions resolves the version gbx update installs and whether npm
-// carries it. The GitHub release is authoritative and appears first; npm is
-// both the fallback when the GitHub API is unreachable (it is blocked on some
-// networks) and the gate on the npm method.
-func LatestVersions() (latest string, npmReady bool) {
-	latest, npmReady, _ = LatestVersionsDetailed()
-	return latest, npmReady
-}
-
-// LatestVersionsDetailed queries GitHub release and npm registry concurrently,
-// returning a diagnostic error when neither source answered.
-func LatestVersionsDetailed() (latest string, npmReady bool, err error) {
-	var (
-		release, npm       string
-		releaseErr, npmErr error
-		done               = make(chan struct{})
-	)
-	go func() {
-		npm, npmErr = FetchLatestNpmVersion()
-		close(done)
-	}()
-	release, releaseErr = FetchLatestReleaseVersion()
-	<-done
-
-	switch {
-	case releaseErr == nil:
-		latest = release
-	case npmErr == nil:
-		latest = npm
-	default:
-		return "unknown", false, fmt.Errorf("GitHub: %v; npm: %v", releaseErr, npmErr)
-	}
-	return latest, npmErr == nil && npm != "unknown" && CanonicalReleaseTag(npm) == CanonicalReleaseTag(latest), nil
 }
 
 // FetchLatestReleaseVersion names the newest published GitHub release.
@@ -249,127 +196,8 @@ func parseReleaseTagFromRedirect(location string) (string, error) {
 	return CanonicalReleaseTag(tag), nil
 }
 
-// FetchLatestNpmVersion names the newest version of the npm launcher package.
-// When using the default transport, a custom registry configured via
-// npm_config_registry or ~/.npmrc (e.g. a regional mirror) is tried first
-// before falling back to registry.npmjs.org.
-func FetchLatestNpmVersion() (string, error) {
-	bases := npmRegistryCandidates()
-	var lastErr error
-	for _, base := range bases {
-		version, err := fetchLatestNpmVersionFrom(base)
-		if err == nil {
-			return version, nil
-		}
-		lastErr = err
-	}
-	if lastErr == nil {
-		return "", fmt.Errorf("no npm registry configured")
-	}
-	return "", lastErr
-}
-
-func npmRegistryCandidates() []string {
-	defaultBase := strings.TrimRight(strings.TrimSpace(NpmRegistryBase), "/")
-	if defaultBase == "" {
-		defaultBase = defaultNpmRegistryBase
-	}
-	// Preserve deterministic isolation when unit tests inject a custom Transport.
-	if HTTPClient.Transport != nil {
-		return []string{defaultBase}
-	}
-	var out []string
-	if configured := ConfiguredNpmRegistry(); configured != "" && !strings.EqualFold(configured, defaultBase) {
-		out = append(out, configured)
-	}
-	out = append(out, defaultBase)
-	return out
-}
-
-// ConfiguredNpmRegistry returns the user's configured npm registry for
-// @grokbuildx (from npm_config_registry env or ~/.npmrc), normalized without a
-// trailing slash, or "" when unset.
-func ConfiguredNpmRegistry() string {
-	var npmrc string
-	if home, err := os.UserHomeDir(); err == nil {
-		if raw, err := os.ReadFile(filepath.Join(home, ".npmrc")); err == nil {
-			npmrc = string(raw)
-		}
-	}
-	return parseConfiguredNpmRegistry(os.Getenv("NPM_CONFIG_REGISTRY"), os.Getenv("npm_config_registry"), npmrc)
-}
-
-func parseConfiguredNpmRegistry(envUpper, envLower, npmrc string) string {
-	for _, envVal := range []string{envUpper, envLower} {
-		if u := sanitizeRegistryURL(envVal); u != "" {
-			return u
-		}
-	}
-	var fallback string
-	for _, line := range strings.Split(npmrc, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
-		key, val, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		key = strings.ToLower(strings.TrimSpace(key))
-		val = sanitizeRegistryURL(strings.Trim(strings.TrimSpace(val), `"'`))
-		if val == "" {
-			continue
-		}
-		if key == "@grokbuildx:registry" {
-			return val
-		}
-		if key == "registry" && fallback == "" {
-			fallback = val
-		}
-	}
-	return fallback
-}
-
-func sanitizeRegistryURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if !strings.HasPrefix(raw, "https://") && !strings.HasPrefix(raw, "http://") {
-		return ""
-	}
-	return strings.TrimRight(raw, "/")
-}
-
-func fetchLatestNpmVersionFrom(registryBase string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(registryBase, "/")+"/@grokbuildx/gbx/latest", nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "gbx-selfupdate")
-	resp, err := HTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP status %d", resp.StatusCode)
-	}
-
-	var result struct {
-		Version string `json:"version"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return "", err
-	}
-	if result.Version == "" {
-		return "", fmt.Errorf("empty version in response")
-	}
-	return CanonicalReleaseTag(result.Version), nil
-}
-
 // ReleaseAssetName returns the GitHub release asset name for the current
-// GOOS/GOARCH, matching the names produced by .github/workflows/release.yml and
-// consumed by bin/wrapper.js.
+// GOOS/GOARCH, matching the names produced by .github/workflows/release.yml.
 func ReleaseAssetName() (string, error) {
 	platform, arch := runtime.GOOS, runtime.GOARCH
 	switch platform {
@@ -432,18 +260,12 @@ func ReleaseDownloadURL(version, asset string) string {
 	if version != "" && version != "unknown" {
 		return fmt.Sprintf("%s/%s/%s", RepoReleasesBase, CanonicalReleaseTag(version), asset)
 	}
-	return fmt.Sprintf("https://github.com/grokbuildx/gbx/releases/latest/download/%s", asset)
+	return fmt.Sprintf("https://github.com/acpldev/gbx/releases/latest/download/%s", asset)
 }
 
-// CanonicalReleaseTag names a version in release-tag form. A release tag is
-// its npm version with a leading v, so both compare equal.
+// CanonicalReleaseTag names a version in release-tag form ("vX.Y.Z").
 func CanonicalReleaseTag(version string) string {
 	return "v" + strings.TrimPrefix(strings.TrimSpace(version), "v")
-}
-
-// NpmPackageVersion is the npm version published for a release tag.
-func NpmPackageVersion(version string) string {
-	return strings.TrimPrefix(CanonicalReleaseTag(version), "v")
 }
 
 // DownloadReleaseBinary streams the gzip-compressed release asset at url into
@@ -550,7 +372,7 @@ func ValidateReleaseBinary(path string) error {
 	if err != nil {
 		return fmt.Errorf("download is not a Go executable: %w", err)
 	}
-	const module = "github.com/grokbuildx/gbx"
+	const module = "github.com/acpldev/gbx"
 	ours := info.Path == module || info.Main.Path == module
 	if info.Path == "command-line-arguments" {
 		for _, dep := range info.Deps {
@@ -619,11 +441,11 @@ func SelfUpdate(ctx context.Context, version string) (string, error) {
 	return SelfUpdateTo(ctx, version, target)
 }
 
-// SelfUpdateTo also supports npm recovery: its target is resolved before npm
-// starts, rather than looking up the running executable after npm removed it.
+// SelfUpdateTo downloads the current platform's release binary and atomically
+// replaces target.
 func SelfUpdateTo(ctx context.Context, version, target string) (string, error) {
 	if runtime.GOOS == "windows" {
-		return "", fmt.Errorf("self-update is not supported on Windows; use the npm or go method instead")
+		return "", fmt.Errorf("self-update is not supported on Windows; use the go method instead")
 	}
 	asset, err := ReleaseAssetName()
 	if err != nil {
@@ -667,7 +489,6 @@ func InstallReleaseBinary(target, downloaded string) (backupPath string, err err
 	}
 	current, err := os.Open(target)
 	if os.IsNotExist(err) {
-		// A failed npm install may already have removed the old binary.
 		if err := os.Rename(downloaded, target); err != nil {
 			return "", fmt.Errorf("install missing binary: %w", err)
 		}

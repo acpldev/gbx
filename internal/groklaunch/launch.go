@@ -15,12 +15,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/grokbundle"
-	"github.com/grokbuildx/gbx/internal/modelrouting"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/process"
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/providersession"
+	"github.com/acpldev/gbx/internal/grokbundle"
+	"github.com/acpldev/gbx/internal/modelrouting"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/providersession"
 )
 
 // Launch is a prepared Grok Build process spec: its embedded loopback

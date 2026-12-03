@@ -14,10 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/acpldev/gbx/internal/groklaunch"
+	"github.com/acpldev/gbx/internal/process"
 	"github.com/creack/pty"
 	"github.com/google/uuid"
-	"github.com/grokbuildx/gbx/internal/groklaunch"
-	"github.com/grokbuildx/gbx/internal/process"
 )
 
 // The web terminal: a shell on a pseudo-terminal in the workspace. It is off

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/oauthproxy"
 )
 
 // isolateAutoClawDesktopAuth points the platform's desktop-login lookup at the

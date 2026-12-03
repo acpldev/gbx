@@ -7,7 +7,7 @@ import (
 
 	tui "github.com/grindlemire/go-tui"
 
-	"github.com/grokbuildx/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/locale"
 )
 
 // selectViewHeight is how many list items are visible at once before the

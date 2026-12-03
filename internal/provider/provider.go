@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/modelrouting"
+	"github.com/acpldev/gbx/internal/modelrouting"
 	"gopkg.in/yaml.v3"
 )
 

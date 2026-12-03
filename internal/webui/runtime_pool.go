@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/providersession"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/providersession"
 )
 
 const runtimePoolIdleTTL = 10 * time.Minute

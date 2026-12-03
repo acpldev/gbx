@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/mcpserver"
+	"github.com/acpldev/gbx/internal/mcpserver"
 )
 
 type rpcFrame struct {

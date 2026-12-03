@@ -23,12 +23,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/groklaunch"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/provider"
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/google/uuid"
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/groklaunch"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/provider"
 )
 
 //go:embed web

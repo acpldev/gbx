@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/paths"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/paths"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 const (

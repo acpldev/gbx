@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/fsutil"
 )
 
 // maxRetainedUntaggedSnapshots bounds historical untagged snapshots kept in a

@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/codex"
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/fsutil"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/codex"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func TestStandaloneProxyAddsCodexModelsAndRestoresUserEdits(t *testing.T) {

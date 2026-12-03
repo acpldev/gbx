@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/groklaunch"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/groklaunch"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func sandboxServer(t *testing.T, cfg Config) (*Server, *httptest.Server) {

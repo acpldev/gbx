@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/process"
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/proxymanager"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/proxymanager"
 )
 
 // The real Codex reads the exact config written by gbx codex start. The native

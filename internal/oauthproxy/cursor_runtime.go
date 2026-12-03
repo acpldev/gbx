@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 // Cursor's agent API is a bidirectional Connect stream: GBX sends one Run

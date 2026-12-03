@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/fsutil"
 )
 
 // Workspaces are the directories conversations may run in: each --workspace,

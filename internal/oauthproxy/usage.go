@@ -1,6 +1,6 @@
 package oauthproxy
 
-import "github.com/grokbuildx/gbx/internal/runtimelog"
+import "github.com/acpldev/gbx/internal/runtimelog"
 
 type (
 	UsageTotals      = runtimelog.UsageTotals

@@ -12,12 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/acpldev/gbx/internal/codex"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/proxymanager"
 	"github.com/charmbracelet/x/term"
-	"github.com/grokbuildx/gbx/internal/codex"
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/proxymanager"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )

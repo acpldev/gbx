@@ -16,10 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/groklaunch"
+	"github.com/acpldev/gbx/internal/provider"
 	"github.com/google/uuid"
-	"github.com/grokbuildx/gbx/internal/fsutil"
-	"github.com/grokbuildx/gbx/internal/groklaunch"
-	"github.com/grokbuildx/gbx/internal/provider"
 )
 
 // Subscription logins, MCP servers and the update check: settings the page

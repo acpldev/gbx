@@ -10,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/grokbuildx/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/fsutil"
 )
 
 // grokConfigDir is where Grok Build keeps its user files: GROK_HOME, else ~/.grok.

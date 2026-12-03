@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/protocol"
 	tui "github.com/grindlemire/go-tui"
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/protocol"
 )
 
 func TestProtocolDetectionRejectsFallbackPages(t *testing.T) {

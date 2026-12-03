@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 type syncBuffer struct {

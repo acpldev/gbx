@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/selfupdate"
+	"github.com/acpldev/gbx/internal/selfupdate"
 )
 
 func TestUpdateRejectsInvalidDownload(t *testing.T) {
@@ -68,7 +68,7 @@ func TestUpdatePreservesPreviousExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// npm may remove the executable before its postinstall fails. Recovery
+	// Recovery must be able to place a fresh binary when the target is absent.
 	// must install a verified replacement even when there is nothing to back up.
 	data, err := os.ReadFile(target)
 	if err != nil {
@@ -221,7 +221,6 @@ func TestChecksumForParsesSHA256SUMS(t *testing.T) {
 
 func TestInstallMethodForPath(t *testing.T) {
 	for path, want := range map[string]string{
-		"/opt/homebrew/lib/node_modules/@grokbuildx/gbx/bin/gbx-darwin-arm64": "npm",
 		"/Users/u/go/bin/gbx": "go",
 		"/usr/local/bin/gbx":  "self",
 		"/custom/gobin/gbx":   "go",

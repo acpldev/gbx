@@ -11,7 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/grokbuildx/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/fsutil"
 )
 
 // Changes keep only fields owned by this proxy. Restore compares the current

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/modelsdev"
 )
 
 func TestModelsDevProviderToDraft(t *testing.T) {

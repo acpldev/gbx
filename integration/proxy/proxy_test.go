@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/fsutil"
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/proxymanager"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/proxymanager"
 )
 
 // GBX_TEST_BINARY selects the native binary built by CI. With no binary this

@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/protocol"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func TestCodexGatewayPublishesContextAndClientSearchCapabilities(t *testing.T) {

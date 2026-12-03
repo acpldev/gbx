@@ -1,6 +1,6 @@
 package main
 
-import "github.com/grokbuildx/gbx/cmd"
+import "github.com/acpldev/gbx/cmd"
 
 func main() {
 	cmd.Execute()

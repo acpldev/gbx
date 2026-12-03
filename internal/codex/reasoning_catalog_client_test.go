@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/process"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 // Check the app-server API used by the desktop picker, including independent

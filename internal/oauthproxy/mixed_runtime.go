@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/protocol"
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 const mixedMaxBodyBytes = int64(128 << 20)

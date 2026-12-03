@@ -19,7 +19,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/grokbuildx/gbx/internal/paths"
+	"github.com/acpldev/gbx/internal/paths"
 )
 
 //go:embed cua_helper_darwin.swift

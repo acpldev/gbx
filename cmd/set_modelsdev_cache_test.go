@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/modelsdev"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/modelsdev"
+	"github.com/acpldev/gbx/internal/oauthproxy"
 )
 
 func TestOAuthMetadataRefreshHappensAfterSaveAndIsNonfatal(t *testing.T) {

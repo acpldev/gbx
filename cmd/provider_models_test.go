@@ -3,7 +3,7 @@ package cmd
 import (
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 func TestModelReportLabelUsesFriendlyCatalogMetadata(t *testing.T) {

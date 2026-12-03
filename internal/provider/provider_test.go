@@ -3,7 +3,7 @@ package provider_test
 import (
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/provider"
 )
 
 func TestContextPresetFromEnv(t *testing.T) {

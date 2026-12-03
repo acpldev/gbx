@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/process"
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 // The real client must accept the reasoning catalog, honor the selected effort,

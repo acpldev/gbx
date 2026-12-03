@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 func TestQoderReasoningLevelsFollowCatalogRungs(t *testing.T) {

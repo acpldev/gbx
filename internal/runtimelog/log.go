@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/paths"
+	"github.com/acpldev/gbx/internal/paths"
 )
 
 // DefaultLogName is the base name for gbx's per-session runtime logs. The full

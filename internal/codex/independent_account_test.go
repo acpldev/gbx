@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/process"
 )
 
 func TestRealCodexIndependentAccountReadIgnoresCachedChatGPTLogin(t *testing.T) {

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/cloudsync"
-	"github.com/grokbuildx/gbx/internal/groklaunch"
+	"github.com/acpldev/gbx/internal/cloudsync"
+	"github.com/acpldev/gbx/internal/groklaunch"
 )
 
 // Cloud sync from the page. Reading (remotes and their status) goes through

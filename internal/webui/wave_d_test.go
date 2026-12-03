@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/providersession"
 	acp "github.com/coder/acp-go-sdk"
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/provider"
-	"github.com/grokbuildx/gbx/internal/providersession"
 )
 
 func TestMultiEditRedactsSecretsCapsStringsAndDoesNotMutateRawInput(t *testing.T) {

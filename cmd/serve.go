@@ -18,12 +18,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/grokbuildx/gbx/internal/browser"
-	"github.com/grokbuildx/gbx/internal/config"
-	"github.com/grokbuildx/gbx/internal/locale"
-	"github.com/grokbuildx/gbx/internal/oauthproxy"
-	"github.com/grokbuildx/gbx/internal/selfupdate"
-	"github.com/grokbuildx/gbx/internal/webui"
+	"github.com/acpldev/gbx/internal/browser"
+	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/selfupdate"
+	"github.com/acpldev/gbx/internal/webui"
 	"github.com/spf13/cobra"
 )
 

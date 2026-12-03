@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/grokbuildx/gbx/internal/protocol"
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 const autoClawRuntimeConfigMaxBytes = int64(8 << 20)
