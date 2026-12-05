@@ -19,11 +19,12 @@ import (
 )
 
 type qoderService struct {
-	apiKey string
-	models []qoderModel
-	pool   *qoderCredentialPool
-	client *http.Client
-	usage  *UsageTracker
+	apiKey          string
+	models          []qoderModel
+	catalogFallback bool
+	pool            *qoderCredentialPool
+	client          *http.Client
+	usage           *UsageTracker
 }
 
 type qoderUpstreamError struct {
@@ -87,7 +88,7 @@ func (err *qoderStreamError) Error() string {
 	return detail
 }
 
-func startQoderOAuth(parent context.Context, _ string, credentialFile string) (*Runtime, error) {
+func startQoderOAuth(parent context.Context, modelSpec string, credentialFile string) (*Runtime, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -114,13 +115,14 @@ func startQoderOAuth(parent context.Context, _ string, credentialFile string) (*
 	catalogFallback := false
 	if discoverErr != nil {
 		LogWarnf("Qoder model discovery failed; using compatibility catalog error=%v", discoverErr)
-		models = qoderFallbackModels()
+		models = qoderAppendConfiguredFallbackModels(qoderFallbackModels(), modelSpec)
 		catalogFallback = true
 	}
 	// The live catalog is authoritative. Context suffixes such as [1m] are
 	// accepted by qoderSelectModel without being published as phantom upstream
 	// models.
 	service.models = models
+	service.catalogFallback = catalogFallback
 
 	modelIDs := make([]string, 0, len(service.models))
 	modelNames := make(map[string]string, len(service.models))
@@ -229,8 +231,16 @@ func (service *qoderService) handleResponses(writer http.ResponseWriter, request
 		writeInboundBodyError(writer, err)
 		return
 	}
-	converted, err := convertResponsesToQoderWithSession(raw, service.models, extractClientSessionID(request))
+	converted, err := convertResponsesToQoderWithOptions(raw, service.models, extractClientSessionID(request), service.catalogFallback)
 	if err != nil {
+		var notFoundErr *qoderModelNotFoundError
+		if errors.As(err, &notFoundErr) {
+			LogWarnEvent("request_rejected", "component", "qoder", "request_id", requestID,
+				"path", request.URL.Path, "status", http.StatusNotFound, "reason", "model_not_found",
+				"model", notFoundErr.model, "error", err)
+			writeProxyErrorDetail(writer, http.StatusNotFound, "invalid_request_error", "model_not_found", "model", err.Error())
+			return
+		}
 		LogWarnEvent("request_rejected", "component", "qoder", "request_id", requestID,
 			"path", request.URL.Path, "status", http.StatusBadRequest, "reason", "request_conversion",
 			"body_bytes", len(raw), "error", err)
@@ -467,6 +477,9 @@ func (service *qoderService) doUpstreamRequest(ctx context.Context, converted *q
 	request.Header.Set("Cache-Control", "no-cache")
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("User-Agent", "gbx")
+	request.Header.Set("Cosy-Scene", "assistant")
+	request.Header.Set("Cosy-Business-Product", "cli")
+	request.Header.Set("Cosy-Business-Type", "agent")
 	request.Header.Set("X-Model-Key", converted.model.ID)
 	request.Header.Set("X-Model-Source", converted.model.Source)
 	LogDebugEvent("upstream_request", "component", "qoder", "request_id", requestLogID(ctx),
@@ -528,6 +541,7 @@ func (service *qoderService) discoverModelsWithCredential(ctx context.Context, c
 	request.Header = headers
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", "gbx")
+	request.Header.Set("Cosy-Scene", "assistant")
 	response, err := doCredentialRequest(service.client, request)
 	if err != nil {
 		return nil, 0, fmt.Errorf("discover Qoder models: %w", err)
@@ -543,15 +557,49 @@ func (service *qoderService) discoverModelsWithCredential(ctx context.Context, c
 	DebugHTTPBody("qoder model catalog", body)
 	var catalog struct {
 		Chat []map[string]any `json:"chat"`
+		App  []map[string]any `json:"app"`
 	}
 	if err := json.Unmarshal(body, &catalog); err != nil {
 		return nil, response.StatusCode, fmt.Errorf("decode Qoder models: %w", err)
 	}
-	models := qoderModelsFromCatalog(catalog.Chat)
+	models := qoderModelsFromCatalog(qoderDialogueCatalogEntries(catalog.Chat, catalog.App))
 	if len(models) == 0 {
 		return nil, response.StatusCode, fmt.Errorf("Qoder returned no enabled chat models")
 	}
 	return models, response.StatusCode, nil
+}
+
+// qoderDialogueCatalogEntries combines Qoder's conversational catalog scenes:
+// chat entries always take precedence (including disabled flags), while app-only
+// additions are appended without overwriting chat permissions or pricing.
+func qoderDialogueCatalogEntries(chat, app []map[string]any) []map[string]any {
+	entries := make([]map[string]any, 0, len(chat)+len(app))
+	seen := make(map[string]bool, len(chat)+len(app))
+	for _, entry := range chat {
+		id := firstMetadataString(entry, "key")
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		entries = append(entries, entry)
+	}
+	for _, entry := range app {
+		id := firstMetadataString(entry, "key")
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		entries = append(entries, entry)
+	}
+	return entries
 }
 
 func qoderModelsFromCatalog(entries []map[string]any) []qoderModel {
@@ -789,10 +837,44 @@ func qoderFallbackModels() []qoderModel {
 			ID: definition.id, Name: definition.name, ContextWindow: definition.context,
 			MaxTokens: 32_768, Reasoning: definition.reasoning, Vision: definition.vision,
 			Source: "system", Config: map[string]any{
-				"key": definition.id, "is_reasoning": definition.reasoning,
+				"key": definition.id, "display_name": definition.name, "is_reasoning": definition.reasoning,
 				"max_output_tokens": 32_768, "source": "system",
 			},
 		})
+	}
+	return models
+}
+
+// qoderAppendConfiguredFallbackModels appends saved model IDs from modelSpec
+// to the compatibility fallback list so clients can still select previously
+// discovered models such as kmodel_latest when /model/list is temporarily
+// unreachable.
+func qoderAppendConfiguredFallbackModels(base []qoderModel, modelSpec string) []qoderModel {
+	aliases := runtimeModelAliases(modelSpec)
+	if len(aliases) == 0 {
+		return base
+	}
+	seen := make(map[string]bool, len(base)+len(aliases))
+	for _, model := range base {
+		seen[strings.ToLower(strings.TrimSpace(model.ID))] = true
+	}
+	models := append([]qoderModel(nil), base...)
+	for _, raw := range aliases {
+		id := stripContextModelSuffix(strings.TrimSpace(raw))
+		if id == "" {
+			continue
+		}
+		name := ""
+		if mapped, ok := qoderKnownAliases[qoderNormalizeModelAlias(id)]; ok {
+			name = id
+			id = mapped
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		models = append(models, qoderSynthesizeFallbackModel(id, name))
 	}
 	return models
 }
@@ -851,6 +933,7 @@ func processQoderEventStream(ctx context.Context, reader io.Reader, assembler *r
 				PromptTokens     *int64 `json:"prompt_tokens"`
 				CompletionTokens *int64 `json:"completion_tokens"`
 				TotalTokens      *int64 `json:"total_tokens"`
+				CachedTokens     *int64 `json:"cached_tokens"`
 				PromptDetails    *struct {
 					CachedTokens     *int64 `json:"cached_tokens"`
 					CacheWriteTokens *int64 `json:"cache_write_tokens"`
@@ -882,15 +965,21 @@ func processQoderEventStream(ctx context.Context, reader io.Reader, assembler *r
 			return nil
 		}
 		if event.Usage != nil {
+			cacheReadSet := false
 			if event.Usage.PromptDetails != nil {
 				if event.Usage.PromptDetails.CachedTokens != nil {
 					usage.cacheRead = *event.Usage.PromptDetails.CachedTokens
 					assembler.cacheReadTokens = int(usage.cacheRead)
+					cacheReadSet = true
 				}
 				if event.Usage.PromptDetails.CacheWriteTokens != nil {
 					usage.cacheWrite = *event.Usage.PromptDetails.CacheWriteTokens
 					assembler.cacheWriteTokens = int(usage.cacheWrite)
 				}
+			}
+			if !cacheReadSet && event.Usage.CachedTokens != nil {
+				usage.cacheRead = *event.Usage.CachedTokens
+				assembler.cacheReadTokens = int(usage.cacheRead)
 			}
 			if event.Usage.PromptTokens != nil && (*event.Usage.PromptTokens > 0 || !assembler.inputUsageKnown) {
 				usage.input = max(int64(0), *event.Usage.PromptTokens-usage.cacheRead-usage.cacheWrite)

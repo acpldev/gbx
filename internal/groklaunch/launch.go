@@ -80,6 +80,24 @@ func resolveGrokDefaultModel(p provider.Provider) string {
 	return ""
 }
 
+func normalizeGrokModelLookup(value string) string {
+	value = strings.ToLower(strings.TrimSpace(provider.StripContextSuffix(value)))
+	if value == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(value))
+	for _, r := range value {
+		switch r {
+		case '-', '_', ' ', '\t', '\n', '\r':
+			continue
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
 func resolveGrokDefaultModelWithRuntime(p provider.Provider, runtimeModels []string, modelNames map[string]string) string {
 	if len(runtimeModels) == 0 {
 		return resolveGrokDefaultModel(p)
@@ -118,6 +136,26 @@ func resolveGrokDefaultModelWithRuntime(p provider.Provider, runtimeModels []str
 			rmDisplay := lookupDisplay(stripped)
 			if rmDisplay != "" && (strings.EqualFold(rmDisplay, candidate) || (candDisplay != "" && strings.EqualFold(rmDisplay, candDisplay))) {
 				return stripped
+			}
+		}
+		normCand := normalizeGrokModelLookup(candidate)
+		if normCand != "" {
+			matched := ""
+			count := 0
+			for _, rm := range runtimeModels {
+				stripped := provider.StripContextSuffix(rm)
+				if stripped == "" {
+					continue
+				}
+				rmDisplay := lookupDisplay(stripped)
+				if (rmDisplay != "" && normalizeGrokModelLookup(rmDisplay) == normCand) ||
+					normalizeGrokModelLookup(stripped) == normCand {
+					matched = stripped
+					count++
+				}
+			}
+			if count == 1 {
+				return matched
 			}
 		}
 	}
@@ -485,15 +523,25 @@ func buildLaunchFromSession(grokPath string, session *providersession.Session, s
 	resolved := session.Provider.Clone()
 	var runtimeModels []string
 	var runtimeNames map[string]string
+	catalogAuthoritative := true
 	if session.Runtime != nil {
 		runtimeModels = session.Runtime.Models()
 		runtimeNames = session.Runtime.ModelDisplayNames()
+		catalogAuthoritative = !session.Runtime.ModelCatalogIsFallback()
 	}
 	if provider.IsModelsDevType(resolved.Type) && len(runtimeModels) > 0 {
 		// A saved pool can still contain models with a retired wire protocol.
 		resolved.Model = strings.Join(runtimeModels, ",")
 	}
-	defaultModel := resolveGrokDefaultModelWithRuntime(resolved, runtimeModels, runtimeNames)
+	defaultModel := ""
+	if catalogAuthoritative {
+		defaultModel = resolveGrokDefaultModelWithRuntime(resolved, runtimeModels, runtimeNames)
+	} else {
+		defaultModel = resolveGrokDefaultModel(resolved)
+		if defaultModel == "" {
+			defaultModel = resolveGrokDefaultModelWithRuntime(resolved, runtimeModels, runtimeNames)
+		}
+	}
 	overlay := modelOverlay(resolved, defaultModel, runtimeModels...)
 	env := os.Environ()
 	if browser {

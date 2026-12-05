@@ -288,6 +288,18 @@ func TestResolveGrokDefaultAndAllowedModelsWithRuntimeCatalog(t *testing.T) {
 		t.Fatalf("display-name fallback resolved to %q, want zai_glm-5.3-flash", got)
 	}
 
+	// Normalized display name (spaces vs hyphens) resolves cleanly instead of falling back to runtimeModels[0].
+	qoderModels := []string{"auto", "kmodel_latest", "kmodel"}
+	qoderNames := map[string]string{
+		"auto":          "Auto",
+		"kmodel_latest": "Kimi-K3.1-Pro",
+		"kmodel":        "Kimi-K2.8-Preview",
+	}
+	pQoder := provider.Provider{DefaultModel: "Kimi K3.1 Pro", Model: "auto,kmodel_latest,kmodel"}
+	if got := resolveGrokDefaultModelWithRuntime(pQoder, qoderModels, qoderNames); got != "kmodel_latest" {
+		t.Fatalf("normalized display-name fallback resolved to %q, want kmodel_latest", got)
+	}
+
 	// Completely disjoint configured model falls back to runtimeModels[0].
 	p3 := provider.Provider{Model: "retired-model"}
 	if got := resolveGrokDefaultModelWithRuntime(p3, runtimeModels, modelNames); got != "zaicoding_glm-5.3" {

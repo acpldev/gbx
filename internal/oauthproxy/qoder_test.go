@@ -348,6 +348,10 @@ func TestQoderRuntimeRefreshesCredentialDiscoversModelsAndTranslatesMessages(t *
 	if modelConfig["key"] != "qmodel" {
 		t.Fatalf("model_config = %+v", modelConfig)
 	}
+	business := upstreamBody["business"].(map[string]any)
+	if business["model_key"] != "qmodel" || business["version"] != qoderIDEVersion {
+		t.Fatalf("business = %+v, want model_key=qmodel version=%s", business, qoderIDEVersion)
+	}
 	messages := upstreamBody["messages"].([]any)
 	if messages[0].(map[string]any)["role"] != "system" || messages[1].(map[string]any)["content"] != "hello" {
 		t.Fatalf("upstream messages = %+v", messages)
@@ -507,6 +511,276 @@ func TestQoderStartProviderLiveCatalogOverridesStaleModelLabels(t *testing.T) {
 	}
 	if got["smodel"] != "Sonus" || got["qmodel_latest"] != "Qwen4-Max" || got["unlabeled"] != "Fallback Label" {
 		t.Fatalf("/v1/models labels = %#v", got)
+	}
+}
+
+func TestQoderSelectModelResolvesKimiVariantsAndRefusesSilentAutoFallback(t *testing.T) {
+	catalog := []qoderModel{
+		{ID: "auto", Name: "Auto"},
+		{ID: "kmodel_latest", Name: "Kimi-K3.1-Pro"},
+		{ID: "kmodel", Name: "Kimi-K2.8-Preview"},
+		{ID: "gmodel", Name: "GLM-5.3"},
+		{ID: "gfmodel", Name: "GLM-5.3-Flash"},
+		{ID: "dfmodel", Name: "DeepSeek-Flash"},
+	}
+
+	for _, requested := range []string{
+		"kmodel_latest",
+		"kmodel_latest[1m]",
+		"Kimi-K3.1-Pro",
+		"Kimi-K3.1-Pro[1m]",
+		"Kimi K3.1 Pro",
+		"kimi_k3.1_pro",
+		"kimi-k3.1-pro",
+		"Kimi-K3.1-Pro (kmodel_latest)",
+		"Kimi-K3.1-Pro (kmodel_latest)[1m]",
+		"qoder/kmodel_latest",
+		"moonshotai/kimi-k3.1-pro",
+	} {
+		selected, ok := qoderSelectModel(requested, catalog)
+		if !ok || selected.ID != "kmodel_latest" {
+			t.Fatalf("qoderSelectModel(%q) = %+v (ok=%t), want kmodel_latest", requested, selected, ok)
+		}
+	}
+
+	// Catalog still carrying older display_name "Kimi-K3" must still resolve "Kimi-K3.1-Pro".
+	renamedCatalog := []qoderModel{
+		{ID: "auto", Name: "Auto"},
+		{ID: "kmodel_latest", Name: "Kimi-K3"},
+	}
+	if selected, ok := qoderSelectModel("Kimi-K3.1-Pro", renamedCatalog); !ok || selected.ID != "kmodel_latest" {
+		t.Fatalf("renamed catalog lookup = %+v (ok=%t), want kmodel_latest", selected, ok)
+	}
+
+	// Unknown explicit non-Claude model must not silently degrade to auto.
+	if selected, ok := qoderSelectModel("nonexistent-model", catalog); ok {
+		t.Fatalf("unknown model silently resolved to %+v, want ok=false", selected)
+	}
+
+	// Legacy Claude tier aliases and empty model still resolve.
+	if selected, ok := qoderSelectModel("claude-sonnet-4-6", catalog); !ok || selected.ID == "" {
+		t.Fatalf("claude tier lookup = %+v (ok=%t)", selected, ok)
+	}
+	if selected, ok := qoderSelectModel("", catalog); !ok || selected.ID != "auto" {
+		t.Fatalf("empty model lookup = %+v (ok=%t), want auto", selected, ok)
+	}
+}
+
+func TestQoderKimiK31ProAttributionHeadersAppSceneAndModelNotFound(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	authDir, err := ensureAuthDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentialPath := filepath.Join(authDir, "qoder-kimi.json")
+	credential := map[string]any{
+		"type": ProviderQoder, "access_token": "valid-access", "refresh_token": "refresh", "user_id": "user-kimi",
+		"machine_id": "machine-kimi", "email": "kimi@example.com", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+	}
+	rawCred, _ := json.Marshal(credential)
+	if err := os.WriteFile(credentialPath, rawCred, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type capturedRequest struct {
+		headers http.Header
+		body    map[string]any
+	}
+	captured := make(chan capturedRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/algo/api/v2/model/list":
+			if request.Header.Get("Cosy-Version") != qoderIDEVersion || request.Header.Get("Cosy-Scene") != "assistant" {
+				t.Errorf("discovery headers = version:%q scene:%q", request.Header.Get("Cosy-Version"), request.Header.Get("Cosy-Scene"))
+			}
+			_ = json.NewEncoder(writer).Encode(map[string]any{
+				"chat": []any{
+					map[string]any{"key": "auto", "enable": true, "display_name": "Auto", "source": "system"},
+					map[string]any{"key": "kmodel_latest", "enable": true, "display_name": "Kimi-K3.1-Pro", "price_factor": 1.4, "source": "system"},
+					map[string]any{"key": "smodel", "enable": false, "display_name": "Sonus", "source": "system"},
+				},
+				"app": []any{
+					map[string]any{"key": "kmodel_latest", "enable": true, "display_name": "App Override", "price_factor": 9.9, "source": "system"},
+					map[string]any{"key": "smodel", "enable": true, "display_name": "Sonus", "source": "system"},
+					map[string]any{"key": "lmodel", "enable": true, "display_name": "QoDuck", "source": "system"},
+				},
+			})
+		case "/algo/api/v2/service/pro/sse/agent_chat_generation":
+			encoded, _ := io.ReadAll(request.Body)
+			decoded, decErr := decodeQoderBody(string(encoded))
+			if decErr != nil {
+				t.Errorf("decode upstream request: %v", decErr)
+				http.Error(writer, "decode failed", http.StatusBadRequest)
+				return
+			}
+			var body map[string]any
+			_ = json.Unmarshal(decoded, &body)
+			captured <- capturedRequest{headers: request.Header.Clone(), body: body}
+			writer.Header().Set("Content-Type", "text/event-stream")
+			writeQoderTestSSE(writer, map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "ok"}}}})
+			writeQoderTestSSE(writer, map[string]any{
+				"choices": []any{map[string]any{"finish_reason": "stop", "delta": map[string]any{}}},
+				"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 12, "cached_tokens": 40},
+			})
+			_, _ = io.WriteString(writer, "data: [DONE]\n\n")
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	originalAPI, originalCenter := qoderAPIBaseURL, qoderCenterBaseURL
+	qoderAPIBaseURL, qoderCenterBaseURL = server.URL, server.URL
+	t.Cleanup(func() { qoderAPIBaseURL, qoderCenterBaseURL = originalAPI, originalCenter })
+
+	rt, err := StartOAuth(context.Background(), ProviderQoder, "", filepath.Base(credentialPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+
+	// chat takes precedence over app (smodel stays disabled, kmodel_latest keeps chat name/price),
+	// while app-only lmodel is appended.
+	if got := strings.Join(rt.Models(), ","); got != "auto,kmodel_latest,lmodel" {
+		t.Fatalf("models = %q, want auto,kmodel_latest,lmodel", got)
+	}
+	if rt.ModelDisplayNames()["kmodel_latest"] != "Kimi-K3.1-Pro" || rt.ModelDisplayNames()["lmodel"] != "QoDuck" {
+		t.Fatalf("display names = %+v", rt.ModelDisplayNames())
+	}
+	if detail := rt.ModelDetails()["kmodel_latest"]; detail.RateMultiplier == nil || *detail.RateMultiplier != 1.4 {
+		t.Fatalf("kmodel_latest price_factor overwritten by app scene: %+v", detail)
+	}
+
+	// Request with spaced display name maps to kmodel_latest and sends business.model_key + CLI headers.
+	reqBody := []byte(`{"model":"Kimi K3.1 Pro","stream":false,"input":[{"role":"user","content":"hi"}]}`)
+	req, _ := http.NewRequest(http.MethodPost, rt.Endpoint()+"/responses", bytes.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer "+rt.APIKey())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Kimi request status=%d body=%s", resp.StatusCode, respBody)
+	}
+
+	up := <-captured
+	if up.headers.Get("X-Model-Key") != "kmodel_latest" ||
+		up.headers.Get("Cosy-Version") != qoderIDEVersion ||
+		up.headers.Get("Cosy-Scene") != "assistant" ||
+		up.headers.Get("Cosy-Business-Product") != "cli" ||
+		up.headers.Get("Cosy-Business-Type") != "agent" {
+		t.Fatalf("upstream headers = %+v", up.headers)
+	}
+	mc := up.body["model_config"].(map[string]any)
+	biz := up.body["business"].(map[string]any)
+	if mc["key"] != "kmodel_latest" || biz["model_key"] != "kmodel_latest" || biz["version"] != qoderIDEVersion {
+		t.Fatalf("upstream model attribution mismatch: model_config=%+v business=%+v", mc, biz)
+	}
+	usage, ok := rt.Usage().Snapshot()
+	if !ok || len(usage) != 1 || usage[0].Model != "Kimi-K3.1-Pro" || usage[0].InputTokens != 60 || usage[0].CacheReadTokens != 40 || usage[0].OutputTokens != 12 {
+		t.Fatalf("top-level cached_tokens usage = %+v", usage)
+	}
+
+	// Disabled model returns 404 model_not_found instead of silently falling back to auto.
+	disabledReq, _ := http.NewRequest(http.MethodPost, rt.Endpoint()+"/responses", bytes.NewReader([]byte(`{"model":"smodel","stream":false,"input":"hi"}`)))
+	disabledReq.Header.Set("Authorization", "Bearer "+rt.APIKey())
+	disabledReq.Header.Set("Content-Type", "application/json")
+	disabledResp, err := http.DefaultClient.Do(disabledReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledBody, _ := io.ReadAll(disabledResp.Body)
+	_ = disabledResp.Body.Close()
+	if disabledResp.StatusCode != http.StatusNotFound || !strings.Contains(string(disabledBody), `"model_not_found"`) {
+		t.Fatalf("disabled model response = %d %s, want 404 model_not_found", disabledResp.StatusCode, disabledBody)
+	}
+}
+
+func TestQoderCatalogFallbackPreservesConfiguredKimiWithoutDowngradingToAuto(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	authDir, err := ensureAuthDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentialPath := filepath.Join(authDir, "qoder-fallback.json")
+	credential := map[string]any{
+		"type": ProviderQoder, "access_token": "valid-access", "refresh_token": "refresh", "user_id": "user-fb",
+		"machine_id": "machine-fb", "email": "fb@example.com", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+	}
+	rawCred, _ := json.Marshal(credential)
+	if err := os.WriteFile(credentialPath, rawCred, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gotModels := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/algo/api/v2/model/list":
+			http.Error(writer, "upstream temporary error", http.StatusInternalServerError)
+		case "/algo/api/v2/service/pro/sse/agent_chat_generation":
+			encoded, _ := io.ReadAll(request.Body)
+			decoded, _ := decodeQoderBody(string(encoded))
+			var body map[string]any
+			_ = json.Unmarshal(decoded, &body)
+			biz, _ := body["business"].(map[string]any)
+			gotModels <- fmt.Sprintf("%s|%v", request.Header.Get("X-Model-Key"), biz["model_key"])
+			writer.Header().Set("Content-Type", "text/event-stream")
+			writeQoderTestSSE(writer, map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "ok"}}}})
+			writeQoderTestSSE(writer, map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "delta": map[string]any{}}}})
+			_, _ = io.WriteString(writer, "data: [DONE]\n\n")
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	originalAPI, originalCenter := qoderAPIBaseURL, qoderCenterBaseURL
+	qoderAPIBaseURL, qoderCenterBaseURL = server.URL, server.URL
+	t.Cleanup(func() { qoderAPIBaseURL, qoderCenterBaseURL = originalAPI, originalCenter })
+
+	rt, err := StartOAuth(context.Background(), ProviderQoder, "auto,kmodel_latest[1m]", filepath.Base(credentialPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+
+	if !rt.ModelCatalogIsFallback() {
+		t.Fatal("expected ModelCatalogIsFallback() == true when /model/list fails")
+	}
+	hasKimi := false
+	for _, id := range rt.Models() {
+		if id == "kmodel_latest" {
+			hasKimi = true
+			break
+		}
+	}
+	if !hasKimi {
+		t.Fatalf("fallback runtime dropped configured kmodel_latest: %v", rt.Models())
+	}
+
+	for _, requested := range []string{"kmodel_latest", "Kimi-K3.1-Pro"} {
+		req, _ := http.NewRequest(http.MethodPost, rt.Endpoint()+"/responses", bytes.NewReader([]byte(fmt.Sprintf(`{"model":%q,"stream":false,"input":"hi"}`, requested))))
+		req.Header.Set("Authorization", "Bearer "+rt.APIKey())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fallback request %q failed: %d %s", requested, resp.StatusCode, body)
+		}
+		if routed := <-gotModels; routed != "kmodel_latest|kmodel_latest" {
+			t.Fatalf("fallback request %q routed as %q, want kmodel_latest|kmodel_latest", requested, routed)
+		}
 	}
 }
 

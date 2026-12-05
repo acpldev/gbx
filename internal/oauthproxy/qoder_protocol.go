@@ -23,7 +23,9 @@ import (
 )
 
 const (
-	qoderIDEVersion      = "1.1.3"
+	// Qoder's gateway gates newer models on the COSY CLI version; keep
+	// Cosy-Version and business.version aligned with a current qodercli release.
+	qoderIDEVersion      = "1.1.104"
 	qoderClientType      = "5"
 	qoderDataPolicy      = "disagree"
 	qoderLoginVersion    = "v2"

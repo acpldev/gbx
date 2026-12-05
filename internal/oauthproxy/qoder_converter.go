@@ -45,18 +45,33 @@ type qoderToolCall struct {
 	} `json:"function"`
 }
 
+type qoderModelNotFoundError struct {
+	model string
+}
+
+func (e *qoderModelNotFoundError) Error() string {
+	return fmt.Sprintf("Qoder model %q is not available in this account's catalog", e.model)
+}
+
 func convertResponsesToQoder(raw []byte, catalog []qoderModel) (*qoderConvertedRequest, error) {
 	return convertResponsesToQoderWithSession(raw, catalog, "")
 }
 
 func convertResponsesToQoderWithSession(raw []byte, catalog []qoderModel, httpSessionID string) (*qoderConvertedRequest, error) {
+	return convertResponsesToQoderWithOptions(raw, catalog, httpSessionID, false)
+}
+
+func convertResponsesToQoderWithOptions(raw []byte, catalog []qoderModel, httpSessionID string, catalogFallback bool) (*qoderConvertedRequest, error) {
 	request, err := parseResponsesRequest(raw)
 	if err != nil {
 		return nil, err
 	}
-	model, ok := qoderSelectModel(request.Model, catalog)
+	model, ok := qoderSelectModelWithOptions(request.Model, catalog, catalogFallback)
 	if !ok {
-		return nil, fmt.Errorf("Qoder has no available models")
+		if len(catalog) == 0 && !catalogFallback {
+			return nil, fmt.Errorf("Qoder has no available models")
+		}
+		return nil, &qoderModelNotFoundError{model: strings.TrimSpace(request.Model)}
 	}
 	if err := validateQoderTurns(request.Turns); err != nil {
 		return nil, err
@@ -79,11 +94,14 @@ func convertResponsesToQoderWithSession(raw []byte, catalog []qoderModel, httpSe
 	if model.MaxTokens > 0 && maxTokens > model.MaxTokens {
 		maxTokens = model.MaxTokens
 	}
-	modelConfig := make(map[string]any, len(model.Config)+3)
+	modelConfig := make(map[string]any, len(model.Config)+4)
 	for key, value := range model.Config {
 		modelConfig[key] = value
 	}
 	modelConfig["key"] = model.ID
+	if _, exists := modelConfig["display_name"]; !exists && strings.TrimSpace(model.Name) != "" {
+		modelConfig["display_name"] = strings.TrimSpace(model.Name)
+	}
 	if _, exists := modelConfig["is_reasoning"]; !exists {
 		modelConfig["is_reasoning"] = model.Reasoning
 	}
@@ -172,13 +190,14 @@ func convertResponsesToQoderWithSession(raw []byte, catalog []qoderModel, httpSe
 		},
 		"model_config": modelConfig,
 		"business": map[string]any{
-			"product":  "cli",
-			"version":  "1.0.0",
-			"type":     "agent",
-			"stage":    "start",
-			"id":       uuid.NewString(),
-			"name":     qoderPrefix(lastUser, 30),
-			"begin_at": time.Now().UnixMilli(),
+			"product":   "cli",
+			"version":   qoderIDEVersion,
+			"type":      "agent",
+			"stage":     "start",
+			"id":        uuid.NewString(),
+			"name":      qoderPrefix(lastUser, 30),
+			"begin_at":  time.Now().UnixMilli(),
+			"model_key": model.ID,
 		},
 	}
 	adapter := request.adapter(model.ID)
@@ -223,29 +242,253 @@ func validateQoderTurns(turns []conversationTurn) error {
 	return nil
 }
 
+// qoderKnownAliases maps normalized display names to upstream Qoder keys only
+// as a secondary fallback when the live catalog's own IDs and display_name
+// values do not match directly.
+var qoderKnownAliases = map[string]string{
+	"kimik3.1pro":     "kmodel_latest",
+	"kimik3":          "kmodel_latest",
+	"kimik2.8preview": "kmodel",
+	"qwen4max":        "qmodel_latest",
+	"qwen3.8max":      "qmodel_38max",
+	"qwen3.8flash":    "qfmodel",
+	"qwen3.7max":      "qmodel_latest",
+	"qwen3.7plus":     "qmodel",
+	"glm5.4":          "gmodel_latest",
+	"glm5.3":          "gmodel",
+	"glm5.3flash":     "gfmodel",
+	"deepseekv4pro":   "dmodel",
+	"deepseekflash":   "dfmodel",
+	"deepseekv4flash": "dfmodel",
+	"minimaxm3":       "mmodel",
+	"sonus":           "smodel",
+	"cantus":          "cmodel",
+	"qoduck":          "lmodel",
+}
+
 func qoderSelectModel(requested string, catalog []qoderModel) (qoderModel, bool) {
+	return qoderSelectModelWithOptions(requested, catalog, false)
+}
+
+func qoderSelectModelWithOptions(requested string, catalog []qoderModel, catalogFallback bool) (qoderModel, bool) {
 	base := stripContextModelSuffix(strings.TrimSpace(requested))
-	for _, model := range catalog {
-		if strings.EqualFold(model.ID, base) {
-			return model, true
+	if base == "" {
+		if len(catalog) > 0 {
+			return catalog[0], true
+		}
+		return qoderModel{}, false
+	}
+
+	idCandidates, nameCandidates := qoderModelCandidates(base)
+
+	for _, candidate := range idCandidates {
+		for _, model := range catalog {
+			if strings.EqualFold(strings.TrimSpace(model.ID), candidate) {
+				return model, true
+			}
 		}
 	}
-	for _, model := range catalog {
-		if strings.EqualFold(strings.TrimSpace(model.Name), base) {
-			return model, true
+	for _, candidate := range nameCandidates {
+		for _, model := range catalog {
+			if strings.EqualFold(strings.TrimSpace(model.Name), candidate) {
+				return model, true
+			}
 		}
 	}
-	ids := make([]string, 0, len(catalog))
-	for _, model := range catalog {
-		ids = append(ids, model.ID)
-	}
-	selected := modelrouting.MapModel(base, "", ids)
-	for _, model := range catalog {
-		if strings.EqualFold(model.ID, selected) {
-			return model, true
+	for _, candidate := range append(append([]string(nil), nameCandidates...), idCandidates...) {
+		want := qoderNormalizeModelAlias(candidate)
+		if want == "" {
+			continue
+		}
+		var matched qoderModel
+		matches := 0
+		for _, model := range catalog {
+			if qoderNormalizeModelAlias(model.Name) == want || qoderNormalizeModelAlias(model.ID) == want {
+				matched = model
+				matches++
+			}
+		}
+		if matches == 1 {
+			return matched, true
 		}
 	}
+
+	aliasKey := ""
+	aliasName := ""
+	for _, candidate := range append(append([]string(nil), nameCandidates...), idCandidates...) {
+		if mapped, ok := qoderKnownAliases[qoderNormalizeModelAlias(candidate)]; ok {
+			aliasKey = mapped
+			aliasName = candidate
+			for _, model := range catalog {
+				if strings.EqualFold(strings.TrimSpace(model.ID), mapped) {
+					return model, true
+				}
+			}
+			break
+		}
+	}
+
+	if qoderIsClaudeTierRequest(base) && len(catalog) > 0 {
+		ids := make([]string, 0, len(catalog))
+		for _, model := range catalog {
+			ids = append(ids, model.ID)
+		}
+		selected := modelrouting.MapModel(base, "", ids)
+		for _, model := range catalog {
+			if strings.EqualFold(model.ID, selected) {
+				return model, true
+			}
+		}
+	}
+
+	if catalogFallback {
+		targetID := aliasKey
+		targetName := aliasName
+		if targetID == "" {
+			targetID = qoderFallbackTargetID(base)
+		}
+		if targetID != "" {
+			return qoderSynthesizeFallbackModel(targetID, targetName), true
+		}
+	}
+
 	return qoderModel{}, false
+}
+
+func qoderModelCandidates(base string) (idCandidates, nameCandidates []string) {
+	seenID := make(map[string]bool)
+	seenName := make(map[string]bool)
+	addID := func(value string) {
+		value = stripContextModelSuffix(strings.TrimSpace(value))
+		if value == "" {
+			return
+		}
+		key := strings.ToLower(value)
+		if !seenID[key] {
+			seenID[key] = true
+			idCandidates = append(idCandidates, value)
+		}
+	}
+	addName := func(value string) {
+		value = stripContextModelSuffix(strings.TrimSpace(value))
+		if value == "" {
+			return
+		}
+		key := strings.ToLower(value)
+		if !seenName[key] {
+			seenName[key] = true
+			nameCandidates = append(nameCandidates, value)
+		}
+	}
+
+	addID(base)
+	addName(base)
+
+	if strings.HasSuffix(base, ")") {
+		if open := strings.LastIndex(base, "("); open > 0 {
+			outer := strings.TrimSpace(base[:open])
+			inner := stripContextModelSuffix(strings.TrimSpace(base[open+1 : len(base)-1]))
+			if inner != "" {
+				addID(inner)
+				if idx := strings.LastIndex(inner, "/"); idx >= 0 && idx+1 < len(inner) {
+					addID(inner[idx+1:])
+				}
+			}
+			if outer != "" {
+				addName(outer)
+				if idx := strings.LastIndex(outer, "/"); idx >= 0 && idx+1 < len(outer) {
+					addName(outer[idx+1:])
+				}
+			}
+		}
+	}
+	if idx := strings.LastIndex(base, "/"); idx >= 0 && idx+1 < len(base) {
+		tail := base[idx+1:]
+		addID(tail)
+		addName(tail)
+	}
+	return idCandidates, nameCandidates
+}
+
+func qoderFallbackTargetID(base string) string {
+	if strings.HasSuffix(base, ")") {
+		if open := strings.LastIndex(base, "("); open > 0 {
+			inner := stripContextModelSuffix(strings.TrimSpace(base[open+1 : len(base)-1]))
+			if inner != "" {
+				if idx := strings.LastIndex(inner, "/"); idx >= 0 && idx+1 < len(inner) {
+					inner = strings.TrimSpace(inner[idx+1:])
+				}
+				if inner != "" {
+					return inner
+				}
+			}
+		}
+	}
+	if idx := strings.LastIndex(base, "/"); idx >= 0 && idx+1 < len(base) {
+		if tail := stripContextModelSuffix(strings.TrimSpace(base[idx+1:])); tail != "" {
+			return tail
+		}
+	}
+	return base
+}
+
+func qoderNormalizeModelAlias(value string) string {
+	value = strings.ToLower(strings.TrimSpace(stripContextModelSuffix(value)))
+	if value == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(value))
+	for _, r := range value {
+		switch r {
+		case '-', '_', ' ', '\t', '\n', '\r':
+			continue
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+func qoderIsClaudeTierRequest(base string) bool {
+	lower := strings.ToLower(strings.TrimSpace(base))
+	if idx := strings.LastIndex(lower, "/"); idx >= 0 && idx+1 < len(lower) {
+		lower = strings.TrimSpace(lower[idx+1:])
+	}
+	if lower == "claude" || strings.HasPrefix(lower, "claude-") {
+		return true
+	}
+	switch lower {
+	case modelrouting.TierOpus, modelrouting.TierSonnet, modelrouting.TierHaiku, modelrouting.TierFable:
+		return true
+	}
+	for _, tier := range []string{"-opus", "-sonnet", "-haiku", "-fable"} {
+		if strings.Contains(lower, tier) {
+			return true
+		}
+	}
+	return false
+}
+
+func qoderSynthesizeFallbackModel(id, name string) qoderModel {
+	id = stripContextModelSuffix(strings.TrimSpace(id))
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = id
+	}
+	return qoderModel{
+		ID:            id,
+		Name:          name,
+		ContextWindow: 200_000,
+		MaxTokens:     32_768,
+		Source:        "system",
+		Config: map[string]any{
+			"key":               id,
+			"display_name":      name,
+			"max_output_tokens": 32_768,
+			"source":            "system",
+		},
+	}
 }
 
 func qoderTransformTools(tools []conversationTool) ([]any, error) {
