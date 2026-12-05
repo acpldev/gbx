@@ -389,7 +389,6 @@ jobs:
         if: steps.pin.outputs.unpublished != '' && github.ref_type == 'tag'
         env:
           TAG: ${{ steps.pin.outputs.tag }}
-          GBX_VERSION: ${{ needs.prepare.outputs.version }}
           MISSING: ${{ steps.pin.outputs.unpublished }}
         run: |
           revision="$(tr -d '[:space:]' < third_party/grok-build/REVISION)"
@@ -397,7 +396,7 @@ jobs:
           upstream_version="$(cat "dist/${first#*=}.version")"
           # The platform jobs race to create the release; losing is fine.
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "gbx $GBX_VERSION" \
+            --title "gbx-runtime v$upstream_version (${revision:0:12})" \
             --notes "Unofficial third-party runtime archive for gbx (not affiliated with or endorsed by xAI). Built without modification from open-source upstream https://github.com/xai-org/grok-build/tree/$revision (Apache-2.0, upstream v$upstream_version). gbx downloads these archives and verifies them against the SHA-256 compiled into gbx." 2>/dev/null \
             || gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null
           files=()
