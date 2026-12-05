@@ -233,7 +233,7 @@ func TestProviderSetDefaultModelFlag(t *testing.T) {
 			if c == nil {
 				continue
 			}
-			for _, name := range []string{"default-model", "refresh-models"} {
+			for _, name := range []string{"default-model", "helper-model", "refresh-models"} {
 				if f := c.Flags().Lookup(name); f != nil {
 					if name == "refresh-models" {
 						_ = f.Value.Set("false")
@@ -281,6 +281,33 @@ func TestProviderSetDefaultModelFlag(t *testing.T) {
 	resetSetFlags()
 	if _, err := executeCommand(RootCmd(), "set", "default", "-m", "m"); err == nil {
 		t.Fatal("expected error for default provider")
+	}
+	resetSetFlags()
+
+	// 5. Helper model alone, then together with -m, then cleared.
+	if _, err := executeCommand(RootCmd(), "set", "beta", "--helper-model", " cheap-a "); err != nil {
+		t.Fatalf("gbx set beta --helper-model: %v", err)
+	}
+	resetSetFlags()
+	if got := loadProviders(t).Providers["beta"]; got.HelperModel != "cheap-a" || got.DefaultModel != "" {
+		t.Fatalf("beta helper/default = %q/%q, want cheap-a/empty", got.HelperModel, got.DefaultModel)
+	}
+	if _, err := executeCommand(RootCmd(), "set", "beta", "-m", "big", "--helper-model", "cheap-b"); err != nil {
+		t.Fatalf("gbx set beta -m --helper-model: %v", err)
+	}
+	resetSetFlags()
+	if got := loadProviders(t).Providers["beta"]; got.HelperModel != "cheap-b" || got.DefaultModel != "big" {
+		t.Fatalf("beta helper/default = %q/%q, want cheap-b/big", got.HelperModel, got.DefaultModel)
+	}
+	if _, err := executeCommand(RootCmd(), "set", "beta", "--helper-model", ""); err != nil {
+		t.Fatalf("gbx set beta --helper-model '': %v", err)
+	}
+	resetSetFlags()
+	if got := loadProviders(t).Providers["beta"]; got.HelperModel != "" || got.DefaultModel != "big" {
+		t.Fatalf("cleared beta helper/default = %q/%q, want empty/big", got.HelperModel, got.DefaultModel)
+	}
+	if _, err := executeCommand(RootCmd(), "set", "--refresh-models", "--helper-model", "x"); err == nil || !strings.Contains(err.Error(), "--helper-model") {
+		t.Fatalf("refresh+helper error = %v, want conflict", err)
 	}
 	resetSetFlags()
 }

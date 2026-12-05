@@ -100,6 +100,9 @@ func printProviderDetails(out io.Writer, cfg *provider.Config, names []string, p
 		}
 		fmt.Fprintf(out, "    Endpoint : %s\n", p.Endpoint)
 		fmt.Fprintf(out, "    Default  : %s\n", providerDefaultModelSummary(p))
+		if helper := strings.TrimSpace(p.HelperModel); helper != "" {
+			fmt.Fprintf(out, "    Helper   : %s\n", helper)
+		}
 		fmt.Fprintf(out, "    Effort   : %s\n", providerEffortSummary(p))
 		fmt.Fprintf(out, "    Fast     : %s\n", providerFastSummary(p))
 		fmt.Fprintf(out, "    Context  : %s\n", providerOneMSummary(p))

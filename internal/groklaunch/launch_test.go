@@ -62,6 +62,80 @@ func TestConfigOverlayConfinesAllowedModelsAndSubagentInheritance(t *testing.T) 
 	}
 }
 
+func TestConfigOverlayRoutesSideCallsToHelperModel(t *testing.T) {
+	p := provider.Provider{
+		Name:        "gw",
+		Type:        "openai",
+		Model:       "big-model, cheap-model",
+		HelperModel: "Cheap-Model[1m]",
+	}
+	overlay := modelOverlay(p, "big-model", "big-model", "cheap-model")
+	models := overlay["models"].(map[string]any)
+	for key, want := range map[string]string{
+		"default":           "big-model",
+		"web_search":        "big-model",
+		"image_description": "big-model",
+		"session_summary":   "cheap-model",
+		"prompt_suggestion": "cheap-model",
+	} {
+		if models[key] != want {
+			t.Fatalf("models[%q] = %v, want %s", key, models[key], want)
+		}
+	}
+	allowed, _ := models["allowed_models"].([]string)
+	if !slices.Contains(allowed, "cheap-model") {
+		t.Fatalf("allowed_models = %v, want helper model included", allowed)
+	}
+
+	// A helper model outside the pool is still allowed so Grok accepts the pin.
+	p.HelperModel = "tiny"
+	models = modelOverlay(p, "big-model")["models"].(map[string]any)
+	if models["session_summary"] != "tiny" || !slices.Contains(models["allowed_models"].([]string), "tiny") {
+		t.Fatalf("models = %v, want tiny pinned and allowed", models)
+	}
+}
+
+func TestBuildGrokProcessEnvKeepsSideCallsLocalAndOptIn(t *testing.T) {
+	envMap := func(env []string) map[string]string {
+		out := make(map[string]string, len(env))
+		for _, entry := range env {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	p := provider.Provider{Name: "gw", Endpoint: "http://127.0.0.1:4321/v1", APIKey: "sk-session"}
+	got := envMap(buildGrokProcessEnv([]string{"GROK_XAI_API_BASE_URL=https://api.x.ai/v1", "PATH=/bin"}, p, "", ""))
+	for key, want := range map[string]string{
+		"GROK_MODELS_BASE_URL":    p.Endpoint,
+		"GROK_XAI_API_BASE_URL":   p.Endpoint,
+		"GROK_PROMPT_SUGGESTIONS": "false",
+		"GROK_TURN_SUMMARY":       "0",
+		"XAI_API_KEY":             "sk-session",
+		"PATH":                    "/bin",
+	} {
+		if got[key] != want {
+			t.Fatalf("env[%s] = %q, want %q", key, got[key], want)
+		}
+	}
+
+	// The user's environment and provider env re-enable side calls.
+	p.Env = map[string]string{"GROK_TURN_SUMMARY": "1"}
+	got = envMap(buildGrokProcessEnv([]string{"GROK_PROMPT_SUGGESTIONS=true"}, p, "", ""))
+	if got["GROK_PROMPT_SUGGESTIONS"] != "true" || got["GROK_TURN_SUMMARY"] != "1" {
+		t.Fatalf("user overrides lost: %v", got)
+	}
+
+	// Grok's own login (no gbx endpoint) keeps upstream defaults.
+	got = envMap(buildGrokProcessEnv(nil, provider.Provider{Name: "default"}, "", ""))
+	for _, key := range []string{"GROK_XAI_API_BASE_URL", "GROK_PROMPT_SUGGESTIONS", "GROK_TURN_SUMMARY"} {
+		if _, ok := got[key]; ok {
+			t.Fatalf("default provider env sets %s: %v", key, got)
+		}
+	}
+}
+
 func TestBrowserEnvironmentFailClosedAllowlist(t *testing.T) {
 	inherited := []string{
 		"PATH=/usr/bin",

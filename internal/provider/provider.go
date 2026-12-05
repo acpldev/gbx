@@ -121,8 +121,12 @@ type Provider struct {
 	Model string `yaml:"model"`
 	// DefaultModel pins the preferred initial model ID within (or in addition to)
 	// the configured model pool. Empty means the first model in the pool.
-	DefaultModel string            `yaml:"defaultModel,omitempty"`
-	Env          map[string]string `yaml:"env,omitempty"`
+	DefaultModel string `yaml:"defaultModel,omitempty"`
+	// HelperModel pins Grok Build's side calls (session titles and next-prompt
+	// suggestions) to one model, usually a cheaper one. Empty keeps them on the
+	// launch default model.
+	HelperModel string            `yaml:"helperModel,omitempty"`
+	Env         map[string]string `yaml:"env,omitempty"`
 	// AnthropicAuth is retained when editing saved legacy providers.
 	AnthropicAuth string `yaml:"anthropicAuth,omitempty"`
 	// OAuthProvider selects an embedded subscription runtime. Supported

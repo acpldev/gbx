@@ -88,7 +88,7 @@ gbx --provider deepseek -p "你好"   # 仅本次使用 deepseek，不改变默�
 
 | 命令 | 作用 |
 |---|---|
-| `gbx set [name]` | 新增 / 修改 provider（TUI）；`-m <model>` 直接设置默认模型 |
+| `gbx set [name]` | 新增 / 修改 provider（TUI）；`-m <model>` 直接设置默认模型，`--helper-model <model>` 设置辅助模型 |
 | `gbx ls [-a]` / `gbx use <name>` / `gbx preview [name]` | 列出 / 切换 / 预览 Grok 配置；`gbx use default` 使用 Grok Build 自身登录 |
 | `gbx --provider <name> [Grok 参数]` | 本次启动指定 provider，不改变默认选择 |
 | `gbx oauth <name> [alias]` / `gbx oauth prune` | 订阅登录 / 清理未使用凭据 |
@@ -155,6 +155,7 @@ GBX 在 `127.0.0.1` 提供 Responses 和 Chat Completions。每个代理使用�
 - `~/.gbx/auth/*.json` 保存 OAuth 凭据，权限为 0600。
 - API-key provider 的 `type` 可选 `openai`（Chat Completions）或 `openai_responses`。OAuth provider 由其后端决定。
 - 每个 provider 可设置默认模型：`gbx set -m <model>`，或在 TUI 中设置「默认模型」。Grok Build 启动、Codex 与 `gbx serve` 优先使用它；未设置时取模型池中的第一个模型。
+- 辅助模型：`gbx set --helper-model <model>` 让 Grok Build 的会话标题、下一句提示等附带请求固定走一个便宜模型，不随 `/model` 切换；传空字符串清除。通过 gbx provider 启动时，默认关闭每轮额外的「下一句提示」和「Dashboard 摘要」请求；如需恢复，可在环境变量或 provider env 中设置 `GROK_PROMPT_SUGGESTIONS=true` / `GROK_TURN_SUMMARY=1`。
 - `gbx preview`（或 `gbx provider preview`）显示传给 Grok Build 的默认模型、辅助模型和 reasoning effort。
 - Codex 上下文预设为 Default、Balanced 500K 和 Balanced 800K。
 
@@ -258,7 +259,7 @@ Extra arguments reach Grok Build and can start a billed session. Put `--provider
 
 | Command | Purpose |
 |---|---|
-| `gbx set [name]` | Add / edit a provider (TUI); `-m <model>` sets the default model directly |
+| `gbx set [name]` | Add / edit a provider (TUI); `-m <model>` sets the default model directly, `--helper-model <model>` the helper model |
 | `gbx ls [-a]` / `gbx use <name>` / `gbx preview [name]` | List / switch / preview Grok overlay; `gbx use default` uses Grok Build's own login |
 | `gbx --provider <name> [Grok args]` | Use a provider for one launch without changing the selection |
 | `gbx oauth <name> [alias]` / `gbx oauth prune` | Subscription login / remove unused credentials |
@@ -325,6 +326,7 @@ GBX serves Responses and Chat Completions on `127.0.0.1` with a random per-sessi
 - `~/.gbx/auth/*.json` stores OAuth credentials with 0600 permissions.
 - Use `openai` for Chat Completions or `openai_responses` for a Responses API-key provider. An OAuth backend determines its own protocol.
 - Each provider can set a default model with `gbx set -m <model>` or the TUI's Default Model field. Grok Build launches, Codex and `gbx serve` use it first; if unset, the first model in the pool is used.
+- Helper model: `gbx set --helper-model <model>` pins Grok Build's side calls (session titles, next-prompt suggestions) to one cheaper model that does not follow `/model`; pass an empty string to clear it. Launches through a gbx provider turn off the per-turn next-prompt suggestion and dashboard summary requests by default; set `GROK_PROMPT_SUGGESTIONS=true` / `GROK_TURN_SUMMARY=1` in your environment or the provider env to bring them back.
 - `gbx preview` (or `gbx provider preview`) displays the default and helper models and reasoning effort sent to Grok Build.
 - Codex context presets are Default, Balanced 500K, and Balanced 800K.
 

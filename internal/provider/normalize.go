@@ -91,6 +91,10 @@ func NormalizeProvider(p *Provider) bool {
 		p.DefaultModel = def
 		changed = true
 	}
+	if helper := NormalizeModelID(p.HelperModel); helper != p.HelperModel {
+		p.HelperModel = helper
+		changed = true
+	}
 	return changed
 }
 

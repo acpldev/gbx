@@ -216,20 +216,43 @@ func NormalizeReasoningEffort(level string) string {
 	}
 }
 
+// resolveGrokHelperModel returns the model for Grok's side calls (titles and
+// prompt suggestions): the provider's HelperModel matched case-insensitively
+// against the runtime catalog, or the default model when none is configured.
+func resolveGrokHelperModel(p provider.Provider, defaultModel string, runtimeModels []string) string {
+	helper := provider.StripContextSuffix(provider.NormalizeModelID(p.HelperModel))
+	if helper == "" {
+		return defaultModel
+	}
+	for _, rm := range runtimeModels {
+		if stripped := provider.StripContextSuffix(rm); strings.EqualFold(stripped, helper) {
+			return stripped
+		}
+	}
+	return helper
+}
+
 func modelOverlay(p provider.Provider, defaultModel string, runtimeModels ...string) map[string]any {
 	modelsCfg := make(map[string]any)
 	if defaultModel != "" {
 		modelsCfg["default"] = defaultModel
 		modelsCfg["web_search"] = defaultModel
 		modelsCfg["image_description"] = defaultModel
-		modelsCfg["session_summary"] = defaultModel
-		modelsCfg["prompt_suggestion"] = defaultModel
 	}
-	allowed := make([]string, 0, 1+len(runtimeModels))
+	helperModel := resolveGrokHelperModel(p, defaultModel, runtimeModels)
+	if helperModel != "" {
+		modelsCfg["session_summary"] = helperModel
+		modelsCfg["prompt_suggestion"] = helperModel
+	}
+	allowed := make([]string, 0, 2+len(runtimeModels))
 	seen := make(map[string]struct{})
-	if def := strings.TrimSpace(defaultModel); def != "" {
-		allowed = append(allowed, def)
-		seen[def] = struct{}{}
+	for _, pinned := range []string{defaultModel, helperModel} {
+		if id := strings.TrimSpace(pinned); id != "" {
+			if _, ok := seen[id]; !ok {
+				allowed = append(allowed, id)
+				seen[id] = struct{}{}
+			}
+		}
 	}
 	for _, id := range resolveGrokAllowedModels(p, runtimeModels...) {
 		if _, ok := seen[id]; ok {
@@ -272,6 +295,17 @@ var reservedEnv = map[string]struct{}{
 	"GROK_IMAGE_DESCRIPTION_MODEL":  {},
 	"GROK_SESSION_SUMMARY_MODEL":    {},
 	"GROK_PROMPT_SUGGESTIONS_MODEL": {},
+	// Grok probes {xai_api_base_url}/api-key with XAI_API_KEY at startup; the
+	// gbx session key must stay on loopback.
+	"GROK_XAI_API_BASE_URL": {},
+}
+
+// gbxSideCallDefaults turns off Grok Build helper requests that would bill
+// the user's provider on every turn: next-prompt suggestions and the
+// dashboard turn summary. The user's environment or provider env wins.
+var gbxSideCallDefaults = [][2]string{
+	{"GROK_PROMPT_SUGGESTIONS", "false"},
+	{"GROK_TURN_SUMMARY", "0"},
 }
 
 // ReservedEnvKey reports whether Grok routing owns a variable.
@@ -288,7 +322,8 @@ func buildGrokProcessEnv(inherited []string, p provider.Provider, configJSON, au
 	for key := range p.Env {
 		suppressed[key] = struct{}{}
 	}
-	env := make([]string, 0, len(inherited)+len(p.Env)+4)
+	present := make(map[string]struct{}, len(inherited)+len(p.Env))
+	env := make([]string, 0, len(inherited)+len(p.Env)+8)
 	for _, entry := range inherited {
 		key, _, ok := strings.Cut(entry, "=")
 		if !ok {
@@ -298,12 +333,14 @@ func buildGrokProcessEnv(inherited []string, p provider.Provider, configJSON, au
 		if _, drop := suppressedProcessEnvKey(suppressed, key); drop {
 			continue
 		}
+		present[key] = struct{}{}
 		env = append(env, entry)
 	}
 	for key, value := range p.Env {
 		if ReservedEnvKey(key) {
 			continue
 		}
+		present[key] = struct{}{}
 		env = append(env, key+"="+value)
 	}
 	if configJSON != "" {
@@ -314,6 +351,12 @@ func buildGrokProcessEnv(inherited []string, p provider.Provider, configJSON, au
 	}
 	if p.Endpoint != "" {
 		env = append(env, "GROK_MODELS_BASE_URL="+p.Endpoint)
+		env = append(env, "GROK_XAI_API_BASE_URL="+p.Endpoint)
+		for _, kv := range gbxSideCallDefaults {
+			if _, set := suppressedProcessEnvKey(present, kv[0]); !set {
+				env = append(env, kv[0]+"="+kv[1])
+			}
+		}
 	}
 	if p.APIKey != "" {
 		env = append(env, "XAI_API_KEY="+p.APIKey)

@@ -39,13 +39,18 @@ var setCmd = &cobra.Command{
 func registerProviderSetFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool("refresh-models", false, "Refresh models.dev metadata and its offline cache without editing providers")
 	cmd.Flags().StringP("default-model", "m", "", "Set or clear (empty string) the provider's default model ID without opening the TUI")
+	cmd.Flags().String("helper-model", "", "Set or clear (empty string) the model Grok Build uses for session titles and prompt suggestions")
 }
 
 func runProviderSetCommand(cmd *cobra.Command, args []string) error {
 	refresh, _ := cmd.Flags().GetBool("refresh-models")
 	defaultModelChanged := cmd.Flags().Changed("default-model")
+	helperModelChanged := cmd.Flags().Changed("helper-model")
 	if refresh && defaultModelChanged {
 		return fmt.Errorf("%s", locale.T("不能同时使用 --refresh-models 和 --default-model", "cannot combine --refresh-models with --default-model"))
+	}
+	if refresh && helperModelChanged {
+		return fmt.Errorf("%s", locale.T("不能同时使用 --refresh-models 和 --helper-model", "cannot combine --refresh-models with --helper-model"))
 	}
 	if refresh {
 		if len(args) != 0 {
@@ -53,14 +58,49 @@ func runProviderSetCommand(cmd *cobra.Command, args []string) error {
 		}
 		return refreshModelsDevMetadata(cmd.Context(), cmd.OutOrStdout())
 	}
-	if defaultModelChanged {
-		rawModel, _ := cmd.Flags().GetString("default-model")
-		return runSetProviderDefaultModel(cmd, args, rawModel)
+	if defaultModelChanged || helperModelChanged {
+		var fields []providerModelField
+		if defaultModelChanged {
+			rawModel, _ := cmd.Flags().GetString("default-model")
+			fields = append(fields, providerModelField{kind: providerDefaultModelField, raw: rawModel})
+		}
+		if helperModelChanged {
+			rawModel, _ := cmd.Flags().GetString("helper-model")
+			fields = append(fields, providerModelField{kind: providerHelperModelField, raw: rawModel})
+		}
+		return runSetProviderModelFields(cmd, args, fields)
 	}
 	return RunProviderSet(args)
 }
 
-func runSetProviderDefaultModel(cmd *cobra.Command, args []string, rawModel string) error {
+type providerModelFieldKind int
+
+const (
+	providerDefaultModelField providerModelFieldKind = iota
+	providerHelperModelField
+)
+
+type providerModelField struct {
+	kind providerModelFieldKind
+	raw  string
+}
+
+func (f providerModelField) flag() string {
+	if f.kind == providerHelperModelField {
+		return "--helper-model"
+	}
+	return "--default-model"
+}
+
+func (f providerModelField) apply(p *provider.Provider, value string) {
+	if f.kind == providerHelperModelField {
+		p.HelperModel = value
+		return
+	}
+	p.DefaultModel = value
+}
+
+func runSetProviderModelFields(cmd *cobra.Command, args []string, fields []providerModelField) error {
 	if len(args) > 1 {
 		return fmt.Errorf(locale.T("最多只能指定一个 Provider 名称（当前 %d 个）", "expected at most 1 provider name, got %d"), len(args))
 	}
@@ -75,27 +115,42 @@ func runSetProviderDefaultModel(cmd *cobra.Command, args []string, rawModel stri
 		target = strings.TrimSpace(cfg.ActiveProvider)
 	}
 	if target == "" || provider.IsDefaultProvider(target) {
-		return fmt.Errorf("%s", locale.T("请先指定 Provider 名称或先通过 gbx use 激活一个 Provider", "specify a provider name or activate one first before setting --default-model"))
+		return fmt.Errorf(locale.T("请先指定 Provider 名称或先通过 gbx use 激活一个 Provider，再使用 %s", "specify a provider name or activate one first before setting %s"), fields[0].flag())
 	}
-	normalized := provider.NormalizeModelID(rawModel)
+	normalized := make([]string, len(fields))
+	for i, field := range fields {
+		normalized[i] = provider.NormalizeModelID(field.raw)
+	}
 	var updated provider.Provider
 	if err := updateProvider(target, func(p *provider.Provider) error {
 		candidate := *p
-		candidate.DefaultModel = normalized
+		for i, field := range fields {
+			field.apply(&candidate, normalized[i])
+		}
 		if err := provider.ValidateRuntime(candidate); err != nil {
 			return err
 		}
-		p.DefaultModel = normalized
+		for i, field := range fields {
+			field.apply(p, normalized[i])
+		}
 		updated = *p
 		return nil
 	}); err != nil {
 		return err
 	}
 	out := cmd.OutOrStdout()
-	if normalized == "" {
-		fmt.Fprintf(out, "✅ %s %q\n", locale.T("已清除默认模型，Provider：", "Cleared default model for provider"), updated.Name)
-	} else {
-		fmt.Fprintf(out, "✅ %s %q -> %s\n", locale.T("已设置默认模型：", "Updated default model for provider"), updated.Name, normalized)
+	for i, field := range fields {
+		value := normalized[i]
+		switch {
+		case field.kind == providerHelperModelField && value == "":
+			fmt.Fprintf(out, "✅ %s %q\n", locale.T("已清除辅助模型，Provider：", "Cleared helper model for provider"), updated.Name)
+		case field.kind == providerHelperModelField:
+			fmt.Fprintf(out, "✅ %s %q -> %s\n", locale.T("已设置辅助模型：", "Updated helper model for provider"), updated.Name, value)
+		case value == "":
+			fmt.Fprintf(out, "✅ %s %q\n", locale.T("已清除默认模型，Provider：", "Cleared default model for provider"), updated.Name)
+		default:
+			fmt.Fprintf(out, "✅ %s %q -> %s\n", locale.T("已设置默认模型：", "Updated default model for provider"), updated.Name, value)
+		}
 	}
 	printCodexModelUpdateNotice(out, updated.Name)
 	return nil

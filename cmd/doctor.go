@@ -1004,6 +1004,9 @@ func printDoctorProviderDetails(p provider.Provider) {
 		doctorKV("Model pool", fmt.Sprintf("%d configured", len(pool)))
 	}
 	doctorKV("Default model", providerDefaultModelSummary(p))
+	if helper := strings.TrimSpace(p.HelperModel); helper != "" {
+		doctorKV("Helper model", helper)
+	}
 	doctorKV("Effort", providerEffortSummary(p))
 	doctorKV("Fast", providerFastSummary(p))
 	doctorKV("Context/Compact", providerOneMSummary(p))
