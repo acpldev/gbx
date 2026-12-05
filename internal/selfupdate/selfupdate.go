@@ -58,6 +58,30 @@ func RunCommand(name string, args ...string) error {
 	return command.Run()
 }
 
+// DefaultUpdateMethod returns "self" whenever a prebuilt release binary is
+// published for this platform (including binaries under GOPATH/bin or GOBIN),
+// falling back to "go" only on unsupported OS/architecture combinations.
+func DefaultUpdateMethod() string {
+	return DefaultUpdateMethodFor(runtime.GOOS, runtime.GOARCH)
+}
+
+// DefaultUpdateMethodFor picks the default update method for a GOOS/GOARCH pair.
+func DefaultUpdateMethodFor(goos, goarch string) string {
+	if _, err := ReleaseAssetNameFor(goos, goarch); err == nil {
+		return "self"
+	}
+	return "go"
+}
+
+// GoInstallTarget returns the module@version argument for `go install`.
+// Pinning a known release tag avoids waiting for GOPROXY's /@latest cache.
+func GoInstallTarget(version string) string {
+	if version != "" && version != "unknown" {
+		return "github.com/acpldev/gbx@" + CanonicalReleaseTag(version)
+	}
+	return "github.com/acpldev/gbx@latest"
+}
+
 // DetectInstallMethod infers how this gbx was installed from where its binary
 // lives: in a Go bin directory, or anywhere else (a downloaded release binary).
 func DetectInstallMethod() string {
@@ -199,22 +223,30 @@ func parseReleaseTagFromRedirect(location string) (string, error) {
 // ReleaseAssetName returns the GitHub release asset name for the current
 // GOOS/GOARCH, matching the names produced by .github/workflows/release.yml.
 func ReleaseAssetName() (string, error) {
-	platform, arch := runtime.GOOS, runtime.GOARCH
+	return ReleaseAssetNameFor(runtime.GOOS, runtime.GOARCH)
+}
+
+// ReleaseAssetNameFor returns the GitHub release asset name for a GOOS/GOARCH pair.
+func ReleaseAssetNameFor(goos, goarch string) (string, error) {
+	platform, arch := goos, goarch
 	switch platform {
 	case "darwin", "linux":
 		if arch != "amd64" && arch != "arm64" {
-			return "", fmt.Errorf("unsupported architecture for self-update: %s/%s", runtime.GOOS, runtime.GOARCH)
+			return "", fmt.Errorf("unsupported architecture for self-update: %s/%s", goos, goarch)
 		}
 	case "windows":
+		if arch != "amd64" && arch != "arm64" {
+			return "", fmt.Errorf("unsupported architecture for self-update: %s/%s", goos, goarch)
+		}
 		platform = "win32"
 		if arch == "amd64" {
 			arch = "x64"
 		}
 	default:
-		return "", fmt.Errorf("unsupported platform for self-update: %s/%s", runtime.GOOS, runtime.GOARCH)
+		return "", fmt.Errorf("unsupported platform for self-update: %s/%s", goos, goarch)
 	}
 	ext := ""
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
 		ext = ".exe"
 	}
 	return fmt.Sprintf("gbx-%s-%s%s", platform, arch, ext), nil
@@ -442,11 +474,8 @@ func SelfUpdate(ctx context.Context, version string) (string, error) {
 }
 
 // SelfUpdateTo downloads the current platform's release binary and atomically
-// replaces target.
+// replaces target (on Windows, moving the running executable aside first).
 func SelfUpdateTo(ctx context.Context, version, target string) (string, error) {
-	if runtime.GOOS == "windows" {
-		return "", fmt.Errorf("self-update is not supported on Windows; use the go method instead")
-	}
 	asset, err := ReleaseAssetName()
 	if err != nil {
 		return "", err
@@ -482,10 +511,14 @@ func SelfUpdateTo(ctx context.Context, version, target string) (string, error) {
 }
 
 // InstallReleaseBinary validates downloaded, backs up target if present, and
-// atomically renames downloaded into target.
+// replaces target. On Windows, a running .exe cannot be overwritten directly,
+// so the previous binary is moved aside first and restored if the install fails.
 func InstallReleaseBinary(target, downloaded string) (backupPath string, err error) {
 	if err := ValidateReleaseBinary(downloaded); err != nil {
 		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		return installReleaseBinaryByRenameAside(target, downloaded)
 	}
 	current, err := os.Open(target)
 	if os.IsNotExist(err) {
@@ -527,6 +560,40 @@ func InstallReleaseBinary(target, downloaded string) (backupPath string, err err
 	}
 	if err = os.Rename(downloaded, target); err != nil {
 		return backupPath, fmt.Errorf("install new binary: %w", err)
+	}
+	return backupPath, nil
+}
+
+// installReleaseBinaryByRenameAside moves an existing target aside before
+// placing downloaded at target so a running Windows executable can be replaced
+// in place.
+func installReleaseBinaryByRenameAside(target, downloaded string) (backupPath string, err error) {
+	if _, statErr := os.Stat(target); os.IsNotExist(statErr) {
+		if err := os.Rename(downloaded, target); err != nil {
+			return "", fmt.Errorf("install missing binary: %w", err)
+		}
+		return "", nil
+	} else if statErr != nil {
+		return "", statErr
+	}
+	placeholder, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".backup-*")
+	if err != nil {
+		return "", err
+	}
+	backupPath = placeholder.Name()
+	if err := placeholder.Close(); err != nil {
+		_ = os.Remove(backupPath)
+		return "", err
+	}
+	if err := os.Remove(backupPath); err != nil {
+		return "", err
+	}
+	if err := os.Rename(target, backupPath); err != nil {
+		return "", fmt.Errorf("move previous binary aside: %w", err)
+	}
+	if err := os.Rename(downloaded, target); err != nil {
+		_ = os.Rename(backupPath, target)
+		return "", fmt.Errorf("install new binary: %w", err)
 	}
 	return backupPath, nil
 }

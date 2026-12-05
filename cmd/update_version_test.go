@@ -1,8 +1,11 @@
 package cmd
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -53,20 +56,69 @@ func TestFetchLatestReleaseVersionRejectsUnstableRelease(t *testing.T) {
 	}
 }
 
-func TestUpdateChoices(t *testing.T) {
-	choices := updateChoices()
-	if len(choices) != 2 || choices[0].method != "self" || choices[1].method != "go" {
-		t.Fatalf("choices = %+v", choices)
+func TestRunUpdateDefaultsToSelfWithoutPrompt(t *testing.T) {
+	withReleaseEndpoint(t, http.StatusOK, `{"tag_name":"v1.0.0-12"}`)
+	prevVer, prevSelf, prevDefault := Version, runSelfUpdate, defaultUpdateMethod
+	Version = "v1.0.0-11"
+	defaultUpdateMethod = func() string { return "self" }
+	var calledVersion string
+	runSelfUpdate = func(_ context.Context, version string) (string, error) {
+		calledVersion = version
+		return "", nil
+	}
+	t.Cleanup(func() {
+		Version, runSelfUpdate, defaultUpdateMethod = prevVer, prevSelf, prevDefault
+	})
+
+	if err := runUpdate(""); err != nil {
+		t.Fatalf("runUpdate(\"\") = %v", err)
+	}
+	if calledVersion != "v1.0.0-12" {
+		t.Fatalf("self-update version = %q, want v1.0.0-12", calledVersion)
 	}
 }
 
-func TestRunUpdateNonTTYRequiresSelfOrGo(t *testing.T) {
-	withReleaseEndpoint(t, http.StatusForbidden, ``)
-	err := runUpdate("")
-	if err == nil {
-		t.Fatal("expected non-TTY error asking for --method")
+func TestRunUpdateGoMethodPinsKnownVersionAndFallsBackToLatest(t *testing.T) {
+	prevVer, prevCmd := Version, runUpdateCommand
+	Version = "v1.0.0-11"
+	var gotArgs []string
+	runUpdateCommand = func(name string, args ...string) error {
+		gotArgs = append([]string{name}, args...)
+		return nil
 	}
-	if !strings.Contains(err.Error(), "self|go") {
-		t.Fatalf("unexpected non-TTY error: %v", err)
+	t.Cleanup(func() { Version, runUpdateCommand = prevVer, prevCmd })
+
+	withReleaseEndpoint(t, http.StatusOK, `{"tag_name":"v1.6.6"}`)
+	if err := runUpdate("go"); err != nil {
+		t.Fatalf("runUpdate(\"go\") = %v", err)
+	}
+	if strings.Join(gotArgs, " ") != "go install github.com/acpldev/gbx@v1.6.6" {
+		t.Fatalf("go args = %v", gotArgs)
+	}
+
+	withReleaseEndpoint(t, http.StatusForbidden, ``)
+	if err := runUpdate("go"); err != nil {
+		t.Fatalf("runUpdate(\"go\") offline = %v", err)
+	}
+	if strings.Join(gotArgs, " ") != "go install github.com/acpldev/gbx@latest" {
+		t.Fatalf("go fallback args = %v", gotArgs)
+	}
+}
+
+func TestRunUpdatePermissionErrorSuggestsSudoOnUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sudo hint")
+	}
+	withReleaseEndpoint(t, http.StatusOK, `{"tag_name":"v1.0.0-12"}`)
+	prevVer, prevSelf := Version, runSelfUpdate
+	Version = "v1.0.0-11"
+	runSelfUpdate = func(_ context.Context, _ string) (string, error) {
+		return "", os.ErrPermission
+	}
+	t.Cleanup(func() { Version, runSelfUpdate = prevVer, prevSelf })
+
+	err := runUpdate("self")
+	if err == nil || !strings.Contains(err.Error(), "sudo gbx update") {
+		t.Fatalf("permission error = %v, want sudo hint", err)
 	}
 }

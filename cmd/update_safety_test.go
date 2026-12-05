@@ -86,9 +86,6 @@ func TestUpdateRejectsInvalidDownload(t *testing.T) {
 }
 
 func TestUpdatePreservesPreviousExecutable(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("in-place update is disabled on Windows")
-	}
 	raw, _ := loadReleaseFixture(t)
 	dir := t.TempDir()
 	downloaded := filepath.Join(dir, "download")
