@@ -1,9 +1,15 @@
-// Package oauthproxy implements gbx's local subscription and protocol runtimes.
+// Package oauthproxy implements gbx's local protocol and experimental
+// subscription runtimes.
+//
+// Subscription OAuth backends (gpt, grok, qoder, kimi, kiro, autoclaw, cursor)
+// are experimental and non-core: they carry third-party account/ToS risk and
+// may be removed in a future release. API-key providers and Grok Build's own
+// login remain the primary, supported paths.
 //
 // Clients talk to the OpenAI Responses or Chat Completions loopback endpoints.
 // GBX directly owns every data plane: Codex Responses (GPT and openai_responses
-// API-key gateways), OpenAI Chat (manual API-key providers, Kimi, and WorkBuddy),
-// Grok (cli-chat-proxy Responses with Grok Build identity), and Cursor (Connect
+// API-key gateways), OpenAI Chat (manual API-key providers and Kimi), Grok
+// (cli-chat-proxy Responses with Grok Build identity), and Cursor (Connect
 // bidirectional agent stream). Kiro and Qoder run entirely on GBX-owned
 // runtimes too. AutoClaw uses a GBX-owned OpenAI Chat runtime with its desktop
 // OAuth refresh session and managed-proxy headers.
@@ -14,10 +20,9 @@
 // Retry-After ends the fast loop immediately and is relayed so the client
 // can honor the upstream wait without GBX sending more requests first.
 // Per-provider recovery happens INSIDE one attempt: Codex Responses, Grok, and
-// Kimi refresh once after a 401; WorkBuddy refreshes once after a 401/403;
-// Qoder uses its single bound credential and re-signs COSY per attempt. Kiro
-// keeps its own longer 1/2/4s budget with per-round credential rotation
-// (stacking would double the backoff).
+// Kimi refresh once after a 401; Qoder uses its single bound credential and
+// re-signs COSY per attempt. Kiro keeps its own longer 1/2/4s budget with
+// per-round credential rotation (stacking would double the backoff).
 //
 // # Direct data planes
 //
@@ -40,19 +45,7 @@
 //     Responses-to-Amazon-Q conversion, retry, and AWS EventStream decoding all
 //     run in gbx. Keep Kiro's direct request path and upstream identity intact.
 //
-//  4. WorkBuddy runtime (workbuddy_*.go)
-//     GBX owns the official external-link login polling, credential refresh,
-//     /v3/config model catalog, WorkBuddy identity/session headers, and the
-//     OpenAI Responses <-> OpenAI Chat Completions conversion (via the shared
-//     chatCompletionsService). Codex effort controls are resolved centrally
-//     from the local models.dev cache, not WorkBuddy reasoning details.
-//     WorkBuddy has two public deployments that run
-//     the same plugin API and chat protocol — www.workbuddy.ai (workbuddy) and
-//     www.workbuddy.cn (workbuddycn). One implementation serves both; a
-//     workbuddyDeployment carries the origin, and the public OAuth provider
-//     name is also the credential `type`, so the two account stores never mix.
-//
-//  5. AutoClaw runtime (autoclaw_*.go)
+//  4. AutoClaw runtime (autoclaw_*.go)
 //     `gbx oauth autoclaw` owns the Google browser callback and Aliyun human
 //     verification page, then stores the returned refreshable session under
 //     ~/.gbx/auth (0600). `gbx oauth autoclaw --from-desktop` remains the optional path for
@@ -62,13 +55,13 @@
 //     X-Authorization/X-Request-Model/X-Harness-Type headers, and never starts
 //     or modifies AutoClaw at runtime.
 //
-//  6. Cursor direct runtime (cursor_*.go)
+//  5. Cursor direct runtime (cursor_*.go)
 //     `gbx oauth cursor` runs PKCE sign-in and polls for tokens. At runtime it
 //     bridges OpenAI Responses over Cursor's Connect bidirectional agent
 //     stream (Run + GetUsableModels), parking the open stream across tool calls
 //     so tool results resume the active turn while the client owns execution.
 //
-//  7. Session credentials
+//  6. Session credentials
 //     All runtimes bind 127.0.0.1 only and use a random per-session API key
 //     that is never written back to ~/.gbx/config.yaml. OAuth credentials live
 //     under ~/.gbx/auth and are filtered per backend so multi-login providers do

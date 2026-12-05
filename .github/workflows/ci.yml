@@ -94,8 +94,8 @@ jobs:
       - name: Test Windows configuration UI and command routing
         if: runner.os == 'Windows'
         run: go test -race ./cmd -run 'Test(ConfigAllRows|PickersFollow|CJKCancel|ProviderSelectionFits|OAuthAndMapping|TooSmallTerminal|Proxy)'
-      - name: Test Qoder and WorkBuddy credential boundaries
-        run: go test -race -v ./internal/oauthproxy -run 'Test(LoginQoder|LoginWorkBuddy|Qoder|WorkBuddy|Cursor|LoginCursor|ProviderRefresh|ProviderCredential|ProviderNetwork|RetryUpstream)'
+      - name: Test OAuth credential and retry boundaries
+        run: go test -race -v ./internal/oauthproxy -run 'Test(LoginQoder|Qoder|Cursor|LoginCursor|ProviderRefresh|ProviderCredential|ProviderNetwork|RetryUpstream)'
       - name: Compile macOS menu bar script
         if: runner.os == 'macOS'
         run: osacompile -l JavaScript -o "$RUNNER_TEMP/gbx-menubar.scpt" internal/proxymanager/menubar.jxa

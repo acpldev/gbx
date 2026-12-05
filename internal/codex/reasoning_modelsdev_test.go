@@ -60,7 +60,7 @@ func TestModelsDevReasoningOverridesGenericProviderLadder(t *testing.T) {
 		details[id] = protocol.ModelInfo{ID: id, ContextWindow: 12345, ReasoningLevels: protocol.ChatReasoningLevels(), DefaultReasoningLevel: "medium"}
 	}
 	names := map[string]string{"renamed-revision": "GLM-5.3-Flash"}
-	details, err := withModelsDevReasoning(models, details, names, provider.Provider{OAuthProvider: "workbuddycn"})
+	details, err := withModelsDevReasoning(models, details, names, provider.Provider{ModelsDevProvider: "workbuddy"})
 	if err != nil {
 		t.Fatal(err)
 	}

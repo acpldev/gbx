@@ -6,20 +6,22 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
-func TestWorkBuddyReasoningCapabilitiesSurviveModelDiscovery(t *testing.T) {
-	_, _, _, details := buildWorkBuddyRoutes("", []workbuddyModel{{ID: "reasoner", Name: "Reasoner", SupportsReasoning: true}, {ID: "plain", Name: "Plain"}})
-	info := details["reasoner"]
-	if len(info.ReasoningLevels) != 3 || info.DefaultReasoningLevel != "medium" {
-		t.Fatal("supportsReasoning did not reach model details")
-	}
-	if len(details["plain"].ReasoningLevels) != 0 {
-		t.Fatal("plain model acquired unsupported reasoning controls")
+func TestRuntimeModelDetailsDeepCopiesReasoningLevels(t *testing.T) {
+	details := map[string]protocol.ModelInfo{
+		"reasoner": {
+			ID:                    "reasoner",
+			DisplayName:           "Reasoner",
+			ReasoningLevels:       protocol.ChatReasoningLevels(),
+			DefaultReasoningLevel: "medium",
+		},
 	}
 	runtime := &Runtime{modelDetails: details}
-	copy := runtime.ModelDetails()
-	info = copy["reasoner"]
+	copied := runtime.ModelDetails()
+	info := copied["reasoner"]
 	info.ReasoningLevels[0].Effort = "modified"
 	if runtime.ModelDetails()["reasoner"].ReasoningLevels[0].Effort != "low" {
 		t.Fatal("caller modified runtime reasoning capabilities")

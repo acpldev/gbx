@@ -11,18 +11,12 @@ import (
 )
 
 const (
-	ProviderCodex     = "codex"
-	ProviderChatGPT   = "gpt"
-	ProviderGrok      = "grok"
-	ProviderQoder     = "qoder"
-	ProviderKimi      = "kimi"
-	ProviderKiro      = "kiro"
-	ProviderWorkBuddy = "workbuddy"
-	// ProviderWorkBuddyCN is the mainland-China WorkBuddy deployment
-	// (www.workbuddy.cn). It runs the same plugin API and chat protocol as
-	// ProviderWorkBuddy, so both share one implementation and differ only in
-	// origin and in the credential `type` gbx persists.
-	ProviderWorkBuddyCN = "workbuddycn"
+	ProviderCodex   = "codex"
+	ProviderChatGPT = "gpt"
+	ProviderGrok    = "grok"
+	ProviderQoder   = "qoder"
+	ProviderKimi    = "kimi"
+	ProviderKiro    = "kiro"
 	// ProviderAutoClaw is the AutoClaw Code (ZCode coding plan) backend. GBX
 	// performs browser OAuth, refreshes the resulting session locally, and owns
 	// the Responses-to-OpenAI Chat adapter used to reach the managed proxy.
@@ -80,8 +74,6 @@ func Login(ctx context.Context, providerName string, opts LoginOptions) (LoginRe
 		return loginKiro(ctx, authDir, opts)
 	case ProviderQoder:
 		return loginQoder(ctx, authDir, opts)
-	case ProviderWorkBuddy, ProviderWorkBuddyCN:
-		return loginWorkBuddy(ctx, authDir, target, opts)
 	case ProviderChatGPT:
 		return loginCodex(ctx, authDir, opts)
 	case ProviderGrok:
@@ -127,7 +119,7 @@ func ValidateLoginProvider(providerName string) (string, error) {
 	if spec, ok := provider.LookupPublicOAuthSpec(target); ok {
 		return spec.PublicName, nil
 	}
-	return "", fmt.Errorf("unsupported auth provider %q (use gpt, grok, qoder, kimi, kiro, workbuddy, workbuddycn, autoclaw, or cursor)", providerName)
+	return "", fmt.Errorf("unsupported auth provider %q (use gpt, grok, qoder, kimi, kiro, autoclaw, or cursor)", providerName)
 }
 
 func BackendProvider(providerName string) (string, error) {

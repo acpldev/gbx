@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ExternalLink, LoaderCircle, Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, ExternalLink, LoaderCircle, Plus, Trash2 } from "lucide-react";
 import type { Api } from "../api";
 import type { MCPEntry } from "../types";
 import { OAUTH_PROVIDERS } from "../types";
@@ -56,7 +56,11 @@ export function SubscriptionLogin({ api, onDone }: { api: Api; onDone: () => voi
   };
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-3">
+      <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2.5 text-[12.5px] leading-relaxed text-ink-2">
+        <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+        <span>{t("oauthExperimentalWarning")}</span>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <select value={provider} onChange={(event) => setProvider(event.target.value)} className={control}>
           {OAUTH_PROVIDERS.map((name) => (

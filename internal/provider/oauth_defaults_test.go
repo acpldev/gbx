@@ -13,7 +13,7 @@ func TestOAuthDefaultModels(t *testing.T) {
 	if got := provider.OAuthDefaultModels("kiro"); got != "claude-opus-4-6,claude-sonnet-4-6,claude-haiku-4-5" {
 		t.Fatalf("kiro default models = %q", got)
 	}
-	for _, live := range []string{"gpt", "grok", "qoder", "workbuddy", "workbuddycn", "cursor", "autoclaw", ""} {
+	for _, live := range []string{"gpt", "grok", "qoder", "cursor", "autoclaw", ""} {
 		if got := provider.OAuthDefaultModels(live); got != "" {
 			t.Fatalf("%s should rely on live discovery, got %q", live, got)
 		}

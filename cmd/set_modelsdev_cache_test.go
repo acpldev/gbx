@@ -17,7 +17,7 @@ func TestOAuthMetadataRefreshHappensAfterSaveAndIsNonfatal(t *testing.T) {
 	previousLogin, previousRefresh := oauthLogin, modelsDevRefresh
 	t.Cleanup(func() { oauthLogin, modelsDevRefresh = previousLogin, previousRefresh })
 	oauthLogin = func(context.Context, string, oauthproxy.LoginOptions) (oauthproxy.LoginResult, error) {
-		return oauthproxy.LoginResult{Provider: "workbuddycn", Path: "bound-account.json"}, nil
+		return oauthproxy.LoginResult{Provider: "kimi", Path: "bound-account.json"}, nil
 	}
 	called := false
 	modelsDevRefresh = func(ctx context.Context) (*modelsdev.Snapshot, error) {
@@ -26,13 +26,13 @@ func TestOAuthMetadataRefreshHappensAfterSaveAndIsNonfatal(t *testing.T) {
 			t.Error("metadata refresh has no deadline")
 		}
 		cfg, err := config.Load()
-		if err != nil || cfg.Providers["work"].OAuthProvider != "workbuddycn" {
+		if err != nil || cfg.Providers["work"].OAuthProvider != "kimi" {
 			t.Error("metadata refresh ran before OAuth provider was saved")
 		}
 		return nil, errors.New("offline")
 	}
 	var out bytes.Buffer
-	if err := runAuth(context.Background(), &out, []string{"workbuddycn", "work"}, authOptions{}); err != nil {
+	if err := runAuth(context.Background(), &out, []string{"kimi", "work"}, authOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if !called || !strings.Contains(out.String(), "compatibility settings") {

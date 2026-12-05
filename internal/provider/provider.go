@@ -129,9 +129,9 @@ type Provider struct {
 	Env         map[string]string `yaml:"env,omitempty"`
 	// AnthropicAuth is retained when editing saved legacy providers.
 	AnthropicAuth string `yaml:"anthropicAuth,omitempty"`
-	// OAuthProvider selects an embedded subscription runtime. Supported
-	// values are gpt, grok, qoder, kimi, kiro, workbuddy, workbuddycn,
-	// autoclaw, and cursor. Existing codex and xai bindings are also accepted.
+	// OAuthProvider selects an experimental embedded subscription runtime.
+	// Supported values are gpt, grok, qoder, kimi, kiro, autoclaw, and cursor.
+	// Existing codex and xai bindings are also accepted.
 	OAuthProvider string `yaml:"oauthProvider,omitempty"`
 	// OAuthAccountCredential binds this provider to a single credential file
 	// (basename of the JSON under ~/.gbx/auth). Subscription runtimes require

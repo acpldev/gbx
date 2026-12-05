@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/acpldev/gbx/internal/config"
+	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/oauthproxy"
 	"github.com/acpldev/gbx/internal/provider"
 	"github.com/acpldev/gbx/internal/providersession"
@@ -35,20 +36,48 @@ var authCmd = newAuthCommand()
 func newAuthCommand() *cobra.Command {
 	opts := authOptions{}
 	cmd := &cobra.Command{
-		Use:   "oauth <gpt|grok|qoder|kimi|kiro|workbuddy|workbuddycn|autoclaw|cursor> [alias]",
-		Short: "Authenticate a subscription-backed provider",
-		Long: `Authenticate subscription-backed providers.
+		Use:   "oauth <gpt|grok|qoder|kimi|kiro|autoclaw|cursor> [alias]",
+		Short: locale.T("[试验功能] 通过第三方订阅账号登录（非核心，后续可能移除）", "[Experimental] Authenticate a subscription-backed provider (non-core; may be removed)"),
+		Long: locale.T(`[试验功能] 通过第三方订阅账号登录。
+
+警告：OAuth 订阅登录为非核心试验功能，使用第三方订阅账号存在风控与服务条款风险，
+后续版本可能移除。建议优先使用 API Key 提供商（gbx set）或 Grok Build 自身登录
+（gbx use default）。
+
+登录示例：
+
+  gbx oauth gpt                 # ChatGPT / Codex 订阅
+  gbx oauth gpt work            # 同一后端，provider 别名 "work"
+  gbx oauth grok|qoder|kimi|kiro|autoclaw|cursor
+
+说明：
+  - 订阅登录会创建 provider 并将凭据保存在 ~/.gbx/auth
+  - Fast 模式（gpt）：在 gbx set 的 Review & Apply 中切换
+  - Qoder 使用浏览器直接 OAuth，无需也不调用 qodercli
+  - Kiro 默认使用 Portal OAuth（Google/GitHub）；Builder ID 请加 --kiro-auth builder
+  - AutoClaw 会打开由 GBX 托管的浏览器登录（含人机验证），并保存可刷新会话，
+    不会启动 AutoClaw 客户端；如需复用桌面端已有登录，可运行：
+    gbx oauth autoclaw --from-desktop
+    （macOS 上通过 Chromium Safe Storage Keychain 读取 auth.json，不修改桌面端文件）
+  - Cursor 通过 cursor.com 的 deep-control PKCE 流程登录；gbx 直接对接
+    Cursor Agent 流，无需 Cursor CLI
+  - 参数：--no-browser、--callback-port、--kiro-auth、--from-desktop
+  - gbx oauth prune 清理未被任何 provider 使用的凭据
+`, `[Experimental] Authenticate subscription-backed providers.
+
+WARNING: Subscription OAuth is an experimental, non-core feature. Using
+third-party subscription accounts carries account/ToS risk and this feature
+may be removed in a future release. Prefer API-key providers (gbx set) or
+Grok Build's own login (gbx use default).
 
 Login:
 
   gbx oauth gpt                 # ChatGPT / Codex subscription
   gbx oauth gpt work            # same backend, provider name "work"
-  gbx oauth grok|qoder|kimi|kiro|workbuddy|workbuddycn|autoclaw|cursor
+  gbx oauth grok|qoder|kimi|kiro|autoclaw|cursor
 
 Notes:
   - Subscription logins create providers and use ~/.gbx/auth
-  - WorkBuddy has two deployments with separate accounts and credentials:
-    workbuddy is www.workbuddy.ai, workbuddycn is www.workbuddy.cn
   - Fast mode (gpt): gbx set Review & Apply
   - Qoder uses direct browser OAuth; qodercli is neither required nor invoked
   - Kiro defaults to Portal OAuth (Google/GitHub); use --kiro-auth builder for Builder ID
@@ -62,7 +91,7 @@ Notes:
     Cursor's agent stream directly, so the Cursor CLI is not needed
   - Flags: --no-browser, --callback-port, --kiro-auth, --from-desktop
   - gbx oauth prune deletes credentials no provider uses
-`,
+`),
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runAuth(cmd.Context(), cmd.OutOrStdout(), args, opts)
@@ -99,6 +128,11 @@ func runAuth(ctx context.Context, out io.Writer, args []string, opts authOptions
 			return err
 		}
 	}
+
+	fmt.Fprintln(out, locale.T(
+		"提示：gbx oauth 为试验功能（非核心），第三方订阅登录存在账号风控与服务条款风险，后续版本可能移除。建议优先使用 API Key（gbx set）或 Grok Build 自身登录（gbx use default）。",
+		"Warning: gbx oauth is an experimental, non-core feature. Third-party subscription logins carry account/ToS risk and may be removed in a future release. Prefer API-key providers (gbx set) or Grok Build's own login (gbx use default).",
+	))
 
 	var result oauthproxy.LoginResult
 	if opts.fromDesktop {

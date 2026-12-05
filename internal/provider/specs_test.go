@@ -26,8 +26,8 @@ func TestProviderCloneDeepCopiesModelLabels(t *testing.T) {
 
 func TestOAuthProviderSpecRegistryConsistency(t *testing.T) {
 	pubs := PublicOAuthProviders()
-	if len(pubs) != 9 {
-		t.Fatalf("PublicOAuthProviders() len = %d, want 9", len(pubs))
+	if len(pubs) != 7 {
+		t.Fatalf("PublicOAuthProviders() len = %d, want 7", len(pubs))
 	}
 	for _, pub := range pubs {
 		spec, ok := LookupPublicOAuthSpec(pub)
@@ -41,7 +41,7 @@ func TestOAuthProviderSpecRegistryConsistency(t *testing.T) {
 			t.Fatalf("expected %q and %q to be reserved", pub, spec.Backend)
 		}
 	}
-	for _, retired := range []string{"gemini", "antigravity", "gemini-cli", "claude", "zed"} {
+	for _, retired := range []string{"gemini", "antigravity", "gemini-cli", "claude", "zed", "workbuddy", "workbuddycn"} {
 		if !IsRetiredOAuthProvider(retired) {
 			t.Fatalf("expected %q to be retired", retired)
 		}
@@ -68,8 +68,8 @@ func TestOAuthProviderSpecRegistryConsistency(t *testing.T) {
 	if got := OAuthModelsDevProviderID("kiro"); got != "anthropic" {
 		t.Fatalf("OAuthModelsDevProviderID(kiro) = %q, want anthropic", got)
 	}
-	if got := OAuthModelsDevProviderID("workbuddycn"); got != "workbuddy" {
-		t.Fatalf("OAuthModelsDevProviderID(workbuddycn) = %q, want workbuddy", got)
+	if got := OAuthModelsDevProviderID("workbuddycn"); got != "" {
+		t.Fatalf("OAuthModelsDevProviderID(workbuddycn) = %q, want empty for retired provider", got)
 	}
 }
 

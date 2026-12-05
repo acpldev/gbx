@@ -26,7 +26,7 @@ Common commands:
   gbx set [name]              Add or update a provider
   gbx ls                      List providers
   gbx preview [name]          Preview the Grok Build settings JSON
-  gbx oauth <backend>         Log in with a subscription account
+  gbx oauth <backend>         [Experimental] Log in with a subscription account (may be removed)
   gbx codex run [-p <name>]   Connect models and open ChatGPT / Codex (auto-stop on quit)
   gbx serve -p <name>         Use Grok Build in a local browser
   gbx acp [--mode yolo]       Run Grok Build as an ACP stdio proxy with Session Mode

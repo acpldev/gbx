@@ -161,7 +161,7 @@ type normalizedProxyError struct {
 
 // normalizeUpstreamError extracts machine-readable error metadata from an
 // upstream error response body across OpenAI, Anthropic, Kiro, Qoder, Cursor,
-// and WorkBuddy dialects while keeping diagnostic text bounded.
+// and OneAPI/gateway dialects while keeping diagnostic text bounded.
 func normalizeUpstreamError(dialect string, status int, body, fallbackMsg string) normalizedProxyError {
 	if status <= 0 {
 		status = http.StatusBadGateway
@@ -227,7 +227,7 @@ func parseUpstreamErrorFields(body string) (code, errType, param, message string
 	} else if errObj.Type == gjson.String {
 		message = strings.TrimSpace(errObj.String())
 	}
-	// Flat envelope (Responses SSE error, AWS/Kiro exception JSON, WorkBuddy/OneAPI).
+	// Flat envelope (Responses SSE error, AWS/Kiro exception JSON, OneAPI/gateway).
 	code = firstNonEmptyString(
 		cleanJSONErrorString(gjson.GetBytes(raw, "code")),
 		cleanJSONErrorString(gjson.GetBytes(raw, "__type")),
@@ -385,7 +385,7 @@ func isNonRetryableQuotaBody(body string) bool {
 }
 
 // detectJSONErrorEnvelope inspects an HTTP 200 JSON payload for upstream error
-// envelopes (OpenRouter, OneAPI, WorkBuddy, Responses status="failed", etc.).
+// envelopes (OpenRouter, OneAPI, Responses status="failed", etc.).
 // Returns nil for normal non-error payloads.
 func detectJSONErrorEnvelope(body []byte, dialect string) *streamUpstreamError {
 	trimmed := bytes.TrimSpace(body)
@@ -413,7 +413,7 @@ func detectJSONErrorEnvelope(body []byte, dialect string) *streamUpstreamError {
 	if strings.EqualFold(gjson.GetBytes(trimmed, "type").String(), "error") {
 		return buildStreamUpstreamError(dialect, string(trimmed), "")
 	}
-	// Gateway business-error envelope without choices/output (e.g. WorkBuddy/OneAPI {"code":11101,"msg":"..."}).
+	// Gateway business-error envelope without choices/output (e.g. OneAPI/relay {"code":11101,"msg":"..."}).
 	if !gjson.GetBytes(trimmed, "choices").Exists() && !gjson.GetBytes(trimmed, "output").Exists() && !gjson.GetBytes(trimmed, "content").Exists() {
 		codeVal := gjson.GetBytes(trimmed, "code")
 		msgVal := gjson.GetBytes(trimmed, "msg")

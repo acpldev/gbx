@@ -20,28 +20,6 @@ func TestChatToolChoiceNoneIsPreserved(t *testing.T) {
 	}
 }
 
-func TestInternalSubscriptionGatewaysRequireRuntimeKey(t *testing.T) {
-	tests := []struct {
-		name    string
-		handler http.HandlerFunc
-	}{
-		{name: "workbuddy", handler: (&workbuddyGateway{key: "runtime-secret"}).serveHTTP},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-			recorder := httptest.NewRecorder()
-			tc.handler.ServeHTTP(recorder, request)
-			if recorder.Code != http.StatusUnauthorized {
-				t.Fatalf("status = %d, want 401", recorder.Code)
-			}
-			if !strings.Contains(recorder.Body.String(), "invalid gateway key") {
-				t.Fatalf("body = %q", recorder.Body.String())
-			}
-		})
-	}
-}
-
 func TestKimiDeviceTokenSlowDownGrowsInterval(t *testing.T) {
 	stub := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")

@@ -32,7 +32,7 @@ func qoderSafetyMetadata() map[string]any {
 }
 
 func TestProviderRefreshNeverRedirectsCredentialsToAnotherOrigin(t *testing.T) {
-	for _, backend := range []string{ProviderQoder, ProviderWorkBuddy, ProviderWorkBuddyCN} {
+	for _, backend := range []string{ProviderQoder} {
 		t.Run(backend, func(t *testing.T) {
 			var leaked atomic.Int32
 			sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,24 +46,16 @@ func TestProviderRefreshNeverRedirectsCredentialsToAnotherOrigin(t *testing.T) {
 			}))
 			defer source.Close()
 			dir := t.TempDir()
-			var err error
-			if backend == ProviderQoder {
-				previous := qoderCenterBaseURL
-				qoderCenterBaseURL = source.URL
-				t.Cleanup(func() { qoderCenterBaseURL = previous })
-				writeQoderSafetyCredential(t, dir, "qoder.json", qoderSafetyMetadata())
-				pool := newQoderCredentialPool(dir, "qoder.json")
-				credentials, loadErr := pool.load()
-				if loadErr != nil {
-					t.Fatal(loadErr)
-				}
-				_, err = pool.usable(context.Background(), credentials[0], false)
-			} else {
-				restoreWorkBuddyTestBaseURL(t, backend, source.URL)
-				writeWorkBuddyTestCredentialFor(t, backend, dir, "workbuddy.json", "fake-old", "fake-refresh", time.Now().Add(-time.Hour))
-				store := newWorkBuddyCredentialStore(workbuddyTestDeployment(t, backend), dir, "workbuddy.json")
-				_, err = store.authorize(context.Background(), false)
+			previous := qoderCenterBaseURL
+			qoderCenterBaseURL = source.URL
+			t.Cleanup(func() { qoderCenterBaseURL = previous })
+			writeQoderSafetyCredential(t, dir, "qoder.json", qoderSafetyMetadata())
+			pool := newQoderCredentialPool(dir, "qoder.json")
+			credentials, loadErr := pool.load()
+			if loadErr != nil {
+				t.Fatal(loadErr)
 			}
+			_, err := pool.usable(context.Background(), credentials[0], false)
 			if err == nil || leaked.Load() != 0 || strings.Contains(err.Error(), "fake-do-not-log") {
 				t.Fatalf("credential redirect was not refused safely: err=%v requests=%d", err, leaked.Load())
 			}
@@ -83,7 +75,6 @@ func TestProviderCredentialClientAllowsSameOriginRedirect(t *testing.T) {
 	defer server.Close()
 	clients := []*http.Client{
 		newQoderCredentialPool(t.TempDir(), "qoder.json").client,
-		newWorkBuddyCredentialStore(workbuddyDeployment{provider: ProviderWorkBuddy, baseURL: server.URL}, t.TempDir(), "workbuddy.json").client,
 	}
 	for _, client := range clients {
 		request, _ := http.NewRequest(http.MethodPost, server.URL+"/start", nil)
@@ -130,7 +121,7 @@ func TestQoderRefreshRechecksDisabledAndCredentialType(t *testing.T) {
 			if change == "disabled" {
 				metadata["disabled"] = true
 			} else {
-				metadata["type"] = ProviderWorkBuddy
+				metadata["type"] = ProviderKimi
 			}
 			writeQoderSafetyCredential(t, dir, "qoder.json", metadata)
 			if _, err = pool.usable(context.Background(), credentials[0], false); err == nil || refreshes.Load() != 0 {

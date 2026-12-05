@@ -106,17 +106,6 @@ func TestBatch3ChatTopologyAndMidDeveloperInPlace(t *testing.T) {
 	if len(kimiMsgs) != 1 || !strings.Contains(kimiMsgs[0].Get("content").String(), "part 1") || !strings.Contains(kimiMsgs[0].Get("content").String(), "part 2") {
 		t.Fatalf("expected Kimi to merge adjacent user messages after dropping empty assistant: %s", kimiNorm)
 	}
-
-	// 4. WorkBuddy maps only leading developer->system and mid-conversation developer->user.
-	wbRaw := []byte(`{"model":"m","messages":[{"role":"developer","content":"lead"},{"role":"user","content":"u1"},{"role":"assistant","content":"a1"},{"role":"developer","content":"mid"},{"role":"user","content":"u2"}]}`)
-	wbNorm, err := sanitizeWorkBuddyPayload(wbRaw)
-	if err != nil {
-		t.Fatalf("sanitizeWorkBuddyPayload: %v", err)
-	}
-	wbMsgs := gjson.GetBytes(wbNorm, "messages").Array()
-	if len(wbMsgs) != 5 || wbMsgs[0].Get("role").String() != "system" || wbMsgs[3].Get("role").String() != "user" {
-		t.Fatalf("expected leading developer->system and mid developer->user in WorkBuddy: %s", wbNorm)
-	}
 }
 
 func TestBatch3CodexOAuthPassthroughInstructionsAndImageNormalization(t *testing.T) {

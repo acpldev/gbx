@@ -282,42 +282,6 @@ func disambiguateModelNames(models []Model, routes map[string]Route) {
 	}
 }
 
-// WorkBuddy publishes internal revisions under the same picker label. Prefer
-// the formal ID matching that label; keep every route for resumed sessions.
-func uniqueWorkBuddyModels(models []Model, routes map[string]Route) []Model {
-	result := make([]Model, 0, len(models))
-	positions := make(map[string]int)
-	normalize := func(value string) string {
-		return strings.Map(func(r rune) rune {
-			if r >= 'A' && r <= 'Z' {
-				r += 'a' - 'A'
-			}
-			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
-				return r
-			}
-			return -1
-		}, value)
-	}
-	canonical := func(model Model) bool {
-		label, _ := model["display_name"].(string)
-		alias, _ := model["slug"].(string)
-		return normalize(routes[alias].Model) == normalize(label)
-	}
-	for _, model := range models {
-		label, _ := model["display_name"].(string)
-		key := strings.ToLower(strings.TrimSpace(label))
-		if position, exists := positions[key]; exists {
-			if canonical(model) && !canonical(result[position]) {
-				result[position] = model
-			}
-			continue
-		}
-		positions[key] = len(result)
-		result = append(result, model)
-	}
-	return result
-}
-
 func ParseCatalog(data []byte) (Catalog, error) {
 	var catalog Catalog
 	decoder := json.NewDecoder(bytes.NewReader(data))

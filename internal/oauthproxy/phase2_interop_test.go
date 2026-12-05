@@ -831,7 +831,7 @@ func TestPhase2ModelsReasoningEffortAcrossRuntimes(t *testing.T) {
 		}
 	})
 
-	t.Run("xai_qoder_kiro_kimi_cursor_gemini_workbuddy_autoclaw", func(t *testing.T) {
+	t.Run("xai_qoder_kiro_kimi_cursor_autoclaw", func(t *testing.T) {
 		// 1. xAI / Grok catalog parsing + fallback.
 		xaiParsed, err := parseXaiModels([]byte(`{"data":[
 			{"id":"grok-4.6","api_backend":"responses","supports_reasoning_effort":true,"reasoning_effort_server_default":"high","reasoning_efforts":[{"value":"low","label":"Low"},{"value":"medium","label":"Medium"},{"value":"high","label":"High","default":true},{"value":"xhigh","label":"Extra High"}]},
@@ -882,7 +882,7 @@ func TestPhase2ModelsReasoningEffortAcrossRuntimes(t *testing.T) {
 			t.Fatalf("Kiro claude-haiku-4-5 should be known empty effort list: %+v", kiroDetails["claude-haiku-4-5"])
 		}
 
-		// 4. Kimi, Cursor, WorkBuddy, AutoClaw, Gemini, Mixed.
+		// 4. Kimi, Cursor, AutoClaw, Mixed.
 		kimiDetails := kimiModelDetails([]runtimeModelRoute{
 			{Name: "kimi-for-coding", Alias: "kimi-for-coding"},
 			{Name: "kimi-for-coding-highspeed", Alias: "kimi-for-coding-highspeed"},
@@ -894,36 +894,6 @@ func TestPhase2ModelsReasoningEffortAcrossRuntimes(t *testing.T) {
 		curDetails := cursorModelDetails([]string{"claude-sonnet-4-6"}, map[string]string{"claude-sonnet-4-6": "claude-sonnet-4-6"})
 		if len(curDetails["claude-sonnet-4-6"].ReasoningLevels) != 4 {
 			t.Fatalf("Cursor claude-sonnet-4-6 reasoning details = %+v", curDetails["claude-sonnet-4-6"])
-		}
-
-		_, wbModels, _, wbDetails := buildWorkBuddyRoutes("", []workbuddyModel{
-			{ID: "wb-reasoner", Name: "WB Reasoner", SupportsReasoning: true},
-			{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", SupportsReasoning: false},
-			{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", SupportsReasoning: true},
-		})
-		if wbDetails["wb-reasoner"].ReasoningKnown || len(wbDetails["wb-reasoner"].ReasoningLevels) != 3 ||
-			wbDetails["claude-opus-4-6"].ReasoningKnown || len(wbDetails["claude-opus-4-6"].ReasoningLevels) != 0 {
-			t.Fatalf("WorkBuddy discovery must keep ReasoningKnown=false and preserve SupportsReasoning fallback: %+v", wbDetails)
-		}
-		enrichWorkBuddyModelDetails(wbDetails)
-		wbReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-		wbReq.Header.Set("Authorization", "Bearer wk")
-		wbRec := httptest.NewRecorder()
-		serveModelListWithRoutes(wbRec, wbReq, "wk", wbModels, wbDetails, nil)
-		opusEntry := gjson.GetBytes(wbRec.Body.Bytes(), `data.#(id=="claude-opus-4-6")`)
-		sonnetEntry := gjson.GetBytes(wbRec.Body.Bytes(), `data.#(id=="claude-sonnet-4-6")`)
-		reasonerEntry := gjson.GetBytes(wbRec.Body.Bytes(), `data.#(id=="wb-reasoner")`)
-		if !opusEntry.Get("supports_reasoning_effort").Bool() ||
-			!slices.Equal(extractEffortValues(opusEntry), []string{"low", "medium", "high", "max"}) {
-			t.Fatalf("WorkBuddy /v1/models claude-opus-4-6 effort resolution = %s", wbRec.Body.String())
-		}
-		if !sonnetEntry.Get("supports_reasoning_effort").Bool() ||
-			!slices.Equal(extractEffortValues(sonnetEntry), []string{"low", "medium", "high", "max"}) {
-			t.Fatalf("WorkBuddy /v1/models claude-sonnet-4-6 effort resolution = %s", wbRec.Body.String())
-		}
-		if !reasonerEntry.Get("supports_reasoning_effort").Bool() ||
-			!slices.Equal(extractEffortValues(reasonerEntry), []string{"low", "medium", "high"}) {
-			t.Fatalf("WorkBuddy /v1/models wb-reasoner fallback = %s", wbRec.Body.String())
 		}
 
 		kiroServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

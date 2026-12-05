@@ -3,6 +3,8 @@ package oauthproxy
 import (
 	"strings"
 	"testing"
+
+	"github.com/acpldev/gbx/internal/protocol"
 )
 
 func TestProviderImageCapabilitiesReachRuntimeMetadata(t *testing.T) {
@@ -10,14 +12,10 @@ func TestProviderImageCapabilitiesReachRuntimeMetadata(t *testing.T) {
 	if !ok || strings.Join(info.InputModalities, ",") != "text,image" {
 		t.Fatalf("Qoder discarded is_vl: %+v", info)
 	}
-	_, _, _, details := buildWorkBuddyRoutes("", []workbuddyModel{{ID: "vision", SupportsImages: true}, {ID: "plain"}})
-	if strings.Join(details["vision"].InputModalities, ",") != "text,image" || len(details["plain"].InputModalities) != 0 {
-		t.Fatalf("WorkBuddy discarded supportsImages or invented vision: %+v", details)
-	}
-	runtime := &Runtime{modelDetails: details}
-	copy := runtime.ModelDetails()
-	copy["vision"].InputModalities[1] = "modified"
-	if runtime.ModelDetails()["vision"].InputModalities[1] != "image" {
+	runtime := &Runtime{modelDetails: map[string]protocol.ModelInfo{"vision-only": info}}
+	copied := runtime.ModelDetails()
+	copied["vision-only"].InputModalities[1] = "modified"
+	if runtime.ModelDetails()["vision-only"].InputModalities[1] != "image" {
 		t.Fatal("caller changed runtime image capabilities")
 	}
 }

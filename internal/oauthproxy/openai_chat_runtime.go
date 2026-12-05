@@ -73,13 +73,6 @@ type chatCompletionsService struct {
 	// both the body and the routed model, which is required when a backend routes
 	// multimodal requests through a dedicated model/header pair.
 	normalizeRequest func(*chatCompletionsConvertedRequest) error
-	// roundTrip optionally replaces the default HTTP POST + 401 refresh inside
-	// one fast-retry attempt (used by single-hop WorkBuddy).
-	roundTrip func(context.Context, *chatCompletionsConvertedRequest) (*http.Response, error)
-	// streamOnly forces upstream requests to use stream=true even when the
-	// client asks for a non-streaming JSON response (such as Codex compaction),
-	// assembling the SSE response locally into JSON.
-	streamOnly bool
 	// omitStreamOptions prevents dynamic stream fallbacks from injecting
 	// stream_options on backends that strip or reject it (e.g. AutoClaw ZAI).
 	omitStreamOptions bool
@@ -140,7 +133,7 @@ func startOpenAIChatRuntimeWithProvider(parent context.Context, endpoint, upstre
 
 // startOpenAIChatRuntimeWithAuthorizer starts the same Chat Completions data
 // plane but resolves the upstream Bearer token through an authorizer, so OAuth
-// subscription backends (grok/kimi/workbuddy) can reuse it unchanged.
+// subscription backends (such as Kimi) can reuse it unchanged.
 func startOpenAIChatRuntimeWithAuthorizer(parent context.Context, endpoint, modelSpec string, authorizer chatAuthorizer) (*Runtime, error) {
 	routes := runtimeModelRoutes(modelSpec)
 	if len(routes) == 0 {
@@ -151,8 +144,7 @@ func startOpenAIChatRuntimeWithAuthorizer(parent context.Context, endpoint, mode
 
 // startOpenAIChatRuntimeRoutes starts the Chat Completions data plane against an
 // explicit route list. Backends whose alias→name mapping cannot be expressed as
-// a CSV model spec (e.g. WorkBuddy, which derives routes from a live catalog)
-// call this directly instead of startOpenAIChatRuntimeWithAuthorizer.
+// a CSV model spec can call this directly instead of startOpenAIChatRuntimeWithAuthorizer.
 func startOpenAIChatRuntimeRoutes(parent context.Context, endpoint string, routes []runtimeModelRoute, authorizer chatAuthorizer) (*Runtime, error) {
 	return startOpenAIChatRuntimeService(parent, endpoint, routes, authorizer, nil)
 }
@@ -439,34 +431,25 @@ func (s *chatCompletionsService) recordUsage(converted *chatCompletionsConverted
 // status/body/Retry-After. The 401 refresh below is part of one attempt.
 func (s *chatCompletionsService) call(ctx context.Context, converted *chatCompletionsConvertedRequest) (*http.Response, error) {
 	attempt := func() (*http.Response, error) {
-		var response *http.Response
-		var err error
-		if s.roundTrip != nil {
-			response, err = s.roundTrip(ctx, converted)
-			if err != nil {
-				return nil, err
+		response, err := s.callOnce(ctx, converted)
+		if err != nil {
+			return nil, err
+		}
+		if response.StatusCode == http.StatusUnauthorized && s.authorizer != nil && s.authorizer.isOAuth() {
+			// OAuth subscription: a stale token 401s once, then we force-refresh and
+			// retry the request exactly once before surfacing the failure.
+			rejectedCtx := rejectedResponseContext(ctx, response)
+			rejectedErr := chatDrainError(ctx, response)
+			if _, authErr := s.authorizer.authorize(rejectedCtx, true); authErr != nil {
+				return nil, &oauthAuthError{
+					status:  http.StatusUnauthorized,
+					message: fmt.Sprintf("%v (refresh OpenAI Chat OAuth token failed: %v)", rejectedErr, authErr),
+					err:     authErr,
+				}
 			}
-		} else {
 			response, err = s.callOnce(ctx, converted)
 			if err != nil {
 				return nil, err
-			}
-			if response.StatusCode == http.StatusUnauthorized && s.authorizer != nil && s.authorizer.isOAuth() {
-				// OAuth subscription: a stale token 401s once, then we force-refresh and
-				// retry the request exactly once before surfacing the failure.
-				rejectedCtx := rejectedResponseContext(ctx, response)
-				rejectedErr := chatDrainError(ctx, response)
-				if _, authErr := s.authorizer.authorize(rejectedCtx, true); authErr != nil {
-					return nil, &oauthAuthError{
-						status:  http.StatusUnauthorized,
-						message: fmt.Sprintf("%v (refresh OpenAI Chat OAuth token failed: %v)", rejectedErr, authErr),
-						err:     authErr,
-					}
-				}
-				response, err = s.callOnce(ctx, converted)
-				if err != nil {
-					return nil, err
-				}
 			}
 		}
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -603,7 +586,7 @@ func (s *chatCompletionsService) applyChatCompatPreferences(converted *chatCompl
 	s.compatMu.Lock()
 	dropStreamOpts := key != "" && s.noStreamOptions[key]
 	preferredMaxKey := ""
-	needStream := s.streamOnly
+	needStream := false
 	if key != "" {
 		preferredMaxKey = s.maxTokensKey[key]
 		if s.requireStream[key] {
@@ -683,7 +666,7 @@ func (s *chatCompletionsService) clampChatMaxTokens(converted *chatCompletionsCo
 func (s *chatCompletionsService) applyChatCompatFallback(requestID string, converted *chatCompletionsConvertedRequest, upstreamErr *chatCompletionsUpstreamError, tried map[string]bool) (string, bool) {
 	modelKey := s.compatModelKey(converted)
 	// 0. Upgrade non-stream upstream requests to stream=true when the gateway
-	// only supports streaming chat completions (e.g. WorkBuddy HTTP 400 code 11101
+	// only supports streaming chat completions (e.g. HTTP 400 code 11101
 	// "Non-stream chat request is currently not supported", or stream-only relays).
 	if !tried["require_stream"] && !converted.upstreamStream && isRejectedNonStreamError(upstreamErr.status, upstreamErr.body) {
 		s.compatMu.Lock()

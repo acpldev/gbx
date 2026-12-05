@@ -30,17 +30,13 @@ func serverURL(request *http.Request) string {
 
 func TestBackendProviderAliases(t *testing.T) {
 	tests := map[string]string{
-		"codex":     "codex",
-		"gpt":       "codex",
-		"qoder":     "qoder",
-		"grok":      "xai",
-		"xai":       "xai",
-		"kimi":      "kimi",
-		"kiro":      "kiro",
-		"workbuddy": "workbuddy",
-		// The China deployment is its own backend so a credential minted there
-		// is never confused with the www.workbuddy.ai account store.
-		"workbuddycn": "workbuddycn",
+		"codex": "codex",
+		"gpt":   "codex",
+		"qoder": "qoder",
+		"grok":  "xai",
+		"xai":   "xai",
+		"kimi":  "kimi",
+		"kiro":  "kiro",
 	}
 	for input, want := range tests {
 		got, err := BackendProvider(input)
@@ -48,7 +44,7 @@ func TestBackendProviderAliases(t *testing.T) {
 			t.Fatalf("BackendProvider(%q) = %q, %v; want %q", input, got, err, want)
 		}
 	}
-	for _, retired := range []string{"gemini", "antigravity", "gemini-cli"} {
+	for _, retired := range []string{"gemini", "antigravity", "gemini-cli", "workbuddy", "workbuddycn"} {
 		if _, err := BackendProvider(retired); err == nil || !strings.Contains(err.Error(), "retired") {
 			t.Fatalf("BackendProvider(%q) = %v, want retired error", retired, err)
 		}
@@ -59,12 +55,12 @@ func TestBackendProviderAliases(t *testing.T) {
 }
 
 func TestValidateLoginProviderAcceptsPublicNames(t *testing.T) {
-	for _, name := range []string{ProviderChatGPT, ProviderGrok, ProviderQoder, ProviderKimi, ProviderKiro, ProviderWorkBuddy, ProviderWorkBuddyCN, ProviderAutoClaw, ProviderCursor} {
+	for _, name := range []string{ProviderChatGPT, ProviderGrok, ProviderQoder, ProviderKimi, ProviderKiro, ProviderAutoClaw, ProviderCursor} {
 		if _, err := ValidateLoginProvider(name); err != nil {
 			t.Fatalf("ValidateLoginProvider(%q) error: %v", name, err)
 		}
 	}
-	for _, name := range []string{ProviderCodex, "chatgpt", "gemini", "antigravity", "gemini-cli", "xai", ""} {
+	for _, name := range []string{ProviderCodex, "chatgpt", "gemini", "antigravity", "gemini-cli", "workbuddy", "workbuddycn", "xai", ""} {
 		if _, err := ValidateLoginProvider(name); err == nil {
 			t.Fatalf("ValidateLoginProvider(%q) should fail", name)
 		}

@@ -25,8 +25,6 @@ func TestOAuthRuntimeTypeDefaults(t *testing.T) {
 		{oauthproxy.ProviderKimi, "openai"},
 		{oauthproxy.ProviderKiro, "openai_responses"},
 		{oauthproxy.ProviderQoder, "openai_responses"},
-		{oauthproxy.ProviderWorkBuddy, "openai"},
-		{oauthproxy.ProviderWorkBuddyCN, "openai"},
 	}
 	for _, test := range tests {
 		got := oauthRuntimeType(test.provider)
@@ -320,25 +318,41 @@ func TestRunAuthKimiUsesOpenAIChatBackend(t *testing.T) {
 	}
 }
 
-func TestRunAuthWorkBuddyUsesOpenAIChatBackend(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+func TestRunAuthRejectsRetiredWorkBuddyOAuth(t *testing.T) {
+	called := false
 	originalLogin := oauthLogin
-	oauthLogin = func(_ context.Context, target string, _ oauthproxy.LoginOptions) (oauthproxy.LoginResult, error) {
-		return oauthproxy.LoginResult{Provider: target, Backend: oauthproxy.ProviderWorkBuddy, Path: "workbuddy-user-123.json"}, nil
+	oauthLogin = func(_ context.Context, _ string, _ oauthproxy.LoginOptions) (oauthproxy.LoginResult, error) {
+		called = true
+		return oauthproxy.LoginResult{}, nil
 	}
 	t.Cleanup(func() { oauthLogin = originalLogin })
 
-	if err := runAuth(context.Background(), &bytes.Buffer{}, []string{"workbuddy", "wb"}, authOptions{}); err != nil {
+	for _, name := range []string{"workbuddy", "workbuddycn"} {
+		err := runAuth(context.Background(), &bytes.Buffer{}, []string{name, "wb"}, authOptions{})
+		if err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("runAuth(%q) = %v, want retired error", name, err)
+		}
+	}
+	if called {
+		t.Fatal("retired WorkBuddy OAuth invoked login flow")
+	}
+}
+
+func TestRunAuthPrintsExperimentalNotice(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	originalLogin := oauthLogin
+	oauthLogin = func(_ context.Context, target string, _ oauthproxy.LoginOptions) (oauthproxy.LoginResult, error) {
+		return oauthproxy.LoginResult{Provider: target, Backend: "kimi", Path: "kimi-123.json"}, nil
+	}
+	t.Cleanup(func() { oauthLogin = originalLogin })
+
+	var out bytes.Buffer
+	if err := runAuth(context.Background(), &out, []string{"kimi", "moon"}, authOptions{}); err != nil {
 		t.Fatalf("runAuth() error: %v", err)
 	}
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := cfg.Providers["wb"]
-	if p.Type != "openai" || p.Endpoint != "oauth://workbuddy" || p.OAuthProvider != "workbuddy" ||
-		p.OAuthAccountCredential != "workbuddy-user-123.json" {
-		t.Fatalf("WorkBuddy provider = %+v", p)
+	text := out.String()
+	if !strings.Contains(text, "experimental") && !strings.Contains(text, "试验功能") {
+		t.Fatalf("expected experimental notice in output, got: %q", text)
 	}
 }
 
@@ -619,7 +633,7 @@ func TestRetiredOAuthCommandsStopBeforeLogin(t *testing.T) {
 		t.Fatal("a retired backend attempted to authenticate")
 		return oauthproxy.LoginResult{}, nil
 	}
-	for _, backend := range []string{"claude", "zed"} {
+	for _, backend := range []string{"claude", "zed", "workbuddy", "workbuddycn"} {
 		err := runAuth(t.Context(), &bytes.Buffer{}, []string{backend}, authOptions{})
 		if err == nil || !strings.Contains(err.Error(), "retired") {
 			t.Errorf("oauth %s: %v", backend, err)

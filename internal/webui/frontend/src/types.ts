@@ -318,7 +318,7 @@ export interface Schedule {
   text: string;
 }
 
-export const OAUTH_PROVIDERS = ["gpt", "grok", "qoder", "kimi", "kiro", "workbuddy", "workbuddycn", "autoclaw", "cursor"] as const;
+export const OAUTH_PROVIDERS = ["gpt", "grok", "qoder", "kimi", "kiro", "autoclaw", "cursor"] as const;
 
 export interface SessionWorktree {
   name: string;

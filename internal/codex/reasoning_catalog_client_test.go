@@ -58,7 +58,7 @@ func TestRealCodexModelListRetainsPerModelEfforts(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer runtime.Stop()
-			gateway, err := New(t.Context(), runtime, provider.Provider{Name: "chosen", Type: "openai", OAuthProvider: "workbuddycn"}, Options{Desktop: !independent, Independent: independent})
+			gateway, err := New(t.Context(), runtime, provider.Provider{Name: "chosen", Type: "openai", ModelsDevProvider: "workbuddy"}, Options{Desktop: !independent, Independent: independent})
 			if err != nil {
 				t.Fatal(err)
 			}

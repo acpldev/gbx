@@ -151,8 +151,6 @@ func StaticProviderModelDetails(p provider.Provider) (models []string, labels ma
 				details[strings.ToLower(model.ID)] = info
 			}
 		}
-	case ProviderWorkBuddy, ProviderWorkBuddyCN:
-		models = runtimeModelAliases(modelSpec)
 	case ProviderChatGPT, ProviderCodex:
 		spec := firstNonEmptyString(modelSpec, "gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna")
 		models = runtimeModelAliases(spec)

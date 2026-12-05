@@ -219,9 +219,6 @@ func buildProviderCatalog(runtime *oauthproxy.Runtime, configured provider.Provi
 		applyProviderContext(entry, model, p)
 		catalogModels = append(catalogModels, entry)
 	}
-	if p.OAuthProvider == oauthproxy.ProviderWorkBuddy || p.OAuthProvider == oauthproxy.ProviderWorkBuddyCN {
-		catalogModels = uniqueWorkBuddyModels(catalogModels, routes)
-	}
 	disambiguateModelNames(catalogModels, routes)
 	if len(catalogModels) == 0 {
 		return nil, nil, fmt.Errorf("provider %q has no models for Codex", p.Name)

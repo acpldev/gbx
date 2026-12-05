@@ -83,10 +83,10 @@ export function SettingsDialog({ api, workspaceApi, config, loadError, initialTa
     return () => document.removeEventListener("keydown", onKey);
   }, [editor, onClose]);
 
-  const tabs: { id: Tab; label: string; icon: ReactNode }[] = [
+  const tabs: { id: Tab; label: string; icon: ReactNode; badge?: string }[] = [
     { id: "general", label: t("general"), icon: <SlidersHorizontal size={16} /> },
     { id: "providers", label: t("providers"), icon: <Server size={16} /> },
-    { id: "login", label: t("subscriptionLogin"), icon: <KeyRound size={16} /> },
+    { id: "login", label: t("subscriptionLogin"), icon: <KeyRound size={16} />, badge: t("experimental") },
     { id: "connectors", label: t("connectorsShort"), icon: <Blocks size={16} /> },
     { id: "instructions", label: t("instructions"), icon: <FileText size={16} /> },
     { id: "cloud", label: t("cloudSync"), icon: <Cloud size={16} /> },
@@ -112,13 +112,25 @@ export function SettingsDialog({ api, workspaceApi, config, loadError, initialTa
               }
             >
               <span className="text-ink-3">{item.icon}</span>
-              {item.label}
+              <span className="truncate">{item.label}</span>
+              {item.badge && (
+                <span className="ml-auto shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-600 dark:text-amber-400">
+                  {item.badge}
+                </span>
+              )}
             </button>
           ))}
         </nav>
         <section className="flex min-h-0 min-w-0 flex-1 flex-col">
           <header className="flex h-14 shrink-0 items-center justify-between border-b border-line px-6">
-            <h3 className="text-[16px] font-medium">{current.label}</h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-[16px] font-medium">{current.label}</h3>
+              {current.badge && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                  {current.badge}
+                </span>
+              )}
+            </div>
             <IconButton title={t("close")} onClick={onClose}>
               <X size={18} />
             </IconButton>

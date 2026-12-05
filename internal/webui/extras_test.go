@@ -106,6 +106,11 @@ exit 0
 	if status, _ := doJSON(t, "POST", base+"/api/oauth/login", "secret", `{"provider":"evil; rm -rf /"}`); status != http.StatusBadRequest {
 		t.Fatalf("unknown provider = %d", status)
 	}
+	for _, retired := range []string{"workbuddy", "workbuddycn"} {
+		if status, _ := doJSON(t, "POST", base+"/api/oauth/login", "secret", `{"provider":"`+retired+`"}`); status != http.StatusBadRequest {
+			t.Fatalf("retired provider %s = %d, want 400", retired, status)
+		}
+	}
 	if status, _ := doJSON(t, "POST", base+"/api/oauth/login", "secret", `{"provider":"gpt","alias":"--help"}`); status != http.StatusBadRequest {
 		t.Fatalf("option-like alias = %d", status)
 	}

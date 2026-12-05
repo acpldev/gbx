@@ -216,13 +216,11 @@ func TestOAuthRuntimeType(t *testing.T) {
 	if !ok || got != "openai_responses" {
 		t.Fatalf("kiro = %q %v", got, ok)
 	}
-	got, ok = provider.OAuthRuntimeType("workbuddy")
-	if !ok || got != "openai" {
-		t.Fatalf("workbuddy = %q %v", got, ok)
+	if _, ok := provider.OAuthRuntimeType("workbuddy"); ok {
+		t.Fatal("the retired workbuddy name is still accepted")
 	}
-	got, ok = provider.OAuthRuntimeType("workbuddycn")
-	if !ok || got != "openai" {
-		t.Fatalf("workbuddycn = %q %v", got, ok)
+	if _, ok := provider.OAuthRuntimeType("workbuddycn"); ok {
+		t.Fatal("the retired workbuddycn name is still accepted")
 	}
 	if _, ok := provider.OAuthRuntimeType(""); ok {
 		t.Fatal("empty should not fix")

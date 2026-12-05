@@ -73,18 +73,6 @@ var oauthProviderSpecs = []OAuthProviderSpec{
 		DefaultModels:       "claude-opus-4-6,claude-sonnet-4-6,claude-haiku-4-5",
 	},
 	{
-		PublicName:          "workbuddy",
-		Backend:             "workbuddy",
-		RuntimeType:         "openai",
-		ModelsDevProviderID: "workbuddy",
-	},
-	{
-		PublicName:          "workbuddycn",
-		Backend:             "workbuddycn",
-		RuntimeType:         "openai",
-		ModelsDevProviderID: "workbuddy",
-	},
-	{
 		PublicName:            "autoclaw",
 		Backend:               "autoclaw",
 		RuntimeType:           "autoclaw",
@@ -106,6 +94,8 @@ var (
 		"gemini":      {},
 		"antigravity": {},
 		"gemini-cli":  {},
+		"workbuddy":   {},
+		"workbuddycn": {},
 	}
 )
 

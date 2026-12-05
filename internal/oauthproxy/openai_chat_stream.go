@@ -60,7 +60,7 @@ func readChatCompletionsSSE(reader io.Reader, consume func([]byte) error) error 
 }
 
 // readSSEPayload reads standard SSE `data:` frames and also captures non-SSE
-// HTTP 200 JSON error envelopes (common on OpenRouter/OneAPI/WorkBuddy) so
+// HTTP 200 JSON error envelopes (common on OpenRouter/OneAPI gateways) so
 // pre-stream gates can surface the real status and error.code instead of EOF.
 func readSSEPayload(reader io.Reader, dialect string, consume func([]byte) error) error {
 	scanner := bufio.NewScanner(reader)

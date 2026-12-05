@@ -56,8 +56,6 @@ func authorizerHTTPClient(authorizer any) *http.Client {
 		return a.client
 	case *cursorOAuthAuthorizer:
 		return a.client
-	case *workbuddyCredentialStore:
-		return a.client
 	case *qoderCredentialPool:
 		return a.client
 	case *kiroCredentialPool:

@@ -278,8 +278,6 @@ func StartOAuth(parent context.Context, providerName, modelSpec, credentialFile 
 		return startQoderOAuth(parent, modelSpec, credentialFile)
 	case ProviderCodex:
 		return startCodexOAuth(parent, modelSpec, credentialFile)
-	case ProviderWorkBuddy, ProviderWorkBuddyCN:
-		return startWorkBuddyOAuth(parent, providerName, modelSpec, credentialFile)
 	case backendXAI:
 		return startXaiOAuth(parent, modelSpec, credentialFile)
 	case ProviderKimi:

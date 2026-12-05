@@ -2,7 +2,6 @@ package oauthproxy
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -116,7 +115,7 @@ func TestBatch4MixedXaiFlattenToolsAndModelNotFound404(t *testing.T) {
 	}
 }
 
-func TestBatch4GetSingleModelEndpointAndWorkBuddyQoderModalities(t *testing.T) {
+func TestBatch4GetSingleModelEndpointAndQoderModalities(t *testing.T) {
 	// 1. GET /v1/models/{id...} works for exact, case-insensitive, [1m], and slash-containing IDs,
 	// enforces auth, and returns 404 model_not_found for unknown models.
 	yes := true
@@ -182,27 +181,7 @@ func TestBatch4GetSingleModelEndpointAndWorkBuddyQoderModalities(t *testing.T) {
 		t.Fatalf("expected 401, got %d", unauthRec.Code)
 	}
 
-	// 2. WorkBuddy explicit supportsImages:false produces ["text"], while omitted stays nil.
-	var wbModels []workbuddyModel
-	if err := json.Unmarshal([]byte(`[
-		{"id":"text-only","name":"Text Only","supportsImages":false,"credits":"x1.00"},
-		{"id":"unset-vis","name":"Unset","credits":"x1.00"},
-		{"id":"has-vis","name":"Has Vis","supportsImages":true,"credits":"x1.00"}
-	]`), &wbModels); err != nil {
-		t.Fatal(err)
-	}
-	_, _, _, wbDetails := buildWorkBuddyRoutes("", wbModels)
-	if !slices.Equal(wbDetails["text-only"].InputModalities, []string{"text"}) {
-		t.Fatalf("explicit supportsImages:false must emit [text], got %+v", wbDetails["text-only"])
-	}
-	if len(wbDetails["unset-vis"].InputModalities) != 0 {
-		t.Fatalf("omitted supportsImages must stay empty for models.dev backfill, got %+v", wbDetails["unset-vis"])
-	}
-	if !slices.Equal(wbDetails["has-vis"].InputModalities, []string{"text", "image"}) {
-		t.Fatalf("supportsImages:true must emit [text image], got %+v", wbDetails["has-vis"])
-	}
-
-	// 3. Qoder explicit is_vl:false sets VisionKnown and emits ["text"].
+	// 2. Qoder explicit is_vl:false sets VisionKnown and emits ["text"].
 	qInfo, ok := qoderModelDetail(qoderModel{ID: "q-text", Vision: false, VisionKnown: true})
 	if !ok || !slices.Equal(qInfo.InputModalities, []string{"text"}) {
 		t.Fatalf("Qoder explicit is_vl:false must emit [text], got ok=%v info=%+v", ok, qInfo)

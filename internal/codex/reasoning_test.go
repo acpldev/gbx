@@ -67,18 +67,6 @@ func TestCodexDuplicateNamesKeepDistinctModelVariants(t *testing.T) {
 	}
 }
 
-func TestCodexWorkBuddyPickerMergesRevisionsWithoutDroppingRoutes(t *testing.T) {
-	models := []Model{{"slug": "gbx/work/hy4-preview-x", "display_name": "Hy4 preview"}, {"slug": "gbx/work/hy4-preview", "display_name": "Hy4 preview"}, {"slug": "gbx/work/other", "display_name": "Other"}}
-	routes := map[string]Route{"gbx/work/hy4-preview-x": {Model: "hy4-preview-x"}, "gbx/work/hy4-preview": {Model: "hy4-preview"}, "gbx/work/other": {Model: "other"}}
-	picker := uniqueWorkBuddyModels(models, routes)
-	if len(picker) != 2 || picker[0]["slug"] != "gbx/work/hy4-preview" || picker[0]["display_name"] != "Hy4 preview" {
-		t.Fatalf("internal revisions still duplicate the picker: %v", picker)
-	}
-	if len(routes) != 3 || routes["gbx/work/hy4-preview-x"].Model != "hy4-preview-x" {
-		t.Fatal("resumed sessions lost their original route")
-	}
-}
-
 func TestCodexLabelsOmitConfigurationNames(t *testing.T) {
 	model := newModel("gbx/private-config/reasoner", "reasoner", map[string]protocol.ModelInfo{"reasoner": {DisplayName: "Reasoner"}}, nil)
 	if model["display_name"] != "Reasoner" || strings.Contains(model["description"].(string), "private-config") {

@@ -383,12 +383,12 @@ func TestModelChoicesWithModelsDev(t *testing.T) {
 	}
 	_ = home
 
-	// Test WorkBuddy provider with deepseek-v4.1-flash, space-bunny, and gpt-4o
+	// Test models.dev catalog provider with deepseek-v4.1-flash, space-bunny, and gpt-4o
 	wb := provider.Provider{
-		Name:          "wb",
-		OAuthProvider: "workbuddy",
-		Model:         "deepseek-v4.1-flash, space-bunny, gpt-4o, unknown-custom",
-		EffortLevel:   "max",
+		Name:              "wb",
+		ModelsDevProvider: "workbuddy",
+		Model:             "deepseek-v4.1-flash, space-bunny, gpt-4o, unknown-custom",
+		EffortLevel:       "max",
 	}
 	choices := modelChoices(wb)
 	if len(choices) != 4 {

@@ -238,3 +238,28 @@ describe("General sandbox settings", () => {
     else expect(t("confirmSandboxOff")).not.toBe(translator("en")("confirmSandboxOff"));
   });
 });
+
+describe("Experimental OAuth settings", () => {
+  it("omits retired workbuddy and workbuddycn from OAUTH_PROVIDERS", async () => {
+    const { OAUTH_PROVIDERS } = await import("../types");
+    expect(OAUTH_PROVIDERS).not.toContain("workbuddy");
+    expect(OAUTH_PROVIDERS).not.toContain("workbuddycn");
+  });
+
+  it.each(["en", "zh"] as Lang[])("marks subscription login experimental and renders risk warning in %s", async (lang) => {
+    hooks.lang = lang;
+    const { SubscriptionLogin } = await import("./SettingsExtras");
+    const api = new Api("test-token");
+    const dialog = SettingsDialog({ api, workspaceApi: api, config: config({ lang }), loadError: "", onClose: vi.fn(), onChanged: vi.fn().mockResolvedValue(undefined) });
+    const t = translator(lang);
+    expect(JSON.stringify(dialog)).toContain(t("experimental"));
+
+    hooks.index = 0;
+    hooks.values = [];
+    hooks.effects = [];
+    const panel = SubscriptionLogin({ api, onDone: vi.fn() });
+    const serialized = JSON.stringify(panel);
+    expect(serialized).toContain(t("oauthExperimentalWarning"));
+    expect(serialized).not.toContain("workbuddy");
+  });
+});
