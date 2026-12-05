@@ -90,7 +90,7 @@ func resumePushOperation(
 	if err != nil {
 		return pushOperation{}, false, err
 	}
-	if len(ciphertext) > maxEncryptedSize {
+	if int64(len(ciphertext)) > maxEncryptedSize {
 		return pushOperation{}, false, fmt.Errorf("pending encrypted snapshot exceeds safety limit")
 	}
 	plain, err := openCompressed(manager.key, ciphertext)

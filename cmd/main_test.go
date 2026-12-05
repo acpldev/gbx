@@ -13,10 +13,10 @@ import (
 // ~/.grok: a test that forgets t.Setenv("HOME") still lands in a throwaway
 // home. The UI language is pinned to English so text assertions do not depend
 // on the machine's locale or a real config's `lang`.
+var initialProcessEnv []string
+
 func TestMain(m *testing.M) {
-	if os.Getenv("GBX_TEST_FAKE_GROK") == "1" {
-		os.Exit(fakeGrokProcess())
-	}
+	initialProcessEnv = os.Environ()
 	home, err := os.MkdirTemp("", "gbx-cmd-test-home-")
 	if err != nil {
 		panic(err)
@@ -31,5 +31,8 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	_ = os.RemoveAll(home)
+	if fakeGrokDir != "" {
+		_ = os.RemoveAll(fakeGrokDir)
+	}
 	os.Exit(code)
 }

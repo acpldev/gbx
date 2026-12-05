@@ -43,7 +43,7 @@ func TestCloudLoginDefaultsToGoogleDriveAndReadsThePastedRedirect(t *testing.T) 
 	t.Setenv("GBX_SYNC_PASSPHRASE", "test-passphrase")
 	t.Setenv("GBX_GOOGLE_OAUTH_CLIENT_ID", "test-client.apps.googleusercontent.com")
 	t.Setenv("GBX_GOOGLE_OAUTH_CLIENT_SECRET", "test-secret")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	command := RootCmd()
 	var output bytes.Buffer

@@ -9,50 +9,6 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 )
 
-func (a *fakeACPAgent) promptBackgroundSubagents(ctx context.Context, sid acp.SessionId, method string) (acp.PromptResponse, error) {
-	update := func(u acp.SessionUpdate) error {
-		return a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: sid, Update: u})
-	}
-	notify := func(payload map[string]any) error {
-		return a.conn.NotifyExtension(ctx, method, map[string]any{"sessionId": sid, "update": payload})
-	}
-	for i := range 3 {
-		id, subID := fmt.Sprintf("call_%d", i), fmt.Sprintf("sub_%d", i)
-		desc := fmt.Sprintf("Check city %d weather", i)
-		if err := update(acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
-			ToolCallId: acp.ToolCallId(id), Title: "spawn_subagent", Status: acp.ToolCallStatusPending,
-			RawInput: map[string]any{"description": desc, "background": true},
-			Meta:     map[string]any{"x.ai/tool": map[string]any{"name": "spawn_subagent", "kind": "task"}},
-		}}); err != nil {
-			return acp.PromptResponse{}, err
-		}
-		if err := notify(map[string]any{
-			"sessionUpdate": "subagent_spawned", "subagent_id": subID, "child_session_id": subID,
-			"subagent_type": "general-purpose", "description": desc,
-		}); err != nil {
-			return acp.PromptResponse{}, err
-		}
-		// Background launch returns text; completion arrives on the extension channel.
-		completed := acp.ToolCallStatusCompleted
-		if err := update(acp.SessionUpdate{ToolCallUpdate: &acp.SessionToolCallUpdate{
-			ToolCallId: acp.ToolCallId(id), Status: &completed,
-			RawOutput: "Subagent started in background.\nsubagent_id: " + subID,
-		}}); err != nil {
-			return acp.PromptResponse{}, err
-		}
-	}
-	for _, i := range []int{2, 0, 1} {
-		if err := notify(map[string]any{
-			"sessionUpdate": "subagent_finished", "subagent_id": fmt.Sprintf("sub_%d", i),
-			"status": "completed", "tool_calls": i + 1, "duration_ms": (i + 1) * 1000,
-			"tokens_used": (i + 1) * 100, "output": fmt.Sprintf("City %d forecast", i),
-		}); err != nil {
-			return acp.PromptResponse{}, err
-		}
-	}
-	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
-}
-
 func TestRunnerBackgroundSubagentNotificationCarriers(t *testing.T) {
 	for _, method := range []string{"_x.ai/session_notification", "_x.ai/session/update"} {
 		t.Run(method, func(t *testing.T) {

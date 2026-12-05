@@ -13,10 +13,65 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/acpldev/gbx/internal/selfupdate"
 )
+
+var (
+	releaseFixtureOnce    sync.Once
+	releaseFixtureRaw     []byte
+	releaseFixtureArchive []byte
+	releaseFixtureErr     error
+)
+
+func loadReleaseFixture(t *testing.T) (raw, archive []byte) {
+	t.Helper()
+	releaseFixtureOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "gbx-update-fixture-*")
+		if err != nil {
+			releaseFixtureErr = err
+			return
+		}
+		defer os.RemoveAll(dir)
+		built := filepath.Join(dir, "gbx-fixture")
+		if runtime.GOOS == "windows" {
+			built += ".exe"
+		}
+		build := exec.Command("go", "build", "-o", built, "./testdata/releasefixture/main.go")
+		if len(initialProcessEnv) > 0 {
+			build.Env = initialProcessEnv
+		}
+		if output, err := build.CombinedOutput(); err != nil {
+			releaseFixtureErr = &exec.Error{Name: "go build: " + string(output), Err: err}
+			return
+		}
+		releaseFixtureRaw, releaseFixtureErr = os.ReadFile(built)
+		if releaseFixtureErr != nil {
+			return
+		}
+		var buf bytes.Buffer
+		writer, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if err != nil {
+			releaseFixtureErr = err
+			return
+		}
+		if _, err := writer.Write(releaseFixtureRaw); err != nil {
+			releaseFixtureErr = err
+			return
+		}
+		if err := writer.Close(); err != nil {
+			releaseFixtureErr = err
+			return
+		}
+		releaseFixtureArchive = buf.Bytes()
+	})
+	if releaseFixtureErr != nil {
+		t.Fatalf("build release fixture: %v", releaseFixtureErr)
+	}
+	return releaseFixtureRaw, releaseFixtureArchive
+}
 
 func TestUpdateRejectsInvalidDownload(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("<html>maintenance</html>")) }))
@@ -34,11 +89,11 @@ func TestUpdatePreservesPreviousExecutable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("in-place update is disabled on Windows")
 	}
+	raw, _ := loadReleaseFixture(t)
 	dir := t.TempDir()
 	downloaded := filepath.Join(dir, "download")
-	build := exec.Command("go", "build", "-o", downloaded, "../main.go")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build release fixture: %v %s", err, output)
+	if err := os.WriteFile(downloaded, raw, 0o755); err != nil {
+		t.Fatal(err)
 	}
 	if err := selfupdate.ValidateReleaseBinary(downloaded); err != nil {
 		t.Fatal(err)
@@ -91,7 +146,10 @@ func TestUpdatePreservesPreviousExecutable(t *testing.T) {
 func gzipBytes(t *testing.T, data []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	writer := gzip.NewWriter(&buf)
+	writer, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := writer.Write(data); err != nil {
 		t.Fatal(err)
 	}
@@ -111,17 +169,10 @@ func serveBytes(t *testing.T, body []byte) string {
 // TestUpdateDownloadsAndUnpacksTheGzipArchive pins the release format: GitHub
 // releases ship <asset>.gz, and self-update unpacks it into a runnable gbx.
 func TestUpdateDownloadsAndUnpacksTheGzipArchive(t *testing.T) {
+	raw, archive := loadReleaseFixture(t)
 	dir := t.TempDir()
-	built := filepath.Join(dir, "built")
-	if output, err := exec.Command("go", "build", "-o", built, "../main.go").CombinedOutput(); err != nil {
-		t.Fatalf("build release fixture: %v %s", err, output)
-	}
-	raw, err := os.ReadFile(built)
-	if err != nil {
-		t.Fatal(err)
-	}
 	dest := filepath.Join(dir, "download")
-	if err := selfupdate.DownloadReleaseBinary(context.Background(), serveBytes(t, gzipBytes(t, raw)), dest, ""); err != nil {
+	if err := selfupdate.DownloadReleaseBinary(context.Background(), serveBytes(t, archive), dest, ""); err != nil {
 		t.Fatalf("DownloadReleaseBinary() = %v", err)
 	}
 	got, err := os.ReadFile(dest)
@@ -182,13 +233,8 @@ func TestDownloadProgressCountsCompressedBytes(t *testing.T) {
 // TestUpdateVerifiesTheReleaseChecksum pins S14: the archive must match the
 // release's SHA256SUMS; a mismatch is refused and leaves nothing behind.
 func TestUpdateVerifiesTheReleaseChecksum(t *testing.T) {
+	_, archive := loadReleaseFixture(t)
 	dir := t.TempDir()
-	built := filepath.Join(dir, "built")
-	if output, err := exec.Command("go", "build", "-o", built, "../main.go").CombinedOutput(); err != nil {
-		t.Fatalf("build release fixture: %v %s", err, output)
-	}
-	raw, _ := os.ReadFile(built)
-	archive := gzipBytes(t, raw)
 	sum := sha256.Sum256(archive)
 	good := hex.EncodeToString(sum[:])
 	dest := filepath.Join(dir, "download")

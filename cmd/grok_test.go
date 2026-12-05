@@ -2,42 +2,59 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/acpldev/gbx/internal/config"
 	"github.com/acpldev/gbx/internal/provider"
 )
 
+var (
+	fakeGrokOnce sync.Once
+	fakeGrokDir  string
+	fakeGrokErr  error
+)
+
+func loadFakeGrokDir(t *testing.T) string {
+	t.Helper()
+	fakeGrokOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "gbx-fake-grok-*")
+		if err != nil {
+			fakeGrokErr = err
+			return
+		}
+		fakeGrokDir = dir
+		name := "grok"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		build := exec.Command("go", "build", "-o", filepath.Join(dir, name), "./testdata/fakegrok/main.go")
+		if len(initialProcessEnv) > 0 {
+			build.Env = initialProcessEnv
+		}
+		if out, err := build.CombinedOutput(); err != nil {
+			fakeGrokErr = fmt.Errorf("build fakegrok: %w: %s", err, out)
+		}
+	})
+	if fakeGrokErr != nil {
+		t.Fatal(fakeGrokErr)
+	}
+	return fakeGrokDir
+}
+
 func useFakeGrok(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "grok-bin")
-	if err := os.MkdirAll(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	name := "grok"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(self)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bin, name), data, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	trace := filepath.Join(bin, "trace.jsonl")
+	bin := loadFakeGrokDir(t)
+	trace := filepath.Join(t.TempDir(), "trace.jsonl")
 	t.Setenv("PATH", bin)
-	t.Setenv("GBX_TEST_FAKE_GROK", "1")
 	t.Setenv("GBX_FAKE_TRACE", trace)
 	return trace
 }
@@ -179,27 +196,6 @@ type fakeGrokTrace struct {
 	AuthContents string
 	ListURL      string
 	AuthProvider string
-}
-
-func fakeGrokProcess() int {
-	trace := fakeGrokTrace{Args: os.Args[1:], GrokBase: os.Getenv("GROK_MODELS_BASE_URL"),
-		XAIKey: os.Getenv("XAI_API_KEY"), GrokCfg: os.Getenv("GROK_CONFIG"), GrokAuth: os.Getenv("GROK_AUTH_PATH"),
-		ListURL: os.Getenv("GROK_MODELS_LIST_URL"), AuthProvider: os.Getenv("GROK_AUTH_PROVIDER_COMMAND")}
-	if trace.GrokAuth != "" {
-		raw, err := os.ReadFile(trace.GrokAuth)
-		if err != nil {
-			return 1
-		}
-		trace.AuthContents = string(raw)
-	}
-	raw, err := json.Marshal(trace)
-	if err != nil {
-		return 1
-	}
-	if err := os.WriteFile(os.Getenv("GBX_FAKE_TRACE"), raw, 0o600); err != nil {
-		return 1
-	}
-	return 0
 }
 
 func readFakeTraces(t *testing.T, path string) []fakeGrokTrace {

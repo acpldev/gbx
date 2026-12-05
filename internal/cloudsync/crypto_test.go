@@ -61,14 +61,18 @@ func TestSealAndOpenCompressedRoundTrip(t *testing.T) {
 // TestOpenCompressedRejectsAnExpandedEnvelope pins the decompression-bomb
 // guard: the limit applies to the decompressed size, not the envelope.
 func TestOpenCompressedRejectsAnExpandedEnvelope(t *testing.T) {
+	prev := maxEncryptedSize
+	maxEncryptedSize = 64 << 10
+	t.Cleanup(func() { maxEncryptedSize = prev })
+
 	key := bytes.Repeat([]byte{0x2a}, 32)
 	// Highly compressible data just over the limit expands to a tiny envelope.
-	sealed, err := sealCompressed(key, bytes.Repeat([]byte{0}, maxEncryptedSize+1))
+	sealed, err := sealCompressed(key, bytes.Repeat([]byte{0}, int(maxEncryptedSize)+1))
 	if err != nil {
 		t.Fatalf("sealCompressed() error = %v", err)
 	}
-	if len(sealed) > 1<<20 {
-		t.Fatalf("fixture envelope = %d bytes; expected it to compress", len(sealed))
+	if int64(len(sealed)) >= maxEncryptedSize {
+		t.Fatalf("fixture envelope = %d bytes; expected it to compress well below %d", len(sealed), maxEncryptedSize)
 	}
 	if _, err := openCompressed(key, sealed); err == nil ||
 		!strings.Contains(err.Error(), "exceeds safety limit") {
@@ -291,16 +295,18 @@ func TestCollectLocalFilesRequiresConfigurationOrCredentials(t *testing.T) {
 // TestCollectLocalFilesRefusesAnOversizedConfiguration covers the size guard
 // that keeps a push from uploading more than the format allows.
 func TestCollectLocalFilesRefusesAnOversizedConfiguration(t *testing.T) {
+	prev := maxEncryptedSize
+	maxEncryptedSize = 1 << 20
+	t.Cleanup(func() { maxEncryptedSize = prev })
+
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	if err := os.MkdirAll(filepath.Join(home, ".gbx"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	oversized := filepath.Join(home, ".gbx", "config.yaml")
-	if err := os.Truncate(oversized, maxEncryptedSize+1); err != nil {
-		if err := os.WriteFile(oversized, make([]byte, maxEncryptedSize+1), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(oversized, make([]byte, int(maxEncryptedSize)+1), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Remove(oversized) })
 	if _, _, err := collectLocalFiles(); err == nil ||

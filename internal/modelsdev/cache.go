@@ -76,10 +76,16 @@ func CachedIndex() (*Index, error) {
 	return (&Cache{Path: path}).Index()
 }
 
+const maxIndexByHashEntries = 8
+
 var indexCache = struct {
 	sync.RWMutex
-	files map[string]cachedIndex
-}{files: make(map[string]cachedIndex)}
+	files  map[string]cachedIndex
+	byHash map[string]*Index
+}{
+	files:  make(map[string]cachedIndex),
+	byHash: make(map[string]*Index),
+}
 
 type cachedIndex struct {
 	modified time.Time
@@ -114,12 +120,22 @@ func (c *Cache) Index() (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	index, err := newIndex(data)
-	if err != nil {
-		return nil, err
+	hash := catalogHash(data)
+	indexCache.RLock()
+	index := indexCache.byHash[hash]
+	indexCache.RUnlock()
+	if index == nil {
+		index, err = newIndex(data)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	indexCache.Lock()
+	if len(indexCache.byHash) >= maxIndexByHashEntries {
+		clear(indexCache.byHash)
+	}
+	indexCache.byHash[hash] = index
 	current, exists := indexCache.files[c.Path]
 	if !exists || !stat.ModTime().Before(current.modified) {
 		if diskInfo, statErr := os.Stat(c.Path); statErr != nil ||

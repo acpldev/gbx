@@ -7,8 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -627,15 +625,10 @@ func TestCloseCancelsTurnsAndRefusesNewOnes(t *testing.T) {
 // TestMessageRightAfterResultWaitsForTheExit covers a reply sent as soon as the
 // result arrives, while the process is still exiting: it must start, not 409.
 func TestMessageRightAfterResultWaitsForTheExit(t *testing.T) {
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	launch := func(ctx context.Context, spec LaunchSpec) (*exec.Cmd, func(), error) {
-		cmd := exec.Command(executable, "-test.run=TestHelperProcess")
-		cmd.Env = append(os.Environ(), "GBX_WEBUI_HELPER=1", "GBX_WEBUI_HELPER_LINGER=1", "GBX_WEBUI_HELPER_TEXT=done")
-		return cmd, func() {}, nil
-	}
+	launch := helperPrepareEnv(t, map[string]string{
+		"GBX_WEBUI_HELPER_LINGER": "1",
+		"GBX_WEBUI_HELPER_TEXT":   "done",
+	}, false)
 	base := testServer(t, Config{Token: "secret", Launch: launch}).URL
 	_, body := doJSON(t, "POST", base+"/api/sessions", "secret", `{}`)
 	var session SessionView

@@ -262,9 +262,13 @@ func TestKiroContentBudgetDropsWholeToolChainAndKeepsValidAlternation(t *testing
 }
 
 func TestConvertAnthropicRequestDoesNotChargeMediaAgainstTextBudget(t *testing.T) {
+	prev := kiroMaxEstimatedContentTokens
+	kiroMaxEstimatedContentTokens = 16_000
+	t.Cleanup(func() { kiroMaxEstimatedContentTokens = prev })
+
 	imageBlocks := make([]any, 8)
 	for index := range imageBlocks {
-		rawImage := make([]byte, 300_000)
+		rawImage := make([]byte, 30_000)
 		rawImage[0] = byte(index + 1)
 		imageBlocks[index] = map[string]any{
 			"type":      "input_image",
@@ -274,11 +278,11 @@ func TestConvertAnthropicRequestDoesNotChargeMediaAgainstTextBudget(t *testing.T
 	payload, err := json.Marshal(map[string]any{
 		"model":             "claude-sonnet-5",
 		"max_output_tokens": 1024,
-		"instructions":      strings.Repeat("s", 200_000),
+		"instructions":      strings.Repeat("s", 20_000),
 		"input": []any{
 			map[string]any{"role": "user", "content": imageBlocks},
-			map[string]any{"role": "assistant", "content": strings.Repeat("a", 200_000)},
-			map[string]any{"role": "user", "content": strings.Repeat("c", 100_000)},
+			map[string]any{"role": "assistant", "content": strings.Repeat("a", 20_000)},
+			map[string]any{"role": "user", "content": strings.Repeat("c", 10_000)},
 		},
 	})
 	if err != nil {
@@ -289,7 +293,7 @@ func TestConvertAnthropicRequestDoesNotChargeMediaAgainstTextBudget(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if converted.originalBody <= 3_600_000 {
+	if converted.originalBody <= 360_000 {
 		t.Fatalf("fixture body = %d, expected a media-heavy request", converted.originalBody)
 	}
 	if converted.originalTokens > kiroMaxEstimatedContentTokens ||
@@ -301,24 +305,28 @@ func TestConvertAnthropicRequestDoesNotChargeMediaAgainstTextBudget(t *testing.T
 	}
 	state := kiroAnyMap(converted.body["conversationState"])
 	current := kiroCurrentUserMessage(state)
-	if metadataString(current, "content") != strings.Repeat("c", 100_000) {
+	if metadataString(current, "content") != strings.Repeat("c", 10_000) {
 		t.Fatal("content budget unexpectedly changed the current message")
 	}
 }
 
 func TestConvertAnthropicRequestTrimsTextHistoryBelowKiroContextBudget(t *testing.T) {
+	prev := kiroMaxEstimatedContentTokens
+	kiroMaxEstimatedContentTokens = 16_000
+	t.Cleanup(func() { kiroMaxEstimatedContentTokens = prev })
+
 	messages := make([]any, 0, 21)
 	for index := 0; index < 10; index++ {
 		messages = append(messages,
-			map[string]any{"role": "user", "content": fmt.Sprintf("user-%02d-", index) + strings.Repeat("u", 50_000)},
-			map[string]any{"role": "assistant", "content": fmt.Sprintf("assistant-%02d-", index) + strings.Repeat("a", 50_000)},
+			map[string]any{"role": "user", "content": fmt.Sprintf("user-%02d-", index) + strings.Repeat("u", 5_000)},
+			map[string]any{"role": "assistant", "content": fmt.Sprintf("assistant-%02d-", index) + strings.Repeat("a", 5_000)},
 		)
 	}
-	messages = append(messages, map[string]any{"role": "user", "content": "CURRENT-" + strings.Repeat("c", 10_000)})
+	messages = append(messages, map[string]any{"role": "user", "content": "CURRENT-" + strings.Repeat("c", 1_000)})
 	payload, err := json.Marshal(map[string]any{
 		"model":             "claude-sonnet-5",
 		"max_output_tokens": 1024,
-		"instructions":      "SYSTEM-" + strings.Repeat("s", 100_000),
+		"instructions":      "SYSTEM-" + strings.Repeat("s", 10_000),
 		"input":             messages,
 	})
 	if err != nil {
@@ -795,7 +803,7 @@ func TestKiroBuilderIDDeviceLoginPersistsCredential(t *testing.T) {
 				"verificationUri":"https://example.test/verify",
 				"verificationUriComplete":"https://example.test/verify?code=ABCD-EFGH",
 				"expiresIn":60,
-				"interval":1
+				"interval":0
 			}`)
 		case "/token":
 			_, _ = io.WriteString(writer, `{"accessToken":"access","refreshToken":"refresh","expiresIn":3600}`)

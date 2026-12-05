@@ -10,26 +10,27 @@ import (
 
 func TestChatCountTokensUsesRoutedModelAndConvertedPayload(t *testing.T) {
 	// Unicode escapes keep this test compatible with the internal language rule.
-	text := strings.Repeat("\u8bf7\u68c0\u67e5\u4ee3\u7801\u4e2d\u7684\u5e76\u53d1\u95ee\u9898", 200)
+	text := strings.Repeat("\u8bf7\u68c0\u67e5\u4ee3\u7801\u4e2d\u7684\u5e76\u53d1\u95ee\u9898", 20)
 	payload, _ := json.Marshal(map[string]any{
 		"model": "sonnet",
 		"input": []map[string]any{{"role": "user", "content": text}},
 		"tools": []map[string]any{{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}}}}},
 	})
 	for _, tc := range []struct {
-		model   string
-		encoder *codec.Codec
+		model      string
+		newEncoder func() *codec.Codec
 	}{
-		{"gpt-5.6-sol", codec.NewO200kBase()},
-		{"gpt-4-turbo", codec.NewCl100kBase()},
+		{"gpt-5.6-sol", codec.NewO200kBase},
+		{"gpt-4-turbo", codec.NewCl100kBase},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
+			t.Parallel()
 			s := newChatCompletionsService("fake-session", "http://unused.invalid", []runtimeModelRoute{{Alias: "sonnet", Name: tc.model}}, "fake-key", nil)
 			converted, err := s.convertRequest(payload)
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, err := tc.encoder.Count(string(converted.body))
+			want, err := tc.newEncoder().Count(string(converted.body))
 			if err != nil {
 				t.Fatal(err)
 			}

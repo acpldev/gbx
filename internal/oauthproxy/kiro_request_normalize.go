@@ -9,11 +9,12 @@ import (
 
 const (
 	kiroMaxTextFieldBytes = 400_000
-	// This is a conservative local estimate, not Kiro's advertised context
-	// window. The estimator intentionally excludes base64 media and differs from
-	// the upstream tokenizer, so keep ample room below its near-100% rejection.
-	kiroMaxEstimatedContentTokens = 160_000
 )
+
+// This is a conservative local estimate, not Kiro's advertised context
+// window. The estimator intentionally excludes base64 media and differs from
+// the upstream tokenizer, so keep ample room below its near-100% rejection.
+var kiroMaxEstimatedContentTokens = 160_000
 
 type kiroTextLimitStats struct {
 	truncated    int

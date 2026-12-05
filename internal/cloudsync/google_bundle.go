@@ -170,14 +170,14 @@ func extractGoogleBundle(destination string, bundle []byte) error {
 			return fmt.Errorf("Google Drive sync bundle contains unsupported path %q", file.Name)
 		}
 		seen[file.Name] = true
-		if file.UncompressedSize64 > maxEncryptedSize {
+		if file.UncompressedSize64 > uint64(maxEncryptedSize) {
 			return fmt.Errorf("Google Drive sync bundle entry %q exceeds the safety limit", file.Name)
 		}
 		remaining := maxBundleSize - total
 		if remaining < 0 {
 			return fmt.Errorf("Google Drive sync bundle exceeds the %d MiB safety limit", maxBundleSize>>20)
 		}
-		readCap := min(int64(maxEncryptedSize), remaining)
+		readCap := min(maxEncryptedSize, remaining)
 		input, err := file.Open()
 		if err != nil {
 			return err

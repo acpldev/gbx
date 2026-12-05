@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const codexResponsesMaxSSEEventBytes = 16 << 20
+var codexResponsesMaxSSEEventBytes = 16 << 20
 
 type codexFunctionCall struct {
 	callID    string

@@ -25,11 +25,14 @@ const (
 	remoteStateName     = "state.json"
 	remoteAuthName      = "auth.json"
 	remoteCacheName     = "cache"
-	maxEncryptedSize    = 64 << 20
 	maxBundleSize       = 240 << 20
 	keyModeLocal        = "local"
 	kdfMasterKey        = "master-key"
 )
+
+// maxEncryptedSize is a package var so tests can exercise the size guards with
+// small fixtures instead of allocating and compressing 64 MiB under -race.
+var maxEncryptedSize int64 = 64 << 20
 
 type remoteProfile struct {
 	Version int    `json:"version"`

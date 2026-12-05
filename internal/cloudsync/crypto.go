@@ -135,7 +135,7 @@ func openCompressed(key, encrypted []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decompress sync data: %w", err)
 	}
-	if len(plain) > maxEncryptedSize {
+	if int64(len(plain)) > maxEncryptedSize {
 		return nil, errors.New("decompressed sync data exceeds safety limit")
 	}
 	return plain, nil

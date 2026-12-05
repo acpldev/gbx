@@ -84,6 +84,10 @@ func TestMixedRuntimeSurfacesModelCatalog(t *testing.T) {
 }
 
 func TestStreamingReadersBoundMultilineEvents(t *testing.T) {
+	prev := codexResponsesMaxSSEEventBytes
+	codexResponsesMaxSSEEventBytes = 128 << 10
+	t.Cleanup(func() { codexResponsesMaxSSEEventBytes = prev })
+
 	line := strings.Repeat("a", codexResponsesMaxSSEEventBytes/2)
 	input := "data: " + line + "\ndata: " + line + "\n"
 	if err := readChatCompletionsSSE(strings.NewReader(input), func([]byte) error { return nil }); err == nil {

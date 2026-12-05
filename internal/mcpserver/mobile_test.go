@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"image"
-	"image/color"
 	"image/png"
 	"io"
 	"net/http"
@@ -20,13 +19,22 @@ import (
 func makeTestPNGBytes(t *testing.T, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	pix := img.Pix
+	stride := img.Stride
 	for y := 0; y < h; y++ {
+		row := pix[y*stride : y*stride+w*4]
+		gy := uint8(y)
 		for x := 0; x < w; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 128, A: 255})
+			off := x * 4
+			row[off+0] = uint8(x)
+			row[off+1] = gy
+			row[off+2] = 128
+			row[off+3] = 255
 		}
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
@@ -175,12 +183,12 @@ func TestParseWDAHierarchyXMLRedactsSecureFields(t *testing.T) {
 }
 
 func TestProcessMobileScreenshotBytesResizeAndCrop(t *testing.T) {
-	rawPNG := makeTestPNGBytes(t, 1200, 2400)
-	res, meta, err := processMobileScreenshotBytes(rawPNG, "dev-1", "ios", "simctl", 1200, "png", nil)
+	rawPNG := makeTestPNGBytes(t, 240, 480)
+	res, meta, err := processMobileScreenshotBytes(rawPNG, "dev-1", "ios", "simctl", 240, "png", nil)
 	if err != nil {
 		t.Fatalf("processMobileScreenshotBytes: %v", err)
 	}
-	if res.DeviceWidth != 1200 || res.DeviceHeight != 2400 || res.ImageWidth != 600 || res.ImageHeight != 1200 {
+	if res.DeviceWidth != 240 || res.DeviceHeight != 480 || res.ImageWidth != 120 || res.ImageHeight != 240 {
 		t.Fatalf("unexpected resized dimensions: %+v", res)
 	}
 	if res.ScaleX != 2.0 || res.ScaleY != 2.0 || res.MimeType != "image/png" || res.ImageBase64 == "" {
@@ -191,32 +199,32 @@ func TestProcessMobileScreenshotBytesResizeAndCrop(t *testing.T) {
 	}
 
 	// Region crop + JPEG output.
-	cropped, cMeta, err := processMobileScreenshotBytes(rawPNG, "dev-1", "ios", "simctl", 1280, "jpeg", &MobileRegion{
-		X: 100, Y: 200, Width: 400, Height: 600,
+	cropped, cMeta, err := processMobileScreenshotBytes(rawPNG, "dev-1", "ios", "simctl", 256, "jpeg", &MobileRegion{
+		X: 20, Y: 40, Width: 80, Height: 120,
 	})
 	if err != nil {
 		t.Fatalf("cropped jpeg: %v", err)
 	}
-	if cropped.CropX != 100 || cropped.CropY != 200 || cropped.ImageWidth != 400 || cropped.ImageHeight != 600 || cropped.MimeType != "image/jpeg" {
+	if cropped.CropX != 20 || cropped.CropY != 40 || cropped.ImageWidth != 80 || cropped.ImageHeight != 120 || cropped.MimeType != "image/jpeg" {
 		t.Fatalf("unexpected cropped result: %+v", cropped)
 	}
-	if cMeta.ScaleX != 1.0 || cMeta.CropY != 200 {
+	if cMeta.ScaleX != 1.0 || cMeta.CropY != 40 {
 		t.Fatalf("unexpected cropped meta: %+v", cMeta)
 	}
 }
 
 func TestMobileScreenshotAnnotationsOverlay(t *testing.T) {
-	rawPNG := makeTestPNGBytes(t, 1080, 2160)
+	rawPNG := makeTestPNGBytes(t, 270, 540)
 	nodes := []MobileNode{
-		{Ref: "e1", Role: "Button", Text: "Continue", Clickable: true, Box: [4]float64{100, 200, 400, 120}},
-		{Ref: "e2", Role: "TextField", Placeholder: "Email", Editable: true, Box: [4]float64{100, 210, 400, 120}}, // intentionally overlapping e1 to exercise pill collision avoidance
-		{Ref: "e3", Role: "Switch", Text: "Dark Mode", Clickable: true, Box: [4]float64{800, 600, 140, 80}},
+		{Ref: "e1", Role: "Button", Text: "Continue", Clickable: true, Box: [4]float64{25, 50, 100, 30}},
+		{Ref: "e2", Role: "TextField", Placeholder: "Email", Editable: true, Box: [4]float64{25, 52, 100, 30}}, // intentionally overlapping e1 to exercise pill collision avoidance
+		{Ref: "e3", Role: "Switch", Text: "Dark Mode", Clickable: true, Box: [4]float64{200, 150, 35, 20}},
 	}
-	plain, _, err := processMobileScreenshotBytesWithNodes(rawPNG, "dev-1", "android", "adb", 1080, "png", nil, false, 0, nil)
+	plain, _, err := processMobileScreenshotBytesWithNodes(rawPNG, "dev-1", "android", "adb", 270, "png", nil, false, 0, nil)
 	if err != nil {
 		t.Fatalf("plain shot: %v", err)
 	}
-	annotated, _, err := processMobileScreenshotBytesWithNodes(rawPNG, "dev-1", "android", "adb", 1080, "png", nil, true, 4, nodes)
+	annotated, _, err := processMobileScreenshotBytesWithNodes(rawPNG, "dev-1", "android", "adb", 270, "png", nil, true, 4, nodes)
 	if err != nil {
 		t.Fatalf("annotated shot: %v", err)
 	}
@@ -233,7 +241,7 @@ func TestMobileScreenshotAnnotationsOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode annotated base64: %v", err)
 	}
-	if cfg, err := png.DecodeConfig(bytes.NewReader(decodedBytes)); err != nil || cfg.Width != 540 || cfg.Height != 1080 {
+	if cfg, err := png.DecodeConfig(bytes.NewReader(decodedBytes)); err != nil || cfg.Width != 135 || cfg.Height != 270 {
 		t.Fatalf("annotated PNG dimensions invalid: cfg=%+v err=%v", cfg, err)
 	}
 }
@@ -310,7 +318,7 @@ func (f *fakeMobileCUABridge) Call(_ context.Context, op string, params map[stri
 func (f *fakeMobileCUABridge) Close() error { return nil }
 
 func TestDefaultMobileBackendAndroidAndWDARoundTrip(t *testing.T) {
-	samplePNG := makeTestPNGBytes(t, 1080, 2160)
+	samplePNG := makeTestPNGBytes(t, 270, 540)
 
 	// 1. Test Android adb inspect, screenshot, coord_space='image' tap, ref tap, swipe, type, key, launch_app.
 	androidXML := []byte(`<?xml version='1.0'?>
@@ -367,9 +375,9 @@ func TestDefaultMobileBackendAndroidAndWDARoundTrip(t *testing.T) {
 		t.Fatalf("unexpected tap center: %+v", actRes.Detail)
 	}
 
-	// Screenshot & coord_space='image' tap mapping (1080x2160 -> 540x1080 when max_dim=1080, scale=2.0).
-	shotRes, meta, err := processMobileScreenshotBytes(samplePNG, dev.DeviceID, "android", "adb", 1080, "png", nil)
-	if err != nil || shotRes.ImageWidth != 540 || meta.ScaleX != 2.0 {
+	// Screenshot & coord_space='image' tap mapping (270x540 -> 135x270 when max_dim=270, scale=2.0).
+	shotRes, meta, err := processMobileScreenshotBytes(samplePNG, dev.DeviceID, "android", "adb", 270, "png", nil)
+	if err != nil || shotRes.ImageWidth != 135 || meta.ScaleX != 2.0 {
 		t.Fatalf("shotRes=%+v err=%v", shotRes, err)
 	}
 	b.rememberShot(dev.DeviceID, meta)
