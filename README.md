@@ -44,7 +44,19 @@ Grok Build 1.0.45 (open source, built from xai-org/grok-build@2bdd1d6a6369)
 
 ### 安装
 
-从 [Releases](https://github.com/acpldev/gbx/releases) 下载对应平台的 `.gz`（macOS / Linux / Windows，x64 与 arm64），解压后放入 `PATH`（`SHA256SUMS` 校验的是 `.gz`），或使用 Go 安装：
+一行命令安装或升级（会校验 `SHA256SUMS`；`GBX_VERSION` 可指定版本，`GBX_INSTALL_DIR` 可指定安装目录）：
+
+```bash
+# macOS / Linux
+curl -fsSL https://acpldev.github.io/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://acpldev.github.io/install.ps1 | iex
+```
+
+或从 [Releases](https://github.com/acpldev/gbx/releases) 下载对应平台的 `.gz`（macOS / Linux / Windows，x64 与 arm64），解压后放入 `PATH`（`SHA256SUMS` 校验的是 `.gz`），或使用 Go 安装：
 
 ```bash
 go install github.com/acpldev/gbx@latest
@@ -204,7 +216,19 @@ Grok Build 1.0.45 (open source, built from xai-org/grok-build@2bdd1d6a6369)
 
 ### Install
 
-Download the `.gz` archive for your platform from [Releases](https://github.com/acpldev/gbx/releases) (macOS / Linux / Windows, x64 and arm64), decompress it onto your `PATH` (`SHA256SUMS` covers the `.gz` files), or install with Go:
+One-line install or upgrade (verifies `SHA256SUMS`; set `GBX_VERSION` to pin a release, `GBX_INSTALL_DIR` to choose the directory):
+
+```bash
+# macOS / Linux
+curl -fsSL https://acpldev.github.io/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://acpldev.github.io/install.ps1 | iex
+```
+
+Or download the `.gz` archive for your platform from [Releases](https://github.com/acpldev/gbx/releases) (macOS / Linux / Windows, x64 and arm64), decompress it onto your `PATH` (`SHA256SUMS` covers the `.gz` files), or install with Go:
 
 ```bash
 go install github.com/acpldev/gbx@latest
