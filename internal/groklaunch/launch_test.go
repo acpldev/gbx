@@ -166,6 +166,7 @@ func TestBrowserEnvironmentFailClosedAllowlist(t *testing.T) {
 		"GROK_MEMORY=1",
 		"GROK_SANDBOX=workspace",
 		"GROK_DISABLE_AUTOUPDATER=1",
+		"GROK_CHANGELOG_OFFLINE=1",
 	} {
 		if !slices.Contains(env, want) {
 			t.Fatalf("env missing %q in %v", want, env)
@@ -201,6 +202,7 @@ func TestNativeBrowserEnvAvoidsUnsupportedGrokConfig(t *testing.T) {
 		"GROK_CONFIG_PATH=/tmp/bad.toml",
 		"GROK_SANDBOX=off",
 		"GROK_DISABLE_AUTOUPDATER=0",
+		"GROK_CHANGELOG_OFFLINE=0",
 	}, "bypassPermissions")
 
 	if !slices.Contains(got, "GROK_SANDBOX=workspace") {
@@ -208,6 +210,9 @@ func TestNativeBrowserEnvAvoidsUnsupportedGrokConfig(t *testing.T) {
 	}
 	if !slices.Contains(got, "GROK_DISABLE_AUTOUPDATER=1") {
 		t.Fatalf("expected GROK_DISABLE_AUTOUPDATER=1 in %v", got)
+	}
+	if !slices.Contains(got, "GROK_CHANGELOG_OFFLINE=1") {
+		t.Fatalf("expected GROK_CHANGELOG_OFFLINE=1 in %v", got)
 	}
 	for _, entry := range got {
 		if strings.HasPrefix(entry, "GROK_CONFIG=") || strings.HasPrefix(entry, "GROK_CONFIG_PATH=") {

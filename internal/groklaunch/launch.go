@@ -393,33 +393,43 @@ func bundledPathContext(ctx context.Context) (string, bool) {
 	return path, true
 }
 
-// testBundledEnvPath stands in for the installed bundle in tests.
-var testBundledEnvPath string
-
 // BundledPath returns the open-source Grok Build pinned by this gbx,
 // downloading it the first time its commit is needed. Development builds
 // pin none.
 func BundledPath() (string, bool) { return bundledPath() }
 
-// WithBundledEnv disables Grok Build's self-updater when path is the copy
-// pinned by gbx: it changes only with gbx releases, and the upstream updater
-// would swap the open-source build for a closed-source binary.
-func WithBundledEnv(path string, env []string) []string {
-	bundled, ok := grokbundle.Installed()
-	if testBundledEnvPath != "" {
-		bundled, ok = testBundledEnvPath, true
-	}
-	if !ok || bundled != path {
-		return env
-	}
-	out := make([]string, 0, len(env)+1)
+// noUpdateEnv is forced on every Grok Build process gbx starts. The upstream
+// updater checks x.ai and storage.googleapis.com at launch and stages a newer
+// closed-source binary under ~/.grok/downloads, replacing the open-source
+// build gbx pins; the changelog view fetches from x.ai. gbx owns the Grok
+// version, so both stay off whatever the inherited environment says.
+var noUpdateEnv = [][2]string{
+	{"GROK_DISABLE_AUTOUPDATER", "1"},
+	{"GROK_CHANGELOG_OFFLINE", "1"},
+}
+
+// WithNoUpdateEnv disables Grok Build's self-updater and online changelog
+// for any Grok binary gbx launches: the pinned bundle, GBX_GROK_BIN or a
+// system install.
+func WithNoUpdateEnv(env []string) []string {
+	out := make([]string, 0, len(env)+len(noUpdateEnv))
 	for _, entry := range env {
-		if key, _, _ := strings.Cut(entry, "="); strings.EqualFold(key, "GROK_DISABLE_AUTOUPDATER") {
-			continue
+		key, _, _ := strings.Cut(entry, "=")
+		forced := false
+		for _, kv := range noUpdateEnv {
+			if strings.EqualFold(key, kv[0]) {
+				forced = true
+				break
+			}
 		}
-		out = append(out, entry)
+		if !forced {
+			out = append(out, entry)
+		}
 	}
-	return append(out, "GROK_DISABLE_AUTOUPDATER=1")
+	for _, kv := range noUpdateEnv {
+		out = append(out, kv[0]+"="+kv[1])
+	}
+	return out
 }
 
 // LookPath locates the Grok Build executable: GBX_GROK_BIN, then the
@@ -501,12 +511,12 @@ func NativeBrowserEnv(inherited []string, permissionMode string) []string {
 			continue
 		}
 		switch upper {
-		case "GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_SANDBOX", "GROK_DISABLE_AUTOUPDATER":
+		case "GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_SANDBOX":
 			continue
 		}
 		env = append(env, entry)
 	}
-	return append(env, "GROK_SANDBOX=workspace", "GROK_DISABLE_AUTOUPDATER=1")
+	return WithNoUpdateEnv(append(env, "GROK_SANDBOX=workspace"))
 }
 
 // Prepare resolves the provider runtime and creates an isolated Grok launch.
@@ -611,7 +621,7 @@ func buildLaunchFromSession(grokPath string, session *providersession.Session, s
 		Path:            grokPath,
 		AuthPath:        authPath,
 		DefaultModel:    defaultModel,
-		Env:             WithBundledEnv(grokPath, buildGrokProcessEnv(env, resolved, configJSON, authPath)),
+		Env:             WithNoUpdateEnv(buildGrokProcessEnv(env, resolved, configJSON, authPath)),
 		Session:         session,
 		borrowedSession: borrowed,
 	}, nil
@@ -656,7 +666,7 @@ func browserEnvironment(inherited []string, overrides map[string]string, profile
 	if profile != "" {
 		env = append(env, "GROK_HOME="+profile)
 	}
-	return append(env, "GROK_SANDBOX=workspace", "GROK_DISABLE_AUTOUPDATER=1"), filtered
+	return WithNoUpdateEnv(append(env, "GROK_SANDBOX=workspace")), filtered
 }
 
 func shouldSilenceBanner(args []string) bool {

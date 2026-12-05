@@ -267,13 +267,14 @@ func TestCleanGrokCLISubcommandEnv(t *testing.T) {
 		"GROK_CONFIG={\"bad\":1}",
 		"GROK_CONFIG_PATH=/tmp/bad.toml",
 		"GROK_DISABLE_AUTOUPDATER=0",
+		"GROK_CHANGELOG_OFFLINE=0",
 		"GROK_HOME=/tmp/gh",
 	})
 	joined := "\n" + strings.Join(got, "\n") + "\n"
 	if strings.Contains(joined, "\nGROK_CONFIG=") || strings.Contains(joined, "\nGROK_CONFIG_PATH=") {
 		t.Fatalf("cleanGrokCLISubcommandEnv kept GROK_CONFIG: %v", got)
 	}
-	if !strings.Contains(joined, "\nGROK_DISABLE_AUTOUPDATER=1\n") || !strings.Contains(joined, "\nGROK_HOME=/tmp/gh\n") {
+	if !strings.Contains(joined, "\nGROK_DISABLE_AUTOUPDATER=1\n") || !strings.Contains(joined, "\nGROK_CHANGELOG_OFFLINE=1\n") || !strings.Contains(joined, "\nGROK_HOME=/tmp/gh\n") {
 		t.Fatalf("cleanGrokCLISubcommandEnv = %v", got)
 	}
 }

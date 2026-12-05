@@ -183,7 +183,7 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 	}
 	if native || localOnly {
 		cmd := process.Command(grokPath, args...)
-		cmd.Env = groklaunch.WithBundledEnv(grokPath, os.Environ())
+		cmd.Env = groklaunch.WithNoUpdateEnv(os.Environ())
 		if computerUseDisabledByEnv() {
 			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
 		}
@@ -251,7 +251,7 @@ func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string) 
 	_ = ensureGrokComputerUseConfig()
 	if native {
 		cmd := process.Command(grokPath, grokArgs...)
-		cmd.Env = groklaunch.WithBundledEnv(grokPath, os.Environ())
+		cmd.Env = groklaunch.WithNoUpdateEnv(os.Environ())
 		if computerUseDisabledByEnv() {
 			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
 		}

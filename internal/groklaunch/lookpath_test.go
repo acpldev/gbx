@@ -17,10 +17,9 @@ func writeExecutable(t *testing.T, path string) {
 // withBundle stands in for the Grok Build compiled into release builds.
 func withBundle(t *testing.T, path string) {
 	t.Helper()
-	old, oldEnv := bundledPath, testBundledEnvPath
+	old := bundledPath
 	bundledPath = func() (string, bool) { return path, path != "" }
-	testBundledEnvPath = path
-	t.Cleanup(func() { bundledPath, testBundledEnvPath = old, oldEnv })
+	t.Cleanup(func() { bundledPath = old })
 }
 
 func TestLookPathPrefersBundledGrokOverPath(t *testing.T) {
@@ -62,16 +61,10 @@ func TestLookPathFallsBackToPathWithoutBundle(t *testing.T) {
 	}
 }
 
-func TestWithBundledEnvDisablesUpdaterOnlyForBundledGrok(t *testing.T) {
-	bundled := filepath.Join(t.TempDir(), "grok")
-	withBundle(t, bundled)
-
-	env := []string{"A=1", "GROK_DISABLE_AUTOUPDATER=0"}
-	got := WithBundledEnv(bundled, env)
-	if len(got) != 2 || got[0] != "A=1" || got[1] != "GROK_DISABLE_AUTOUPDATER=1" {
-		t.Fatalf("bundled env = %v", got)
-	}
-	if got := WithBundledEnv("/usr/local/bin/grok", env); len(got) != 2 || got[1] != "GROK_DISABLE_AUTOUPDATER=0" {
-		t.Fatalf("system grok env changed: %v", got)
+func TestWithNoUpdateEnvDisablesUpdaterAndChangelog(t *testing.T) {
+	env := []string{"A=1", "GROK_DISABLE_AUTOUPDATER=0", "GROK_CHANGELOG_OFFLINE=0"}
+	got := WithNoUpdateEnv(env)
+	if len(got) != 3 || got[0] != "A=1" || got[1] != "GROK_DISABLE_AUTOUPDATER=1" || got[2] != "GROK_CHANGELOG_OFFLINE=1" {
+		t.Fatalf("WithNoUpdateEnv = %v", got)
 	}
 }

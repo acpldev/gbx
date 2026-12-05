@@ -17,9 +17,10 @@ its source.
   pin into gbx (`internal/grokbundle`).
 - At runtime gbx downloads `gbx-runtime-<os>-<arch>.gz` from that release on first
   launch, verifies the stamped SHA-256, unpacks it to
-  `~/.gbx/grok/rev-<commit>/grok`, and launches it with
-  `GROK_DISABLE_AUTOUPDATER=1`. Upgrading gbx downloads nothing unless
-  `REVISION` changed.
+  `~/.gbx/grok/rev-<commit>/grok`, and launches Grok with
+  `GROK_DISABLE_AUTOUPDATER=1` and `GROK_CHANGELOG_OFFLINE=1` (for both the
+  pinned bundle and any external `grok` binary). Upgrading gbx downloads nothing
+  unless `REVISION` changed.
 
 To move to a newer upstream commit, replace the SHA in `REVISION` and cut a
 release. To run a different Grok Build binary, set `GBX_GROK_BIN`.

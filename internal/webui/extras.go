@@ -454,12 +454,12 @@ func cleanGrokCLISubcommandEnv(inherited []string) []string {
 			continue
 		}
 		switch strings.ToUpper(key) {
-		case "GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_DISABLE_AUTOUPDATER":
+		case "GROK_CONFIG", "GROK_CONFIG_PATH":
 			continue
 		}
 		env = append(env, entry)
 	}
-	return append(env, "GROK_DISABLE_AUTOUPDATER=1")
+	return groklaunch.WithNoUpdateEnv(env)
 }
 
 func (s *Server) runGrokMCP(w http.ResponseWriter, r *http.Request, ws Workspace, args ...string) {
