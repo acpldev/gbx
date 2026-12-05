@@ -32,14 +32,12 @@ gbx 的做法：
 - **钉死并校验**：每个 gbx 版本都写死了它使用的 Grok Build 提交和压缩包 SHA-256。首次启动时下载到 `~/.gbx/grok/rev-<提交>/`，校验不通过就拒绝使用。
 - **没变就不更新**：升级 gbx 时，只要固定的 Grok Build 提交没变，就不会重新下载或替换；只有提交变化时才下载新版本（约 70 MB）。
 - **不会被悄悄替换**：gbx 启动它固定的 Grok Build 时关闭其自动更新，闭源的上游版本不会覆盖它。
-- **可以随时核对**：`gbx version` 显示 gbx 版本、固定的 Grok Build 版本与源码提交以及是否已下载；`gbx doctor` 显示当前实际运行的是哪个 Grok Build。
+- **可以随时核对**：`gbx version` 显示 gbx 版本以及固定的 Grok Build 版本与源码提交；`gbx doctor` 显示当前实际运行的是哪个 Grok Build，以及是否已下载。
 
 ```text
 $ gbx version
 gbx version vX.Y.Z
-Grok Build 1.0.45 (open source, built from xai-org/grok-build@2bdd1d6a6369)
-  source: https://github.com/xai-org/grok-build/tree/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8
-  installed: /Users/you/.gbx/grok/rev-2bdd1d6a6369/grok
+Grok Build 1.0.45 (xai-org/grok-build@2bdd1d6a6369)
 ```
 
 ### 安装
@@ -204,14 +202,12 @@ What gbx does about it:
 - **Pinned and verified.** Every gbx release records the Grok Build commit it uses and the archive's SHA-256. On first launch gbx downloads it to `~/.gbx/grok/rev-<commit>/` and refuses it if the checksum does not match.
 - **No update when nothing changed.** Upgrading gbx downloads and replaces nothing as long as the pinned Grok Build commit is the same; only a new commit triggers a download (about 70 MB).
 - **Never swapped silently.** gbx turns off Grok Build's self-updater when it launches the pinned copy, so a closed-source upstream build cannot replace it.
-- **Checkable at any time.** `gbx version` prints the gbx version, the pinned Grok Build version and source commit, and whether it is downloaded yet; `gbx doctor` shows which Grok Build is actually in use.
+- **Checkable at any time.** `gbx version` prints the gbx version and the pinned Grok Build version and source commit; `gbx doctor` shows which Grok Build is actually in use and whether it is downloaded yet.
 
 ```text
 $ gbx version
 gbx version vX.Y.Z
-Grok Build 1.0.45 (open source, built from xai-org/grok-build@2bdd1d6a6369)
-  source: https://github.com/xai-org/grok-build/tree/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8
-  installed: /Users/you/.gbx/grok/rev-2bdd1d6a6369/grok
+Grok Build 1.0.45 (xai-org/grok-build@2bdd1d6a6369)
 ```
 
 ### Install

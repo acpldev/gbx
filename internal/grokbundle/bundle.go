@@ -99,7 +99,7 @@ func Describe() string {
 	if version == "" {
 		version = "unknown"
 	}
-	return fmt.Sprintf("%s (open source, built from xai-org/grok-build@%s)", version, ShortRevision())
+	return fmt.Sprintf("%s (xai-org/grok-build@%s)", version, ShortRevision())
 }
 
 // Dir is where the pinned binary lives: ~/.gbx/grok/rev-<commit>/.

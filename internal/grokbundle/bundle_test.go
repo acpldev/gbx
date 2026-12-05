@@ -123,7 +123,7 @@ func TestPathRejectsAnArchiveWithTheWrongChecksum(t *testing.T) {
 
 func TestDescribeAndUnpinnedBuilds(t *testing.T) {
 	pin(t, t.TempDir(), testRevision, gz(t, "grok"))
-	if got := Describe(); got != "1.0.45 (open source, built from xai-org/grok-build@2bdd1d6a6369)" {
+	if got := Describe(); got != "1.0.45 (xai-org/grok-build@2bdd1d6a6369)" {
 		t.Fatalf("Describe() = %q", got)
 	}
 	goos = "windows"
