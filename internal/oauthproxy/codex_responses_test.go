@@ -319,13 +319,15 @@ func TestCodexResponsesPassthroughFiltersNonStandardSSEFrames(t *testing.T) {
 			"event: response.met",
 			"adata\ndata: {\"type\":\"response.metadata\",\"metadata\":{\"trace\":\"abc\"}}\n\n",
 			"event: response.queued\r\ndata: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_1\",\"status\":\"queued\"}}\r\n\r\n",
+			"event: response.audio.done\ndata: {\"sequence_number\":1,\"type\":\"response.audio.done\"}\n\n",
 			"event: keepalive\ndata: {}\n\n",
+			"data: {}\n\n",
 			"event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\",\"remaining\":10}\n\n",
 			": comment heartbeat\n\n",
 			"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
 			"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
 			"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
-			"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n",
+			"event: message\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n",
 			"data: {\"type\":\"response.metadata\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\n\n",
 			"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n",
 		}
@@ -357,7 +359,7 @@ func TestCodexResponsesPassthroughFiltersNonStandardSSEFrames(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
 	}
-	for _, forbidden := range []string{"response.metadata", "response.queued", "event: keepalive", "codex.rate_limits"} {
+	for _, forbidden := range []string{"response.metadata", "response.queued", "response.audio.done", "event: keepalive", "data: {}", "codex.rate_limits"} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("non-standard SSE frame %q leaked to client:\n%s", forbidden, body)
 		}
@@ -367,7 +369,7 @@ func TestCodexResponsesPassthroughFiltersNonStandardSSEFrames(t *testing.T) {
 		"event: response.created",
 		"event: response.in_progress",
 		"event: response.output_item.added",
-		"event: response.output_text.delta",
+		"event: message\ndata: {\"type\":\"response.output_text.delta\"",
 		"event: response.completed",
 	} {
 		if !strings.Contains(body, want) {
@@ -382,7 +384,6 @@ func TestCodexResponsesPassthroughFiltersNonStandardSSEFrames(t *testing.T) {
 
 func TestIsUnsupportedPassthroughResponsesEvent(t *testing.T) {
 	shouldAllow := []string{
-		"",
 		"error",
 		"response.created",
 		"response.in_progress",
@@ -391,14 +392,29 @@ func TestIsUnsupportedPassthroughResponsesEvent(t *testing.T) {
 		"response.incomplete",
 		"response.output_item.added",
 		"response.output_item.done",
+		"response.content_part.added",
+		"response.content_part.done",
 		"response.output_text.delta",
+		"response.output_text.done",
 		"response.output_text.annotation.added",
+		"response.refusal.delta",
+		"response.refusal.done",
 		"response.function_call_arguments.delta",
+		"response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta",
 		"response.custom_tool_call_input.done",
+		"response.reasoning_summary_part.added",
+		"response.reasoning_summary_part.done",
 		"response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.done",
+		"response.reasoning_text.delta",
+		"response.reasoning_text.done",
 		"response.web_search_call.completed",
-		"response.x_search_call.searching",
+		"response.file_search_call.searching",
+		"response.code_interpreter_call_code.delta",
+		"response.image_generation_call.partial_image",
 		"response.mcp_call.completed",
+		"response.doom_loop_check",
 	}
 	for _, kind := range shouldAllow {
 		if isUnsupportedPassthroughResponsesEvent(kind) {
@@ -406,11 +422,18 @@ func TestIsUnsupportedPassthroughResponsesEvent(t *testing.T) {
 		}
 	}
 	shouldDrop := []string{
+		"",
 		"response.metadata",
 		"response.queued",
+		"response.audio.delta",
+		"response.audio.done",
+		"response.audio.transcript.done",
 		"response.keepalive",
 		"response.metadata.updated",
 		"response.rate_limits",
+		"response.cancelled",
+		"response.reasoning.delta",
+		"response.x_search_call.searching",
 		"keepalive",
 		"ping",
 		"heartbeat",
@@ -422,5 +445,22 @@ func TestIsUnsupportedPassthroughResponsesEvent(t *testing.T) {
 		if !isUnsupportedPassthroughResponsesEvent(kind) {
 			t.Fatalf("non-standard Responses event %q was not dropped", kind)
 		}
+	}
+
+	// Verify frame-level handling for comments, [DONE], untyped error, and untyped keepalive JSON.
+	if _, drop := shouldDropPassthroughResponsesSSEFrame([]byte(": keepalive")); drop {
+		t.Fatal("SSE comment should not be dropped")
+	}
+	if _, drop := shouldDropPassthroughResponsesSSEFrame([]byte("data: [DONE]")); drop {
+		t.Fatal("data: [DONE] should not be dropped")
+	}
+	if _, drop := shouldDropPassthroughResponsesSSEFrame([]byte(`data: {"error":{"message":"upstream err"}}`)); drop {
+		t.Fatal("untyped error envelope should not be dropped")
+	}
+	if _, drop := shouldDropPassthroughResponsesSSEFrame([]byte(`data: {}`)); !drop {
+		t.Fatal("empty untyped JSON frame should be dropped")
+	}
+	if _, drop := shouldDropPassthroughResponsesSSEFrame([]byte("data: ping")); !drop {
+		t.Fatal("non-JSON ping frame should be dropped")
 	}
 }

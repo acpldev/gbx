@@ -1530,11 +1530,13 @@ func (s *codexResponsesService) servePassthrough(writer http.ResponseWriter, req
 	}
 }
 
-// relayPassthroughResponsesSSE relays a Responses SSE stream frame-by-frame so
-// non-standard gateway/backend control and metadata frames (such as
-// response.metadata, response.queued, keepalive, or codex.rate_limits) are
-// filtered out before reaching strict Responses SSE clients like Grok Build,
-// while still observing usage, encrypted reasoning scope, and terminal state.
+// relayPassthroughResponsesSSE relays a Responses SSE stream frame-by-frame
+// using an allowlist matching the Responses SSE event variants supported by
+// strict clients (Grok Build / async-openai ResponseStreamEvent). Unknown or
+// non-standard gateway/backend frames (such as response.metadata,
+// response.queued, response.audio.*, keepalive, or codex.rate_limits) are
+// filtered out after observing usage, encrypted reasoning scope, and terminal
+// state.
 func relayPassthroughResponsesSSE(
 	ctx context.Context,
 	writer http.ResponseWriter,
@@ -1545,24 +1547,45 @@ func relayPassthroughResponsesSSE(
 ) {
 	var pending []byte
 	filteredCount := 0
+	var forwardedTypes []string
+	var filteredTypes []string
+	seenForwarded := map[string]bool{}
+	seenFiltered := map[string]bool{}
+	recordType := func(dst *[]string, seen map[string]bool, kind string) {
+		if kind == "" || seen[kind] || len(*dst) >= 32 {
+			return
+		}
+		seen[kind] = true
+		*dst = append(*dst, kind)
+	}
 	buffer := make([]byte, 32<<10)
+	processFrame := func(frame, full []byte) (wrote bool, writeErr error) {
+		observer.event(frame)
+		eventType, drop := shouldDropPassthroughResponsesSSEFrame(frame)
+		if drop {
+			filteredCount++
+			recordType(&filteredTypes, seenFiltered, eventType)
+			LogDebugEvent("passthrough_sse_event_filtered", "component", "codex_responses",
+				"request_id", requestID, "model", model, "event_type", eventType)
+			return false, nil
+		}
+		recordType(&forwardedTypes, seenForwarded, eventType)
+		if _, err := writer.Write(full); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	flushFrames := func() (wrote bool, writeErr error) {
 		for {
 			end, sepLen := nextSSEFrameBoundary(pending)
 			if end < 0 {
 				break
 			}
-			frame := pending[:end]
-			full := pending[:end+sepLen]
-			observer.event(frame)
-			if eventType, drop := shouldDropPassthroughResponsesSSEFrame(frame); drop {
-				filteredCount++
-				LogDebugEvent("passthrough_sse_event_filtered", "component", "codex_responses",
-					"request_id", requestID, "model", model, "event_type", eventType)
-			} else {
-				if _, err := writer.Write(full); err != nil {
-					return wrote, err
-				}
+			frameWrote, err := processFrame(pending[:end], pending[:end+sepLen])
+			if err != nil {
+				return wrote, err
+			}
+			if frameWrote {
 				wrote = true
 			}
 			pending = pending[end+sepLen:]
@@ -1598,15 +1621,11 @@ func relayPassthroughResponsesSSE(
 		}
 		if readErr != nil {
 			if len(pending) > 0 {
-				observer.event(pending)
-				if eventType, drop := shouldDropPassthroughResponsesSSEFrame(pending); drop {
-					filteredCount++
-					LogDebugEvent("passthrough_sse_event_filtered", "component", "codex_responses",
-						"request_id", requestID, "model", model, "event_type", eventType)
-				} else {
-					if _, writeErr := writer.Write(pending); writeErr != nil {
-						return
-					}
+				wrote, writeErr := processFrame(pending, pending)
+				if writeErr != nil {
+					return
+				}
+				if wrote {
 					_ = http.NewResponseController(writer).Flush()
 				}
 				pending = nil
@@ -1625,7 +1644,9 @@ func relayPassthroughResponsesSSE(
 				}
 				LogDebugEvent("passthrough_stream_complete", "component", "codex_responses",
 					"request_id", requestID, "model", model, "terminal_seen", observer.terminalSeen,
-					"filtered_events", filteredCount, "error", readErr, "duration", logDuration(started))
+					"filtered_events", filteredCount, "filtered_types", strings.Join(filteredTypes, ","),
+					"forwarded_types", strings.Join(forwardedTypes, ","),
+					"error", readErr, "duration", logDuration(started))
 				return
 			}
 			if readErr == io.EOF && !observer.terminalSeen && ctx.Err() == nil {
@@ -1640,10 +1661,69 @@ func relayPassthroughResponsesSSE(
 			}
 			LogDebugEvent("passthrough_stream_complete", "component", "codex_responses",
 				"request_id", requestID, "model", model, "terminal_seen", observer.terminalSeen,
-				"filtered_events", filteredCount, "duration", logDuration(started))
+				"filtered_events", filteredCount, "filtered_types", strings.Join(filteredTypes, ","),
+				"forwarded_types", strings.Join(forwardedTypes, ","),
+				"duration", logDuration(started))
 			return
 		}
 	}
+}
+
+// allowedPassthroughResponsesEvents matches the exact Responses SSE event
+// variants accepted by strict Responses clients (pinned Grok Build's
+// async-openai ResponseStreamEvent enum plus its response.doom_loop_check
+// interceptor). response.queued is intentionally omitted because it is a no-op
+// in clients and some relays emit synthetic/incomplete queued frames.
+var allowedPassthroughResponsesEvents = map[string]bool{
+	"response.created":                             true,
+	"response.in_progress":                         true,
+	"response.completed":                           true,
+	"response.failed":                              true,
+	"response.incomplete":                          true,
+	"response.output_item.added":                   true,
+	"response.output_item.done":                    true,
+	"response.content_part.added":                  true,
+	"response.content_part.done":                   true,
+	"response.output_text.delta":                   true,
+	"response.output_text.done":                    true,
+	"response.output_text.annotation.added":        true,
+	"response.refusal.delta":                       true,
+	"response.refusal.done":                        true,
+	"response.function_call_arguments.delta":       true,
+	"response.function_call_arguments.done":        true,
+	"response.file_search_call.in_progress":        true,
+	"response.file_search_call.searching":          true,
+	"response.file_search_call.completed":          true,
+	"response.web_search_call.in_progress":         true,
+	"response.web_search_call.searching":           true,
+	"response.web_search_call.completed":           true,
+	"response.reasoning_summary_part.added":        true,
+	"response.reasoning_summary_part.done":         true,
+	"response.reasoning_summary_text.delta":        true,
+	"response.reasoning_summary_text.done":         true,
+	"response.reasoning_text.delta":                true,
+	"response.reasoning_text.done":                 true,
+	"response.image_generation_call.completed":     true,
+	"response.image_generation_call.generating":    true,
+	"response.image_generation_call.in_progress":   true,
+	"response.image_generation_call.partial_image": true,
+	"response.mcp_call_arguments.delta":            true,
+	"response.mcp_call_arguments.done":             true,
+	"response.mcp_call.completed":                  true,
+	"response.mcp_call.failed":                     true,
+	"response.mcp_call.in_progress":                true,
+	"response.mcp_list_tools.completed":            true,
+	"response.mcp_list_tools.failed":               true,
+	"response.mcp_list_tools.in_progress":          true,
+	"response.code_interpreter_call.in_progress":   true,
+	"response.code_interpreter_call.interpreting":  true,
+	"response.code_interpreter_call.completed":     true,
+	"response.code_interpreter_call_code.delta":    true,
+	"response.code_interpreter_call_code.done":     true,
+	"response.custom_tool_call_input.delta":        true,
+	"response.custom_tool_call_input.done":         true,
+	"response.doom_loop_check":                     true,
+	"error":                                        true,
 }
 
 func shouldDropPassthroughResponsesSSEFrame(frame []byte) (string, bool) {
@@ -1661,45 +1741,41 @@ func shouldDropPassthroughResponsesSSEFrame(frame []byte) (string, bool) {
 		}
 	}
 	payload := bytes.TrimSpace(data.Bytes())
-	jsonType := ""
-	if len(payload) > 0 && payload[0] == '{' {
-		jsonType = strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+	if len(payload) == 0 {
+		if sseEvent == "" {
+			// Pure SSE comment (e.g. ": keepalive") or blank frame.
+			return "", false
+		}
+		if isUnsupportedPassthroughResponsesEvent(sseEvent) {
+			return sseEvent, true
+		}
+		return sseEvent, false
 	}
-	if isUnsupportedPassthroughResponsesEvent(jsonType) {
-		return jsonType, true
+	if bytes.Equal(payload, []byte("[DONE]")) {
+		return "[DONE]", false
 	}
-	if isUnsupportedPassthroughResponsesEvent(sseEvent) {
-		return sseEvent, true
+	if payload[0] == '{' {
+		if jsonType := strings.TrimSpace(gjson.GetBytes(payload, "type").String()); jsonType != "" {
+			return jsonType, isUnsupportedPassthroughResponsesEvent(jsonType)
+		}
+		if errVal := gjson.GetBytes(payload, "error"); errVal.Exists() && errVal.Type != gjson.Null {
+			if errVal.IsObject() || errVal.Type == gjson.True || (errVal.Type == gjson.String && strings.TrimSpace(errVal.String()) != "") {
+				return "error", false
+			}
+		}
+		// JSON frame without a valid "type" or "error" field (e.g. "{}" keepalive).
+		return firstNonEmptyString(sseEvent, "<untyped-json>"), true
 	}
-	return "", false
+	// Non-JSON, non-[DONE] data frame (e.g. "data: ping").
+	return firstNonEmptyString(sseEvent, "<non-json>"), true
 }
 
 func isUnsupportedPassthroughResponsesEvent(eventType string) bool {
 	kind := strings.ToLower(strings.TrimSpace(eventType))
-	if kind == "" || kind == "error" {
-		return false
-	}
-	if rest, ok := strings.CutPrefix(kind, "response."); ok {
-		if !strings.Contains(rest, ".") {
-			switch rest {
-			case "created", "in_progress", "completed", "failed", "incomplete":
-				return false
-			default:
-				return true
-			}
-		}
-		return strings.HasPrefix(rest, "metadata.") ||
-			strings.HasPrefix(rest, "keepalive.") ||
-			strings.HasPrefix(rest, "rate_limit")
-	}
-	switch kind {
-	case "ping", "keepalive", "heartbeat", "metadata", "rate_limits", "usage":
+	if kind == "" {
 		return true
 	}
-	return strings.HasPrefix(kind, "codex.") ||
-		strings.HasPrefix(kind, "proxy.") ||
-		strings.HasPrefix(kind, "gateway.") ||
-		strings.HasPrefix(kind, "system.")
+	return !allowedPassthroughResponsesEvents[kind]
 }
 
 func mergePassthroughInclude(raw any, required string) []string {
