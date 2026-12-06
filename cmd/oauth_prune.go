@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -54,7 +55,8 @@ func orphanCredentials(authDir string, cfg *provider.Config) ([]string, error) {
 }
 
 // removeCredentialFile deletes one credential from authDir, refusing anything
-// that is not a plain file directly inside it.
+// that is not a plain file directly inside it. For official Sign in with
+// ChatGPT credentials it makes a short best-effort token revocation call first.
 func removeCredentialFile(authDir, name string) error {
 	name = filepath.Base(strings.TrimSpace(name))
 	if name == "" || name == "." || name == string(filepath.Separator) {
@@ -68,6 +70,7 @@ func removeCredentialFile(authDir, name string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("refuse to delete non-regular credential %s", name)
 	}
+	_ = oauthproxy.RevokeCredentialFile(context.Background(), path)
 	return os.Remove(path)
 }
 

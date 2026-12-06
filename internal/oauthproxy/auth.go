@@ -30,9 +30,10 @@ const (
 )
 
 type LoginOptions struct {
-	NoBrowser    bool
-	CallbackPort int
-	KiroAuthMode string
+	NoBrowser            bool
+	CallbackPort         int
+	KiroAuthMode         string
+	ReauthCredentialFile string
 }
 
 type LoginResult struct {
@@ -75,7 +76,7 @@ func Login(ctx context.Context, providerName string, opts LoginOptions) (LoginRe
 	case ProviderQoder:
 		return loginQoder(ctx, authDir, opts)
 	case ProviderChatGPT:
-		return loginCodex(ctx, authDir, opts)
+		return loginChatGPT(ctx, authDir, opts)
 	case ProviderGrok:
 		return loginXai(ctx, authDir, opts)
 	case ProviderKimi:

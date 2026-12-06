@@ -159,7 +159,7 @@ func safeAuthMetadata(metadata map[string]any) map[string]any {
 		switch strings.ToLower(strings.TrimSpace(key)) {
 		case "access_token", "token", "refresh_token", "refreshtoken", "id_token",
 			"session_token", "csrf_token", "client_secret", "api_key", "zcode_token",
-			"device_id", "deviceid":
+			"device_id", "deviceid", "ext_agent_host_id":
 			continue
 		default:
 			public[key] = value

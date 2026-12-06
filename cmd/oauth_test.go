@@ -640,3 +640,56 @@ func TestRetiredOAuthCommandsStopBeforeLogin(t *testing.T) {
 		}
 	}
 }
+
+func TestRunAuthGPTPrintsOfficialNoticeAndPassesReauthCredential(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := config.Save(&provider.Config{
+		Providers: map[string]provider.Provider{
+			"work": {
+				Name:                   "work",
+				OAuthProvider:          "gpt",
+				Endpoint:               "oauth://codex",
+				OAuthAccountCredential: "codex-existing.json",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotOpts oauthproxy.LoginOptions
+	originalLogin := oauthLogin
+	oauthLogin = func(_ context.Context, target string, opts oauthproxy.LoginOptions) (oauthproxy.LoginResult, error) {
+		gotOpts = opts
+		return oauthproxy.LoginResult{Provider: target, Backend: "codex", Path: "codex-existing.json"}, nil
+	}
+	t.Cleanup(func() { oauthLogin = originalLogin })
+
+	var out bytes.Buffer
+	if err := runAuth(context.Background(), &out, []string{"gpt", "work"}, authOptions{}); err != nil {
+		t.Fatalf("runAuth(gpt work) error: %v", err)
+	}
+	if gotOpts.ReauthCredentialFile != "codex-existing.json" {
+		t.Fatalf("ReauthCredentialFile = %q, want codex-existing.json", gotOpts.ReauthCredentialFile)
+	}
+	if !strings.Contains(out.String(), "Sign in with ChatGPT") {
+		t.Fatalf("expected Sign in with ChatGPT notice in output, got: %q", out.String())
+	}
+}
+
+func TestOrphanCredentialsIgnoresChatGPTHostID(t *testing.T) {
+	authDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(authDir, ".chatgpt-host-id"), []byte("urn:uuid:1234\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "codex-orphan.json"), []byte(`{"type":"codex"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orphans, err := orphanCredentials(authDir, &provider.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(orphans) != 1 || orphans[0] != "codex-orphan.json" {
+		t.Fatalf("orphans = %v, want [codex-orphan.json]", orphans)
+	}
+}

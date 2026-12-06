@@ -18,18 +18,31 @@ func discoverCodexModels(ctx context.Context, endpoint string, authorizer *codex
 	return codexModelIDs(models), err
 }
 
+func discoverChatGPTModelInfos(ctx context.Context, endpoint string, authorizer *codexOAuthAuthorizer) ([]protocol.ModelInfo, error) {
+	return discoverCodexModelInfosWith(ctx, endpoint, authorizer, requestChatGPTModelInfos)
+}
+
 func discoverCodexModelInfos(ctx context.Context, endpoint string, authorizer *codexOAuthAuthorizer) ([]protocol.ModelInfo, error) {
+	return discoverCodexModelInfosWith(ctx, endpoint, authorizer, requestCodexModelInfos)
+}
+
+func discoverCodexModelInfosWith(
+	ctx context.Context,
+	endpoint string,
+	authorizer *codexOAuthAuthorizer,
+	fetch func(context.Context, *http.Client, string, codexResponsesAuthorization) ([]protocol.ModelInfo, int, error),
+) ([]protocol.ModelInfo, error) {
 	auth, err := authorizer.authorize(ctx, false)
 	if err != nil {
 		return nil, fmt.Errorf("discover GPT models: %w", err)
 	}
-	models, status, err := requestCodexModelInfos(ctx, authorizer.client, endpoint, auth)
+	models, status, err := fetch(ctx, authorizer.client, endpoint, auth)
 	if status == http.StatusUnauthorized {
 		auth, refreshErr := authorizer.authorize(withRejectedOAuthToken(ctx, auth.token), true)
 		if refreshErr != nil {
 			return nil, fmt.Errorf("discover GPT models: refresh rejected credential: %w", refreshErr)
 		}
-		models, _, err = requestCodexModelInfos(ctx, authorizer.client, endpoint, auth)
+		models, _, err = fetch(ctx, authorizer.client, endpoint, auth)
 	}
 	return models, err
 }
@@ -37,6 +50,21 @@ func discoverCodexModelInfos(ctx context.Context, endpoint string, authorizer *c
 func requestCodexModels(ctx context.Context, client *http.Client, endpoint string, auth codexResponsesAuthorization) ([]string, int, error) {
 	models, status, err := requestCodexModelInfos(ctx, client, endpoint, auth)
 	return codexModelIDs(models), status, err
+}
+
+// requestChatGPTModelInfos fetches the account's live model catalog from
+// OpenAI's official Sign in with ChatGPT endpoint (GET /v1/models) using only
+// standard Bearer auth and gbx's own User-Agent.
+func requestChatGPTModelInfos(ctx context.Context, client *http.Client, endpoint string, auth codexResponsesAuthorization) ([]protocol.ModelInfo, int, error) {
+	target := strings.TrimRight(normalizeOpenAIBaseURL(endpoint), "/") + "/models"
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("discover GPT models: create request: %w", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+auth.token)
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("User-Agent", chatgptUserAgent)
+	return fetchCodexModelInfos(client, request)
 }
 
 func requestCodexModelInfos(ctx context.Context, client *http.Client, endpoint string, auth codexResponsesAuthorization) ([]protocol.ModelInfo, int, error) {
@@ -53,6 +81,10 @@ func requestCodexModelInfos(ctx context.Context, client *http.Client, endpoint s
 	if auth.accountID != "" {
 		request.Header.Set("Chatgpt-Account-Id", auth.accountID)
 	}
+	return fetchCodexModelInfos(client, request)
+}
+
+func fetchCodexModelInfos(client *http.Client, request *http.Request) ([]protocol.ModelInfo, int, error) {
 	response, err := doCredentialRequest(client, request)
 	if err != nil {
 		return nil, 0, fmt.Errorf("discover GPT models: %w", err)
@@ -65,10 +97,19 @@ func requestCodexModelInfos(ctx context.Context, client *http.Client, endpoint s
 	if response.StatusCode != http.StatusOK {
 		return nil, response.StatusCode, fmt.Errorf("discover GPT models: HTTP %d", response.StatusCode)
 	}
+	models, err := decodeCodexModelCatalog(body)
+	if err != nil {
+		return nil, response.StatusCode, err
+	}
+	return models, response.StatusCode, nil
+}
+
+func decodeCodexModelCatalog(body []byte) ([]protocol.ModelInfo, error) {
 	var catalog struct {
 		Models []struct {
 			Slug                       string                    `json:"slug"`
 			Visibility                 string                    `json:"visibility"`
+			SupportedInAPI             *bool                     `json:"supported_in_api"`
 			DisplayName                string                    `json:"display_name"`
 			ContextWindow              int                       `json:"context_window"`
 			MaxContextWindow           int                       `json:"max_context_window"`
@@ -79,9 +120,12 @@ func requestCodexModelInfos(ctx context.Context, client *http.Client, endpoint s
 			SupportsParallelToolCalls  *bool                     `json:"supports_parallel_tool_calls"`
 			SupportsReasoningSummaries *bool                     `json:"supports_reasoning_summaries"`
 		} `json:"models"`
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &catalog); err != nil {
-		return nil, response.StatusCode, fmt.Errorf("decode GPT model catalog: %w", err)
+		return nil, fmt.Errorf("decode GPT model catalog: %w", err)
 	}
 	models := make([]protocol.ModelInfo, 0, len(catalog.Models))
 	seen := make(map[string]bool, len(catalog.Models))
@@ -89,6 +133,9 @@ func requestCodexModelInfos(ctx context.Context, client *http.Client, endpoint s
 		id := strings.TrimSpace(model.Slug)
 		visibility := strings.ToLower(strings.TrimSpace(model.Visibility))
 		if id == "" || seen[strings.ToLower(id)] || (visibility != "" && visibility != "list") {
+			continue
+		}
+		if model.SupportedInAPI != nil && !*model.SupportedInAPI {
 			continue
 		}
 		seen[strings.ToLower(id)] = true
@@ -106,10 +153,20 @@ func requestCodexModelInfos(ctx context.Context, client *http.Client, endpoint s
 			SupportsReasoningSummaries: model.SupportsReasoningSummaries,
 		})
 	}
-	if len(models) == 0 {
-		return nil, response.StatusCode, fmt.Errorf("discover GPT models: response contained no visible models")
+	if len(models) == 0 && len(catalog.Data) > 0 {
+		for _, item := range catalog.Data {
+			id := strings.TrimSpace(item.ID)
+			if id == "" || seen[strings.ToLower(id)] {
+				continue
+			}
+			seen[strings.ToLower(id)] = true
+			models = append(models, protocol.ModelInfo{ID: id})
+		}
 	}
-	return models, response.StatusCode, nil
+	if len(models) == 0 {
+		return nil, fmt.Errorf("discover GPT models: response contained no visible models")
+	}
+	return models, nil
 }
 
 func codexModelIDs(models []protocol.ModelInfo) []string {

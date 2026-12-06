@@ -152,7 +152,7 @@ func StaticProviderModelDetails(p provider.Provider) (models []string, labels ma
 			}
 		}
 	case ProviderChatGPT, ProviderCodex:
-		spec := firstNonEmptyString(modelSpec, "gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna")
+		spec := firstNonEmptyString(modelSpec, chatgptDefaultFallbackModels)
 		models = runtimeModelAliases(spec)
 	default:
 		models = runtimeModelAliases(modelSpec)

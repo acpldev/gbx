@@ -79,9 +79,9 @@ gbx --provider deepseek -p "你好"   # 仅本次使用 deepseek，不改变默�
 
 新安装默认使用 Grok Build 自身的登录。通过 `gbx set` 中的 Save & Activate 或 `gbx use <name>` 选择 provider，运行 `gbx use default` 可切回 Grok Build 自身的登录。
 
-> [!WARNING]
-> **试验功能（非核心）：`gbx oauth`**  
-> 第三方订阅账号 OAuth 登录不是 gbx 的核心功能，存在第三方账号风控与服务条款风险，**后续版本可能移除**。推荐优先使用 API Key 提供商（`gbx set`）或 Grok Build 自身登录（`gbx use default`）。
+> [!NOTE]
+> **OAuth 登录说明：`gbx oauth`**  
+> `gbx oauth gpt` 已接入 **OpenAI 官方开源 Sign in with ChatGPT 流程**（动态注册 `client_id` + JWKS 校验，直连 `https://api.openai.com/v1`，可在 ChatGPT 设置 → Usage 中管理用量或断开连接）。其余第三方订阅后端（`grok`/`qoder`/`kimi`/`kiro`/`autoclaw`/`cursor`）仍为非核心试验功能，存在第三方账号风控与服务条款风险，**后续版本可能移除**；建议优先使用 API Key 提供商（`gbx set`）、OpenAI 官方 `gbx oauth gpt` 或 Grok Build 自身登录（`gbx use default`）。
 
 额外参数会透传给 Grok Build，可能启动计费会话。`--provider` 放在 Grok 参数前，亦可写成 `--provider=deepseek`。用 `gbx grok doctor` 调用 Grok 自己的同名子命令。
 
@@ -97,7 +97,7 @@ gbx --provider deepseek -p "你好"   # 仅本次使用 deepseek，不改变默�
 | `gbx serve run` / `start` / `status` / `stop` | 在本地浏览器中使用 Grok Build（默认关浏览器自动退出，或 `start` 后台常驻） |
 | `gbx mcp-server [-w <dir>]` | 通过 MCP `stdio` 向外部 AI（如 Gemini App）暴露本地编码工具（无需配置模型） |
 | `gbx cloud login\|push\|pull\|status\|remote\|tag\|logout` | 加密云同步（iCloud / Google Drive） |
-| `gbx oauth <name> [alias]` / `gbx oauth prune` | **[试验功能]** 第三方订阅登录 / 清理未使用凭据（非核心，有风控风险，后续可能移除） |
+| `gbx oauth <name> [alias]` / `gbx oauth prune` | OpenAI 官方 Sign in with ChatGPT（`gpt`）与试验性第三方订阅登录 / 清理未使用凭据 |
 | `gbx bypass [on\|off]` | 启动时附加 `--always-approve`，仅在可信环境使用 |
 | `gbx log [on\|off] [--level debug]` | 会话日志（默认关闭，写入 `~/.gbx/logs/`） |
 | `gbx lang [zh\|zh-TW\|en]` | 界面语言（`GBX_LANG` > 配置 > 系统） |
@@ -142,18 +142,18 @@ GBX 在 `127.0.0.1` 提供 Responses 和 Chat Completions。每个代理使用�
 | 来源 | 上游协议 |
 |---|---|
 | OpenAI Chat 网关 / Kimi（试验性 OAuth） | Chat Completions |
-| OpenAI Responses 网关 / GPT / Grok（试验性 OAuth） | Responses，GBX 使用对应后端的请求标识 |
+| OpenAI Responses 网关 / GPT（Sign in with ChatGPT）/ Grok（试验性 OAuth） | Responses（Sign in with ChatGPT 直连 `https://api.openai.com/v1`，其余后端使用各自请求标识） |
 | models.dev 混合网关 | 按模型选择：Responses、Chat Completions 或 Anthropic Messages（`@ai-sdk/anthropic` 模型，按 models.dev 的单模型地址发送） |
 | Cursor（试验性 OAuth） | Connect 双向 Agent 流 |
 | Kiro / Qoder（试验性 OAuth） | Amazon Q / COSY |
 | AutoClaw（试验性 OAuth） | 受管 Chat Completions 代理 |
 
-429 / 5xx 默认最多快速重试两次（500ms、1s）；上游提供更长的 `Retry-After` 时立即透传等待提示，不提前重试。试验性 OAuth 后端的 401 刷新由各后端独立处理，Qoder 刷新失败会保留原来的认证错误，且认证 API、刷新和模型请求拒绝跨来源重定向；账号绑定到指定凭据文件，停用或变更类型后不继续刷新。
+429 / 5xx 默认最多快速重试两次（500ms、1s），永久配额与 ChatGPT 订阅共享用量上限 429 不重试；上游提供更长的 `Retry-After` 时立即透传等待提示，不提前重试。OAuth 后端的 401 刷新由各后端独立处理，Qoder 刷新失败会保留原来的认证错误，且认证 API、刷新和模型请求拒绝跨来源重定向；账号绑定到指定凭据文件，停用或变更类型后不继续刷新。
 
 ### 配置
 
 - `~/.gbx/config.yaml` 保存 provider、当前选择、语言、权限绕过和日志设置。**含明文 API Key，勿提交或外传。**
-- `~/.gbx/auth/*.json` 保存试验性 OAuth 凭据，权限为 0600。
+- `~/.gbx/auth/*.json` 保存 OAuth 凭据，权限为 0600。
 - API-key provider 的 `type` 可选 `openai`（Chat Completions）或 `openai_responses`。OAuth provider 由其后端决定。
 - 每个 provider 可设置默认模型：`gbx set -m <model>`，或在 TUI 中设置「默认模型」。Grok Build 启动、Codex 与 `gbx serve` 优先使用它；未设置时取模型池中的第一个模型。
 - 辅助模型：`gbx set --helper-model <model>` 让 Grok Build 的会话标题、下一句提示等附带请求固定走一个便宜模型，不随 `/model` 切换；传空字符串清除。通过 gbx provider 启动时，默认关闭每轮额外的「下一句提示」和「Dashboard 摘要」请求；如需恢复，可在环境变量或 provider env 中设置 `GROK_PROMPT_SUGGESTIONS=true` / `GROK_TURN_SUMMARY=1`。
@@ -251,9 +251,9 @@ gbx --provider deepseek -p "hello"  # use deepseek once without changing the sel
 
 A fresh install uses Grok Build's own login. Select a provider with Save & Activate in `gbx set` or `gbx use <name>`. Use `gbx use default` to return to Grok Build's own login.
 
-> [!WARNING]
-> **Experimental (non-core): `gbx oauth`**  
-> Third-party subscription OAuth login is not a core feature of gbx. It carries third-party account and Terms-of-Service risk and **may be removed in a future release**. Prefer API-key providers (`gbx set`) or Grok Build's own login (`gbx use default`).
+> [!NOTE]
+> **OAuth login: `gbx oauth`**  
+> `gbx oauth gpt` uses **OpenAI's official open-source Sign in with ChatGPT flow** (dynamic `client_id` registration + JWKS ID-token verification, talking directly to `https://api.openai.com/v1`; manage usage or disconnect anytime in ChatGPT Settings → Usage). Other third-party subscription backends (`grok`, `qoder`, `kimi`, `kiro`, `autoclaw`, `cursor`) remain experimental, non-core features with third-party account/ToS risk and **may be removed in a future release**. Prefer API-key providers (`gbx set`), official `gbx oauth gpt`, or Grok Build's own login (`gbx use default`).
 
 Extra arguments reach Grok Build and can start a billed session. Put `--provider` before Grok's arguments, or use `--provider=deepseek`. Use `gbx grok doctor` to reach Grok's command of the same name.
 
@@ -269,7 +269,7 @@ Extra arguments reach Grok Build and can start a billed session. Put `--provider
 | `gbx serve run` / `start` / `status` / `stop` | Use Grok Build in a local browser (auto-exit on close, or `start` in background) |
 | `gbx mcp-server [-w <dir>]` | Expose local coding tools over MCP `stdio` to external AI hosts (no model config required) |
 | `gbx cloud login\|push\|pull\|status\|remote\|tag\|logout` | Encrypted sync (iCloud / Google Drive) |
-| `gbx oauth <name> [alias]` / `gbx oauth prune` | **[Experimental]** Subscription login / remove unused credentials (non-core; carries account risk; may be removed) |
+| `gbx oauth <name> [alias]` / `gbx oauth prune` | Official OpenAI Sign in with ChatGPT (`gpt`) & experimental subscription logins / remove unused credentials |
 | `gbx bypass [on\|off]` | Add `--always-approve` on launch; trusted environments only |
 | `gbx log [on\|off] [--level debug]` | Per-session logs (off by default, in `~/.gbx/logs/`) |
 | `gbx lang [zh\|zh-TW\|en]` | UI language (`GBX_LANG` > config > system) |
@@ -286,7 +286,7 @@ gbx serve start                  # start detached in background (survives closin
 gbx serve status / gbx serve stop
 ```
 
-Start a session, stream replies, stop a turn, and allow or deny the tool approvals that Grok requests. The page also includes a project file and Git panel, a web terminal, and settings for providers, experimental subscription login, and cloud sync. Default mode (`gbx serve` / `gbx serve run`) opens your browser and automatically exits after all open tabs close (with a short reload grace window); `gbx serve start` runs detached in the background (pass `-o` to also open a browser) and stays alive until `gbx serve stop`. `-p` selects the provider for new sessions; omit it to use the active one. Repeat `-w`/`--workspace` to add project directories (default: the current directory). `--workspace-root` treats each direct subdirectory as a project. `-m`/`--model` and `--effort` set the default model and reasoning effort for new sessions. The server listens on `127.0.0.1` and requires the session link printed in the terminal. Use `--no-open` to print the link without opening it, `--port` to select a port, `--socket` to listen on a local Unix socket instead, or `--no-shell` to disable the web terminal.
+Start a session, stream replies, stop a turn, and allow or deny the tool approvals that Grok requests. The page also includes a project file and Git panel, a web terminal, and settings for providers, subscription login, and cloud sync. Default mode (`gbx serve` / `gbx serve run`) opens your browser and automatically exits after all open tabs close (with a short reload grace window); `gbx serve start` runs detached in the background (pass `-o` to also open a browser) and stays alive until `gbx serve stop`. `-p` selects the provider for new sessions; omit it to use the active one. Repeat `-w`/`--workspace` to add project directories (default: the current directory). `--workspace-root` treats each direct subdirectory as a project. `-m`/`--model` and `--effort` set the default model and reasoning effort for new sessions. The server listens on `127.0.0.1` and requires the session link printed in the terminal. Use `--no-open` to print the link without opening it, `--port` to select a port, `--socket` to listen on a local Unix socket instead, or `--no-shell` to disable the web terminal.
 
 Session history is stored in `~/.gbx/serve/sessions/` and survives restarts. Grok Build must support ACP v1 session loading.
 
@@ -314,18 +314,18 @@ GBX serves Responses and Chat Completions on `127.0.0.1` with a random per-sessi
 | Source | Upstream protocol |
 |---|---|
 | OpenAI Chat gateway / Kimi (experimental OAuth) | Chat Completions |
-| OpenAI Responses gateway / GPT / Grok (experimental OAuth) | Responses with backend-specific identity headers |
+| OpenAI Responses gateway / GPT (Sign in with ChatGPT) / Grok (experimental OAuth) | Responses (`https://api.openai.com/v1` for Sign in with ChatGPT; backend-specific headers for gateways/legacy) |
 | models.dev mixed gateway | Per model: Responses, Chat Completions, or Anthropic Messages (`@ai-sdk/anthropic` models, sent to the model's own models.dev base URL) |
 | Cursor (experimental OAuth) | Connect bidirectional agent stream |
 | Kiro / Qoder (experimental OAuth) | Amazon Q / COSY |
 | AutoClaw (experimental OAuth) | Managed Chat Completions proxy |
 
-429 / 5xx normally get at most two quick retries (500 ms, 1 s). A longer `Retry-After` is relayed immediately instead of retrying early. Experimental OAuth backends handle 401 with their own refresh; Qoder preserves the original authentication error if refresh fails and refuses cross-origin redirects for credential API, refresh, and model requests. Accounts stay bound to the selected credential file, and disabled or changed credential types are not refreshed.
+429 / 5xx normally get at most two quick retries (500 ms, 1 s), skipping permanent quota and ChatGPT subscription-sharing usage-limit 429s. A longer `Retry-After` is relayed immediately instead of retrying early. OAuth backends handle 401 with their own refresh; Qoder preserves the original authentication error if refresh fails and refuses cross-origin redirects for credential API, refresh, and model requests. Accounts stay bound to the selected credential file, and disabled or changed credential types are not refreshed.
 
 ### Configuration
 
 - `~/.gbx/config.yaml` stores provider settings, the active selection, language, bypass mode, and log level. **It contains plaintext API keys.**
-- `~/.gbx/auth/*.json` stores experimental OAuth credentials with 0600 permissions.
+- `~/.gbx/auth/*.json` stores OAuth credentials with 0600 permissions.
 - Use `openai` for Chat Completions or `openai_responses` for a Responses API-key provider. An OAuth backend determines its own protocol.
 - Each provider can set a default model with `gbx set -m <model>` or the TUI's Default Model field. Grok Build launches, Codex and `gbx serve` use it first; if unset, the first model in the pool is used.
 - Helper model: `gbx set --helper-model <model>` pins Grok Build's side calls (session titles, next-prompt suggestions) to one cheaper model that does not follow `/model`; pass an empty string to clear it. Launches through a gbx provider turn off the per-turn next-prompt suggestion and dashboard summary requests by default; set `GROK_PROMPT_SUGGESTIONS=true` / `GROK_TURN_SUMMARY=1` in your environment or the provider env to bring them back.

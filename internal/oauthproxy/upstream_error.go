@@ -352,7 +352,9 @@ func canonicalErrorCode(dialect string, status int, rawCode, rawType, text strin
 func isPermanentQuotaSignal(lowerCode, lowerType, lowerText string) bool {
 	switch lowerCode {
 	case "insufficient_quota", "billing_hard_limit_reached", "credit_balance_too_low",
-		"monthly_request_count", "quota_exceeded", "insufficient_balance":
+		"monthly_request_count", "quota_exceeded", "insufficient_balance",
+		"subscription_sharing_usage_limit_exceeded",
+		"subscription_sharing_workplace_individual_usage_limit_exceeded":
 		return true
 	}
 	if lowerType == "insufficient_quota" {
@@ -366,6 +368,8 @@ func isPermanentQuotaSignal(lowerCode, lowerType, lowerText string) bool {
 		"monthly_request_count",
 		"exceeded your current quota",
 		"insufficient balance",
+		"subscription_sharing_usage_limit_exceeded",
+		"subscription_sharing_workplace_individual_usage_limit_exceeded",
 	} {
 		if strings.Contains(lowerText, needle) {
 			return true

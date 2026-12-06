@@ -37,20 +37,24 @@ func newAuthCommand() *cobra.Command {
 	opts := authOptions{}
 	cmd := &cobra.Command{
 		Use:   "oauth <gpt|grok|qoder|kimi|kiro|autoclaw|cursor> [alias]",
-		Short: locale.T("[试验功能] 通过第三方订阅账号登录（非核心，后续可能移除）", "[Experimental] Authenticate a subscription-backed provider (non-core; may be removed)"),
-		Long: locale.T(`[试验功能] 通过第三方订阅账号登录。
+		Short: locale.T("通过 OpenAI 官方 Sign in with ChatGPT 或试验性第三方订阅登录", "Sign in with ChatGPT (official OpenAI OAuth) or experimental subscription providers"),
+		Long: locale.T(`通过 OpenAI 官方 Sign in with ChatGPT 或试验性第三方订阅账号登录。
 
-警告：OAuth 订阅登录为非核心试验功能，使用第三方订阅账号存在风控与服务条款风险，
-后续版本可能移除。建议优先使用 API Key 提供商（gbx set）或 Grok Build 自身登录
-（gbx use default）。
+说明：
+  - gpt 使用 OpenAI 官方开源 Sign in with ChatGPT 流程（https://api.openai.com/v1），
+    动态注册用户级 client_id 并校验 JWKS ID Token，可在 ChatGPT 设置 → Usage 中管理用量或断开连接；
+    已有旧版 Codex 凭据继续兼容
+  - 其余订阅后端（grok/qoder/kimi/kiro/autoclaw/cursor）仍为非核心试验功能，
+    使用第三方订阅账号存在风控与服务条款风险，后续版本可能移除；建议优先使用 API Key
+    提供商（gbx set）或 Grok Build 自身登录（gbx use default）
 
 登录示例：
 
-  gbx oauth gpt                 # ChatGPT / Codex 订阅
-  gbx oauth gpt work            # 同一后端，provider 别名 "work"
+  gbx oauth gpt                 # OpenAI 官方 Sign in with ChatGPT
+  gbx oauth gpt work            # 同一后端，provider 别名 "work"（同名重新登录会复用已签发 client_id）
   gbx oauth grok|qoder|kimi|kiro|autoclaw|cursor
 
-说明：
+更多说明：
   - 订阅登录会创建 provider 并将凭据保存在 ~/.gbx/auth
   - Fast 模式（gpt）：在 gbx set 的 Review & Apply 中切换
   - Qoder 使用浏览器直接 OAuth，无需也不调用 qodercli
@@ -62,22 +66,27 @@ func newAuthCommand() *cobra.Command {
   - Cursor 通过 cursor.com 的 deep-control PKCE 流程登录；gbx 直接对接
     Cursor Agent 流，无需 Cursor CLI
   - 参数：--no-browser、--callback-port、--kiro-auth、--from-desktop
-  - gbx oauth prune 清理未被任何 provider 使用的凭据
-`, `[Experimental] Authenticate subscription-backed providers.
+  - gbx oauth prune 清理未被任何 provider 使用的凭据（删除前会尽力撤销 ChatGPT 刷新令牌）
+`, `Sign in with ChatGPT (official OpenAI OAuth) or experimental subscription providers.
 
-WARNING: Subscription OAuth is an experimental, non-core feature. Using
-third-party subscription accounts carries account/ToS risk and this feature
-may be removed in a future release. Prefer API-key providers (gbx set) or
-Grok Build's own login (gbx use default).
+Notes:
+  - gpt uses OpenAI's official open-source Sign in with ChatGPT flow
+    (https://api.openai.com/v1) with dynamic client registration and JWKS
+    ID-token verification; manage usage or disconnect in ChatGPT Settings -> Usage
+    (existing legacy Codex credentials continue to work)
+  - Other subscription backends (grok, qoder, kimi, kiro, autoclaw, cursor) are
+    experimental, non-core features that carry third-party account/ToS risk and
+    may be removed in a future release. Prefer API-key providers (gbx set) or
+    Grok Build's own login (gbx use default).
 
 Login:
 
-  gbx oauth gpt                 # ChatGPT / Codex subscription
-  gbx oauth gpt work            # same backend, provider name "work"
+  gbx oauth gpt                 # Official OpenAI Sign in with ChatGPT
+  gbx oauth gpt work            # same backend, provider name "work" (reauth reuses issued client_id)
   gbx oauth grok|qoder|kimi|kiro|autoclaw|cursor
 
-Notes:
-  - Subscription logins create providers and use ~/.gbx/auth
+Details:
+  - Subscription logins create providers and store credentials under ~/.gbx/auth
   - Fast mode (gpt): gbx set Review & Apply
   - Qoder uses direct browser OAuth; qodercli is neither required nor invoked
   - Kiro defaults to Portal OAuth (Google/GitHub); use --kiro-auth builder for Builder ID
@@ -90,7 +99,7 @@ Notes:
   - Cursor signs in through cursor.com's deep-control PKCE flow; gbx speaks
     Cursor's agent stream directly, so the Cursor CLI is not needed
   - Flags: --no-browser, --callback-port, --kiro-auth, --from-desktop
-  - gbx oauth prune deletes credentials no provider uses
+  - gbx oauth prune deletes unused credentials (best-effort revokes ChatGPT refresh tokens first)
 `),
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -129,10 +138,27 @@ func runAuth(ctx context.Context, out io.Writer, args []string, opts authOptions
 		}
 	}
 
-	fmt.Fprintln(out, locale.T(
-		"提示：gbx oauth 为试验功能（非核心），第三方订阅登录存在账号风控与服务条款风险，后续版本可能移除。建议优先使用 API Key（gbx set）或 Grok Build 自身登录（gbx use default）。",
-		"Warning: gbx oauth is an experimental, non-core feature. Third-party subscription logins carry account/ToS risk and may be removed in a future release. Prefer API-key providers (gbx set) or Grok Build's own login (gbx use default).",
-	))
+	if target == oauthproxy.ProviderChatGPT {
+		fmt.Fprintln(out, locale.T(
+			"提示：gbx oauth gpt 使用 OpenAI 官方 Sign in with ChatGPT 开源 OAuth 流程（https://api.openai.com/v1），可在 ChatGPT 设置 → Usage 中管理用量或断开连接。",
+			"Note: gbx oauth gpt uses OpenAI's official open-source Sign in with ChatGPT flow (https://api.openai.com/v1). Manage usage or disconnect in ChatGPT Settings -> Usage.",
+		))
+	} else {
+		fmt.Fprintln(out, locale.T(
+			"提示：gbx oauth 为试验功能（非核心），第三方订阅登录存在账号风控与服务条款风险，后续版本可能移除。建议优先使用 API Key（gbx set）或 Grok Build 自身登录（gbx use default）。",
+			"Warning: gbx oauth is an experimental, non-core feature. Third-party subscription logins carry account/ToS risk and may be removed in a future release. Prefer API-key providers (gbx set) or Grok Build's own login (gbx use default).",
+		))
+	}
+
+	var reauthCredentialFile string
+	if target == oauthproxy.ProviderChatGPT && alias != "" {
+		if cfg, loadErr := config.Load(); loadErr == nil {
+			if existing, ok := cfg.Providers[alias]; ok &&
+				strings.EqualFold(existing.OAuthProvider, oauthproxy.ProviderChatGPT) {
+				reauthCredentialFile = strings.TrimSpace(existing.OAuthAccountCredential)
+			}
+		}
+	}
 
 	var result oauthproxy.LoginResult
 	if opts.fromDesktop {
@@ -147,9 +173,10 @@ func runAuth(ctx context.Context, out io.Writer, args []string, opts authOptions
 	} else {
 		fmt.Fprintf(out, "Authenticating %s...\n", target)
 		result, err = oauthLogin(ctx, target, oauthproxy.LoginOptions{
-			NoBrowser:    opts.noBrowser,
-			CallbackPort: opts.callbackPort,
-			KiroAuthMode: opts.kiroAuthMode,
+			NoBrowser:            opts.noBrowser,
+			CallbackPort:         opts.callbackPort,
+			KiroAuthMode:         opts.kiroAuthMode,
+			ReauthCredentialFile: reauthCredentialFile,
 		})
 		if err != nil {
 			return fmt.Errorf("authenticate %s: %w", target, err)

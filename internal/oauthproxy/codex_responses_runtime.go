@@ -70,12 +70,20 @@ type codexOAuthAuthorizer struct {
 
 type codexOAuthCredential struct {
 	metadata     map[string]any
+	authMode     string
+	clientID     string
+	subject      string
+	scopes       []string
 	accessToken  string
 	refreshToken string
 	accountID    string
 	email        string
 	expiresAt    time.Time
 	disabled     bool
+}
+
+func (c *codexOAuthCredential) isChatGPTTokenSharing() bool {
+	return c != nil && strings.EqualFold(strings.TrimSpace(c.authMode), chatgptAuthMode)
 }
 
 type codexResponsesService struct {
@@ -96,6 +104,12 @@ type codexResponsesService struct {
 	// Codex-specific client_metadata block is omitted. Both backends share the
 	// same OpenAI Responses wire protocol.
 	xai bool
+	// chatgptTokenSharing switches the GPT OAuth data plane to OpenAI's official
+	// Sign in with ChatGPT open-source contract (https://api.openai.com/v1):
+	// clean gbx User-Agent and session affinity headers (no Codex spoofing or
+	// Chatgpt-Account-Id), preserved max_output_tokens, zstd compression on
+	// large bodies, and local summary compaction.
+	chatgptTokenSharing bool
 	// flattenTools re-renders requests that use tool kinds only the OpenAI
 	// backend implements (custom tools, namespaces, client tool search) as
 	// plain function tools. Grok needs it when Codex is the client.
@@ -164,8 +178,31 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 	if credential.accessToken == "" && credential.refreshToken == "" {
 		return nil, fmt.Errorf("Codex credential %s has no access or refresh token", filepath.Base(path))
 	}
+
+	tokenSharing := credential.isChatGPTTokenSharing()
+	upstreamBaseURL := codexOAuthBaseURL
+	fallbackModelSpec := "gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna"
+	authModeLabel := "legacy_codex"
+	if tokenSharing {
+		if credential.clientID == "" || strings.EqualFold(credential.clientID, chatgptDynamicClientID) {
+			return nil, fmt.Errorf("ChatGPT credential %s is missing an issued client_id; run `gbx oauth gpt` to sign in again", filepath.Base(path))
+		}
+		if len(credential.scopes) > 0 && !hasRequiredScope(credential.scopes, chatgptRequiredScope) {
+			return nil, fmt.Errorf("ChatGPT credential %s does not include %s permission; run `gbx oauth gpt` and allow ChatGPT plan usage, or use `gbx set` with an API key", filepath.Base(path), chatgptRequiredScope)
+		}
+		upstreamBaseURL = chatgptResponsesBaseURL
+		fallbackModelSpec = chatgptDefaultFallbackModels
+		authModeLabel = chatgptAuthMode
+	}
+
 	discoveryCtx, cancelDiscovery := context.WithTimeout(parent, 20*time.Second)
-	modelInfos, discoverErr := discoverCodexModelInfos(discoveryCtx, codexOAuthBaseURL, authorizer)
+	var modelInfos []protocol.ModelInfo
+	var discoverErr error
+	if tokenSharing {
+		modelInfos, discoverErr = discoverChatGPTModelInfos(discoveryCtx, upstreamBaseURL, authorizer)
+	} else {
+		modelInfos, discoverErr = discoverCodexModelInfos(discoveryCtx, upstreamBaseURL, authorizer)
+	}
 	models := codexModelIDs(modelInfos)
 	cancelDiscovery()
 	catalogFallback := discoverErr != nil
@@ -175,7 +212,7 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 		}
 		LogWarnf("GPT model discovery failed; keeping configured models error=%v", discoverErr)
 		if strings.TrimSpace(modelSpec) == "" {
-			modelSpec = "gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna"
+			modelSpec = fallbackModelSpec
 		}
 		models = runtimeModelAliases(modelSpec)
 	}
@@ -190,12 +227,13 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 			modelNames[info.ID] = name
 		}
 	}
-	runtime, err := startCodexResponsesRuntimeWithService(parent, codexOAuthBaseURL, effectiveModelSpec, authorizer,
+	runtime, err := startCodexResponsesRuntimeWithService(parent, upstreamBaseURL, effectiveModelSpec, authorizer,
 		func(apiKey, endpoint string, routes []runtimeModelRoute, auth codexResponsesAuthorizer, usage *UsageTracker) *codexResponsesService {
 			service := newCodexResponsesService(apiKey, endpoint, routes, auth, usage)
 			service.models = append([]string(nil), models...)
 			service.modelDetails = details
 			service.modelsDevProvider = "openai"
+			service.chatgptTokenSharing = tokenSharing
 			return service
 		})
 	if err != nil {
@@ -207,8 +245,8 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 	}
 	runtime.modelDetails = details
 	runtime.catalogFallback = catalogFallback
-	LogInfof("runtime start oauth provider=gpt backend=codex protocol=codex_responses port=%s credential_file=%s model_count=%d",
-		strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.models))
+	LogInfof("runtime start oauth provider=gpt backend=codex auth_mode=%s protocol=codex_responses port=%s credential_file=%s model_count=%d",
+		authModeLabel, strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.models))
 	return runtime, nil
 }
 
@@ -316,7 +354,7 @@ func (s *codexResponsesService) handler() http.Handler {
 }
 
 func (s *codexResponsesService) handlerForContext(ctx context.Context) http.Handler {
-	if s.isXaiBackend() {
+	if s.isXaiBackend() || s.chatgptTokenSharing {
 		return loopbackFrontMuxForContext(ctx, s.apiKey, s.handleModels, s.handleResponses)
 	}
 	return loopbackFrontMuxWithCompact(ctx, s.apiKey, s.handleModels, s.handleResponses, s.handleResponses)
@@ -526,16 +564,17 @@ func (s *codexResponsesService) recordUsage(clientModel string, assembler *respo
 // as-is, letting Claude Code do its own full backoff over the relayed
 // status/body/Retry-After. The 401 refresh below is part of one attempt.
 func (s *codexResponsesService) call(ctx context.Context, body []byte, sessionID string, dumpPayload bool) (*http.Response, error) {
-	// The Codex subscription backend does not accept max_output_tokens.
-	// Generic Responses gateways (including xAI) keep the caller's limit.
-	if _, subscription := s.authorizer.(*codexOAuthAuthorizer); subscription {
+	// The legacy Codex subscription backend does not accept max_output_tokens.
+	// Official Sign in with ChatGPT (/v1/responses) and generic Responses
+	// gateways (including xAI) keep the caller's limit.
+	if _, subscription := s.authorizer.(*codexOAuthAuthorizer); subscription && !s.chatgptTokenSharing {
 		var err error
 		body, err = sjson.DeleteBytes(body, "max_output_tokens")
 		if err != nil {
 			return nil, err
 		}
 	}
-	if !s.isXaiBackend() && ctx.Value(codexCompactRequest{}) != true {
+	if !s.isXaiBackend() && !s.chatgptTokenSharing && ctx.Value(codexCompactRequest{}) != true {
 		var err error
 		body, err = s.addClientMetadata(body, sessionID)
 		if err != nil {
@@ -586,32 +625,63 @@ func (s *codexResponsesService) callOnce(ctx context.Context, body []byte, sessi
 	if ctx.Value(codexCompactRequest{}) == true {
 		target = strings.TrimRight(target, "/") + "/compact"
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	wireBody := body
+	contentEncoding := ""
+	if s.chatgptTokenSharing && len(body) >= chatgptZstdThresholdBytes {
+		compressed, err := compressZstd(body)
+		if err != nil {
+			return nil, fmt.Errorf("compress ChatGPT Responses request: %w", err)
+		}
+		wireBody = compressed
+		contentEncoding = "zstd"
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(wireBody))
 	if err != nil {
 		return nil, err
 	}
-	if s.xai {
+	switch {
+	case s.xai:
 		applyXaiGrokHeaders(request.Header, sessionID, uuidString(), s.installationID, codexResponsesModel(body), auth)
-	} else {
+	case s.chatgptTokenSharing:
+		request.Header.Set("User-Agent", chatgptUserAgent)
+		if sessionID != "" {
+			request.Header.Set("session-id", sessionID)
+			request.Header.Set("thread-id", sessionID)
+		}
+		if reqID := requestLogID(ctx); reqID != "" {
+			request.Header.Set("x-client-request-id", reqID)
+		}
+	default:
 		codexidentity.ApplyTurnHeaders(request.Header, sessionID, sessionID, s.windowID)
 	}
 	request.Header.Set("Authorization", "Bearer "+auth.token)
 	request.Header.Set("Content-Type", "application/json")
+	if contentEncoding != "" {
+		request.Header.Set("Content-Encoding", contentEncoding)
+	}
 	if ctx.Value(codexCompactRequest{}) == true {
 		request.Header.Set("Accept", "application/json")
 	} else {
 		request.Header.Set("Accept", "text/event-stream")
 	}
-	if auth.accountID != "" {
+	if !s.chatgptTokenSharing && auth.accountID != "" {
 		request.Header.Set("Chatgpt-Account-Id", auth.accountID)
 	}
 	applyOpenCodeSession(ctx, request)
-	LogDebugEvent("upstream_request", "component", "codex_responses", "request_id", requestLogID(ctx),
-		"method", http.MethodPost, "endpoint", SafeLogEndpoint(target), "credential", auth.credential,
-		"body_bytes", len(body), "payload_logged", dumpPayload,
-		"codex_version", codexidentity.ClientVersion, "originator", codexidentity.Originator,
-		"user_agent", codexidentity.UserAgent(), "session_id", sessionID, "thread_id", sessionID,
-		"window_id", s.windowID)
+	if s.chatgptTokenSharing {
+		LogDebugEvent("upstream_request", "component", "codex_responses", "request_id", requestLogID(ctx),
+			"method", http.MethodPost, "endpoint", SafeLogEndpoint(target), "credential", auth.credential,
+			"auth_mode", chatgptAuthMode, "body_bytes", len(body), "wire_bytes", len(wireBody),
+			"content_encoding", contentEncoding, "payload_logged", dumpPayload,
+			"user_agent", chatgptUserAgent, "session_id", sessionID, "thread_id", sessionID)
+	} else {
+		LogDebugEvent("upstream_request", "component", "codex_responses", "request_id", requestLogID(ctx),
+			"method", http.MethodPost, "endpoint", SafeLogEndpoint(target), "credential", auth.credential,
+			"body_bytes", len(body), "payload_logged", dumpPayload,
+			"codex_version", codexidentity.ClientVersion, "originator", codexidentity.Originator,
+			"user_agent", codexidentity.UserAgent(), "session_id", sessionID, "thread_id", sessionID,
+			"window_id", s.windowID)
+	}
 	if dumpPayload {
 		DebugHTTPBody(fmt.Sprintf("codex responses request request_id=%s", requestLogID(ctx)), body)
 	}
@@ -1122,7 +1192,7 @@ func firstHeader(headers http.Header, names ...string) string {
 type codexCompactRequest struct{}
 
 func (s *codexResponsesService) isCodexOAuth() bool {
-	if s.authorizer == nil || !s.authorizer.isOAuth() || s.isXaiBackend() {
+	if s.authorizer == nil || !s.authorizer.isOAuth() || s.isXaiBackend() || s.chatgptTokenSharing {
 		return false
 	}
 	_, ok := s.authorizer.(*codexOAuthAuthorizer)
@@ -1695,9 +1765,17 @@ func (a *codexOAuthAuthorizer) load() (*codexOAuthCredential, error) {
 	expiresAt := parseCodexExpiry(firstMetadataString(metadata, "expired", "expires_at", "expiry"))
 	disabled, _ := metadata["disabled"].(bool)
 	return &codexOAuthCredential{
-		metadata: metadata, accessToken: firstMetadataString(metadata, "access_token"),
-		refreshToken: firstMetadataString(metadata, "refresh_token"), accountID: firstMetadataString(metadata, "account_id"),
-		email: firstMetadataString(metadata, "email"), expiresAt: expiresAt, disabled: disabled,
+		metadata:     metadata,
+		authMode:     firstMetadataString(metadata, "auth_mode"),
+		clientID:     firstMetadataString(metadata, "client_id"),
+		subject:      firstMetadataString(metadata, "subject", "sub"),
+		scopes:       parseCredentialScopes(metadata["scopes"]),
+		accessToken:  firstMetadataString(metadata, "access_token"),
+		refreshToken: firstMetadataString(metadata, "refresh_token"),
+		accountID:    firstMetadataString(metadata, "account_id"),
+		email:        firstMetadataString(metadata, "email"),
+		expiresAt:    expiresAt,
+		disabled:     disabled,
 	}, nil
 }
 
@@ -1705,18 +1783,44 @@ func (a *codexOAuthAuthorizer) refresh(ctx context.Context, credential *codexOAu
 	if credential.refreshToken == "" {
 		return nil, fmt.Errorf("Codex credential %s has no refresh token", filepath.Base(a.path))
 	}
-	form := url.Values{
-		"client_id": {codexResponsesOAuthClientID}, "grant_type": {"refresh_token"},
-		"refresh_token": {credential.refreshToken}, "scope": {"openid profile email"},
+	tokenSharing := credential.isChatGPTTokenSharing()
+	tokenURL := codexOAuthTokenURL
+	var form url.Values
+	if tokenSharing {
+		if credential.clientID == "" || strings.EqualFold(credential.clientID, chatgptDynamicClientID) {
+			return nil, &oauthAuthError{
+				status:  http.StatusUnauthorized,
+				message: fmt.Sprintf("ChatGPT credential %s is missing an issued client_id; run `gbx oauth gpt` to sign in again", filepath.Base(a.path)),
+			}
+		}
+		tokenURL = chatgptOAuthTokenURL
+		// Omit scope on refresh per OpenAI's Sign in with ChatGPT spec so the
+		// existing grant is retained across token rotations.
+		form = url.Values{
+			"grant_type":    {"refresh_token"},
+			"client_id":     {credential.clientID},
+			"refresh_token": {credential.refreshToken},
+			"resource":      {chatgptResponsesBaseURL},
+		}
+	} else {
+		form = url.Values{
+			"client_id":     {codexResponsesOAuthClientID},
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {credential.refreshToken},
+			"scope":         {"openid profile email"},
+		}
 	}
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(refreshCtx, http.MethodPost, codexOAuthTokenURL, strings.NewReader(form.Encode()))
+	request, err := http.NewRequestWithContext(refreshCtx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", "application/json")
+	if tokenSharing {
+		request.Header.Set("User-Agent", chatgptUserAgent)
+	}
 	response, err := doCredentialRequest(a.client, request)
 	if err != nil {
 		return nil, fmt.Errorf("refresh Codex token: %w", err)
@@ -1727,6 +1831,21 @@ func (a *codexOAuthAuthorizer) refresh(ctx context.Context, credential *codexOAu
 		return nil, fmt.Errorf("read Codex token refresh: %w", err)
 	}
 	if response.StatusCode != http.StatusOK {
+		if tokenSharing {
+			errCode := extractOAuthErrorCode(body)
+			if isTerminalChatGPTRefreshError(errCode) {
+				return nil, &oauthAuthError{
+					status:  http.StatusUnauthorized,
+					message: fmt.Sprintf("ChatGPT sign-in expired or was revoked (%s); run `gbx oauth gpt` to sign in again", errCode),
+				}
+			}
+			if strings.EqualFold(errCode, "invalid_client") {
+				return nil, &oauthAuthError{
+					status:  http.StatusUnauthorized,
+					message: "ChatGPT client registration is no longer valid (invalid_client); run `gbx oauth gpt` to sign in again",
+				}
+			}
+		}
 		return nil, fmt.Errorf("refresh Codex token: HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var token struct {
@@ -1734,6 +1853,7 @@ func (a *codexOAuthAuthorizer) refresh(ctx context.Context, credential *codexOAu
 		RefreshToken string `json:"refresh_token"`
 		IDToken      string `json:"id_token"`
 		ExpiresIn    int    `json:"expires_in"`
+		Scope        string `json:"scope"`
 	}
 	if err := json.Unmarshal(body, &token); err != nil {
 		return nil, fmt.Errorf("decode Codex token refresh: %w", err)
@@ -1741,9 +1861,20 @@ func (a *codexOAuthAuthorizer) refresh(ctx context.Context, credential *codexOAu
 	if strings.TrimSpace(token.AccessToken) == "" {
 		return nil, fmt.Errorf("refresh Codex token: response has no access token")
 	}
-	credential.accessToken = token.AccessToken
-	if token.RefreshToken != "" {
-		credential.refreshToken = token.RefreshToken
+	if tokenSharing && strings.TrimSpace(token.Scope) != "" {
+		refreshedScopes := parseScopeString(token.Scope)
+		if !hasRequiredScope(refreshedScopes, chatgptRequiredScope) {
+			return nil, &oauthAuthError{
+				status:  http.StatusUnauthorized,
+				message: fmt.Sprintf("refreshed ChatGPT token lacks %s permission; run `gbx oauth gpt` to re-enable ChatGPT plan usage", chatgptRequiredScope),
+			}
+		}
+		credential.scopes = refreshedScopes
+		credential.metadata["scopes"] = refreshedScopes
+	}
+	credential.accessToken = strings.TrimSpace(token.AccessToken)
+	if trimmedRefresh := strings.TrimSpace(token.RefreshToken); trimmedRefresh != "" {
+		credential.refreshToken = trimmedRefresh
 	}
 	if token.ExpiresIn > 0 {
 		credential.expiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
@@ -1761,8 +1892,8 @@ func (a *codexOAuthAuthorizer) refresh(ctx context.Context, credential *codexOAu
 	credential.metadata["type"] = ProviderCodex
 	credential.metadata["access_token"] = credential.accessToken
 	credential.metadata["refresh_token"] = credential.refreshToken
-	if token.IDToken != "" {
-		credential.metadata["id_token"] = token.IDToken
+	if trimmedID := strings.TrimSpace(token.IDToken); trimmedID != "" {
+		credential.metadata["id_token"] = trimmedID
 	}
 	if credential.accountID != "" {
 		credential.metadata["account_id"] = credential.accountID
