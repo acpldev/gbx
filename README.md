@@ -81,7 +81,7 @@ gbx --provider deepseek -p "你好"   # 仅本次使用 deepseek，不改变默�
 
 > [!NOTE]
 > **OAuth 登录说明：`gbx oauth`**  
-> `gbx oauth gpt` 已接入 **OpenAI 官方开源 Sign in with ChatGPT 流程**（动态注册 `client_id` + JWKS 校验，直连 `https://api.openai.com/v1`，可在 ChatGPT 设置 → Usage 中管理用量或断开连接）。其余第三方订阅后端（`grok`/`qoder`/`kimi`/`kiro`/`autoclaw`/`cursor`）仍为非核心试验功能，存在第三方账号风控与服务条款风险，**后续版本可能移除**；建议优先使用 API Key 提供商（`gbx set`）、OpenAI 官方 `gbx oauth gpt` 或 Grok Build 自身登录（`gbx use default`）。
+> `gbx oauth gpt` 已接入 **OpenAI 官方开源 Sign in with ChatGPT 流程**（需有效的 ChatGPT Plus / Pro 订阅，不支持 Free 账号；动态注册 `client_id` + JWKS 校验，直连 `https://api.openai.com/v1`，可在 ChatGPT 设置 → Usage 中管理用量或断开连接）。其余第三方订阅后端（`grok`/`qoder`/`kimi`/`kiro`/`autoclaw`/`cursor`）仍为非核心试验功能，存在第三方账号风控与服务条款风险，**后续版本可能移除**；建议优先使用 API Key 提供商（`gbx set`）、OpenAI 官方 `gbx oauth gpt` 或 Grok Build 自身登录（`gbx use default`）。
 
 额外参数会透传给 Grok Build，可能启动计费会话。`--provider` 放在 Grok 参数前，亦可写成 `--provider=deepseek`。用 `gbx grok doctor` 调用 Grok 自己的同名子命令。
 
@@ -253,7 +253,7 @@ A fresh install uses Grok Build's own login. Select a provider with Save & Activ
 
 > [!NOTE]
 > **OAuth login: `gbx oauth`**  
-> `gbx oauth gpt` uses **OpenAI's official open-source Sign in with ChatGPT flow** (dynamic `client_id` registration + JWKS ID-token verification, talking directly to `https://api.openai.com/v1`; manage usage or disconnect anytime in ChatGPT Settings → Usage). Other third-party subscription backends (`grok`, `qoder`, `kimi`, `kiro`, `autoclaw`, `cursor`) remain experimental, non-core features with third-party account/ToS risk and **may be removed in a future release**. Prefer API-key providers (`gbx set`), official `gbx oauth gpt`, or Grok Build's own login (`gbx use default`).
+> `gbx oauth gpt` uses **OpenAI's official open-source Sign in with ChatGPT flow** (requires an active eligible ChatGPT Plus/Pro plan — Free accounts are not supported; dynamic `client_id` registration + JWKS ID-token verification, talking directly to `https://api.openai.com/v1`; manage usage or disconnect anytime in ChatGPT Settings → Usage). Other third-party subscription backends (`grok`, `qoder`, `kimi`, `kiro`, `autoclaw`, `cursor`) remain experimental, non-core features with third-party account/ToS risk and **may be removed in a future release**. Prefer API-key providers (`gbx set`), official `gbx oauth gpt`, or Grok Build's own login (`gbx use default`).
 
 Extra arguments reach Grok Build and can start a billed session. Put `--provider` before Grok's arguments, or use `--provider=deepseek`. Use `gbx grok doctor` to reach Grok's command of the same name.
 

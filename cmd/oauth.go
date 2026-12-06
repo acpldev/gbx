@@ -42,8 +42,8 @@ func newAuthCommand() *cobra.Command {
 
 说明：
   - gpt 使用 OpenAI 官方开源 Sign in with ChatGPT 流程（https://api.openai.com/v1），
-    动态注册用户级 client_id 并校验 JWKS ID Token，可在 ChatGPT 设置 → Usage 中管理用量或断开连接；
-    已有旧版 Codex 凭据继续兼容
+    需有效的 ChatGPT Plus / Pro 订阅（不支持 Free 账号），动态注册用户级 client_id 并校验
+    JWKS ID Token，可在 ChatGPT 设置 → Usage 中管理用量或断开连接；已有旧版 Codex 凭据继续兼容
   - 其余订阅后端（grok/qoder/kimi/kiro/autoclaw/cursor）仍为非核心试验功能，
     使用第三方订阅账号存在风控与服务条款风险，后续版本可能移除；建议优先使用 API Key
     提供商（gbx set）或 Grok Build 自身登录（gbx use default）
@@ -71,7 +71,8 @@ func newAuthCommand() *cobra.Command {
 
 Notes:
   - gpt uses OpenAI's official open-source Sign in with ChatGPT flow
-    (https://api.openai.com/v1) with dynamic client registration and JWKS
+    (https://api.openai.com/v1, requires an active eligible Plus/Pro plan;
+    Free accounts are not supported) with dynamic client registration and JWKS
     ID-token verification; manage usage or disconnect in ChatGPT Settings -> Usage
     (existing legacy Codex credentials continue to work)
   - Other subscription backends (grok, qoder, kimi, kiro, autoclaw, cursor) are
@@ -141,8 +142,8 @@ func runAuth(ctx context.Context, out io.Writer, args []string, opts authOptions
 
 	if target == oauthproxy.ProviderChatGPT {
 		fmt.Fprintln(out, locale.T(
-			"提示：gbx oauth gpt 使用 OpenAI 官方 Sign in with ChatGPT 开源 OAuth 流程（https://api.openai.com/v1），可在 ChatGPT 设置 → Usage 中管理用量或断开连接。",
-			"Note: gbx oauth gpt uses OpenAI's official open-source Sign in with ChatGPT flow (https://api.openai.com/v1). Manage usage or disconnect in ChatGPT Settings -> Usage.",
+			"提示：gbx oauth gpt 使用 OpenAI 官方 Sign in with ChatGPT 开源 OAuth 流程（https://api.openai.com/v1，需有效的 Plus / Pro 订阅，不支持 Free 账号），可在 ChatGPT 设置 → Usage 中管理用量或断开连接。",
+			"Note: gbx oauth gpt uses OpenAI's official open-source Sign in with ChatGPT flow (https://api.openai.com/v1; requires an active eligible Plus/Pro plan, Free accounts are not supported). Manage usage or disconnect in ChatGPT Settings -> Usage.",
 		))
 	} else {
 		fmt.Fprintln(out, locale.T(
