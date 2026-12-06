@@ -1509,6 +1509,10 @@ func (s *codexResponsesService) servePassthrough(writer http.ResponseWriter, req
 		observer.finish()
 		s.recordObservedUsage(model, observer)
 	}()
+	if isEventStream && !compact {
+		relayPassthroughResponsesSSE(request.Context(), writer, response.Body, observer, requestID, resolved, started)
+		return
+	}
 	buffer := make([]byte, 32<<10)
 	for {
 		n, readErr := response.Body.Read(buffer)
@@ -1521,8 +1525,95 @@ func (s *codexResponsesService) servePassthrough(writer http.ResponseWriter, req
 		}
 		if readErr != nil {
 			observer.finish()
-			if readErr != io.EOF && request.Context().Err() == nil {
-				if isEventStream && !observer.terminalSeen {
+			return
+		}
+	}
+}
+
+// relayPassthroughResponsesSSE relays a Responses SSE stream frame-by-frame so
+// non-standard gateway/backend control and metadata frames (such as
+// response.metadata, response.queued, keepalive, or codex.rate_limits) are
+// filtered out before reaching strict Responses SSE clients like Grok Build,
+// while still observing usage, encrypted reasoning scope, and terminal state.
+func relayPassthroughResponsesSSE(
+	ctx context.Context,
+	writer http.ResponseWriter,
+	body io.Reader,
+	observer *responsesUsageObserver,
+	requestID, model string,
+	started time.Time,
+) {
+	var pending []byte
+	filteredCount := 0
+	buffer := make([]byte, 32<<10)
+	flushFrames := func() (wrote bool, writeErr error) {
+		for {
+			end, sepLen := nextSSEFrameBoundary(pending)
+			if end < 0 {
+				break
+			}
+			frame := pending[:end]
+			full := pending[:end+sepLen]
+			observer.event(frame)
+			if eventType, drop := shouldDropPassthroughResponsesSSEFrame(frame); drop {
+				filteredCount++
+				LogDebugEvent("passthrough_sse_event_filtered", "component", "codex_responses",
+					"request_id", requestID, "model", model, "event_type", eventType)
+			} else {
+				if _, err := writer.Write(full); err != nil {
+					return wrote, err
+				}
+				wrote = true
+			}
+			pending = pending[end+sepLen:]
+		}
+		if len(pending) == 0 {
+			if cap(pending) > 64<<10 {
+				pending = nil
+			} else {
+				pending = pending[:0]
+			}
+		} else if len(pending) > codexResponsesMaxSSEEventBytes {
+			// Oversized incomplete frame (>16 MiB) cannot be a control/metadata
+			// frame; stream it straight through so memory stays bounded.
+			if _, err := writer.Write(pending); err != nil {
+				return wrote, err
+			}
+			pending = nil
+			wrote = true
+		}
+		return wrote, nil
+	}
+	for {
+		n, readErr := body.Read(buffer)
+		if n > 0 {
+			pending = append(pending, buffer[:n]...)
+			wrote, writeErr := flushFrames()
+			if writeErr != nil {
+				return
+			}
+			if wrote {
+				_ = http.NewResponseController(writer).Flush()
+			}
+		}
+		if readErr != nil {
+			if len(pending) > 0 {
+				observer.event(pending)
+				if eventType, drop := shouldDropPassthroughResponsesSSEFrame(pending); drop {
+					filteredCount++
+					LogDebugEvent("passthrough_sse_event_filtered", "component", "codex_responses",
+						"request_id", requestID, "model", model, "event_type", eventType)
+				} else {
+					if _, writeErr := writer.Write(pending); writeErr != nil {
+						return
+					}
+					_ = http.NewResponseController(writer).Flush()
+				}
+				pending = nil
+			}
+			observer.finish()
+			if readErr != io.EOF && ctx.Err() == nil {
+				if !observer.terminalSeen {
 					errPayload, _ := json.Marshal(map[string]any{
 						"type":    "error",
 						"code":    "upstream_stream_error",
@@ -1532,9 +1623,12 @@ func (s *codexResponsesService) servePassthrough(writer http.ResponseWriter, req
 					_, _ = fmt.Fprintf(writer, "event: error\ndata: %s\n\n", errPayload)
 					_ = http.NewResponseController(writer).Flush()
 				}
+				LogDebugEvent("passthrough_stream_complete", "component", "codex_responses",
+					"request_id", requestID, "model", model, "terminal_seen", observer.terminalSeen,
+					"filtered_events", filteredCount, "error", readErr, "duration", logDuration(started))
 				return
 			}
-			if readErr == io.EOF && isEventStream && !compact && !observer.terminalSeen && request.Context().Err() == nil {
+			if readErr == io.EOF && !observer.terminalSeen && ctx.Err() == nil {
 				errPayload, _ := json.Marshal(map[string]any{
 					"type":    "error",
 					"code":    "upstream_stream_error",
@@ -1544,9 +1638,68 @@ func (s *codexResponsesService) servePassthrough(writer http.ResponseWriter, req
 				_, _ = fmt.Fprintf(writer, "event: error\ndata: %s\n\n", errPayload)
 				_ = http.NewResponseController(writer).Flush()
 			}
+			LogDebugEvent("passthrough_stream_complete", "component", "codex_responses",
+				"request_id", requestID, "model", model, "terminal_seen", observer.terminalSeen,
+				"filtered_events", filteredCount, "duration", logDuration(started))
 			return
 		}
 	}
+}
+
+func shouldDropPassthroughResponsesSSEFrame(frame []byte) (string, bool) {
+	var sseEvent string
+	var data bytes.Buffer
+	for _, line := range bytes.Split(frame, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if value, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+			sseEvent = strings.TrimSpace(string(value))
+		} else if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			if data.Len() > 0 {
+				data.WriteByte('\n')
+			}
+			data.Write(bytes.TrimPrefix(value, []byte(" ")))
+		}
+	}
+	payload := bytes.TrimSpace(data.Bytes())
+	jsonType := ""
+	if len(payload) > 0 && payload[0] == '{' {
+		jsonType = strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+	}
+	if isUnsupportedPassthroughResponsesEvent(jsonType) {
+		return jsonType, true
+	}
+	if isUnsupportedPassthroughResponsesEvent(sseEvent) {
+		return sseEvent, true
+	}
+	return "", false
+}
+
+func isUnsupportedPassthroughResponsesEvent(eventType string) bool {
+	kind := strings.ToLower(strings.TrimSpace(eventType))
+	if kind == "" || kind == "error" {
+		return false
+	}
+	if rest, ok := strings.CutPrefix(kind, "response."); ok {
+		if !strings.Contains(rest, ".") {
+			switch rest {
+			case "created", "in_progress", "completed", "failed", "incomplete":
+				return false
+			default:
+				return true
+			}
+		}
+		return strings.HasPrefix(rest, "metadata.") ||
+			strings.HasPrefix(rest, "keepalive.") ||
+			strings.HasPrefix(rest, "rate_limit")
+	}
+	switch kind {
+	case "ping", "keepalive", "heartbeat", "metadata", "rate_limits", "usage":
+		return true
+	}
+	return strings.HasPrefix(kind, "codex.") ||
+		strings.HasPrefix(kind, "proxy.") ||
+		strings.HasPrefix(kind, "gateway.") ||
+		strings.HasPrefix(kind, "system.")
 }
 
 func mergePassthroughInclude(raw any, required string) []string {

@@ -230,9 +230,16 @@ func parseUpstreamErrorFields(body string) (code, errType, param, message string
 	// Flat envelope (Responses SSE error, AWS/Kiro exception JSON, OneAPI/gateway).
 	code = firstNonEmptyString(
 		cleanJSONErrorString(gjson.GetBytes(raw, "code")),
+		cleanJSONErrorString(gjson.GetBytes(raw, "status_code")),
+		cleanJSONErrorString(gjson.GetBytes(raw, "statusCode")),
 		cleanJSONErrorString(gjson.GetBytes(raw, "__type")),
 		cleanJSONErrorString(gjson.GetBytes(raw, "reason")),
 	)
+	if code == "" {
+		if st := gjson.GetBytes(raw, "status"); st.Type == gjson.Number && st.Int() >= 400 && st.Int() < 600 {
+			code = strings.TrimSpace(st.Raw)
+		}
+	}
 	errType = cleanJSONErrorString(gjson.GetBytes(raw, "type"))
 	param = cleanJSONErrorString(gjson.GetBytes(raw, "param"))
 	message = firstNonEmptyString(
@@ -241,6 +248,7 @@ func parseUpstreamErrorFields(body string) (code, errType, param, message string
 		cleanJSONErrorString(gjson.GetBytes(raw, "msg")),
 		cleanJSONErrorString(gjson.GetBytes(raw, "detail")),
 		cleanJSONErrorString(gjson.GetBytes(raw, "error_description")),
+		cleanJSONErrorString(gjson.GetBytes(raw, "error_msg")),
 	)
 	return code, errType, param, message
 }
@@ -337,7 +345,7 @@ func canonicalErrorCode(dialect string, status int, rawCode, rawType, text strin
 	}
 
 	// 7. Preserve explicit upstream machine-readable code if present.
-	if rawCode != "" && !strings.EqualFold(rawCode, "error") {
+	if rawCode != "" && rawCode != "0" && !strings.EqualFold(rawCode, "error") {
 		return rawCode
 	}
 
@@ -410,29 +418,75 @@ func detectJSONErrorEnvelope(body []byte, dialect string) *streamUpstreamError {
 	}
 	// Explicit {"error": ...} or {"type":"error", ...}.
 	if errVal := gjson.GetBytes(trimmed, "error"); errVal.Exists() && errVal.Type != gjson.Null {
-		if errVal.IsObject() || (errVal.Type == gjson.String && strings.TrimSpace(errVal.String()) != "") {
+		if errVal.IsObject() || errVal.Type == gjson.True || (errVal.Type == gjson.String && strings.TrimSpace(errVal.String()) != "") {
 			return buildStreamUpstreamError(dialect, string(trimmed), "")
 		}
 	}
 	if strings.EqualFold(gjson.GetBytes(trimmed, "type").String(), "error") {
 		return buildStreamUpstreamError(dialect, string(trimmed), "")
 	}
-	// Gateway business-error envelope without choices/output (e.g. OneAPI/relay {"code":11101,"msg":"..."}).
+	// Gateway business-error envelope without choices/output/content (e.g.
+	// OneAPI/NewAPI/FastAPI relays: {"code":11101,"msg":"..."},
+	// {"success":false,"message":"..."}, {"detail":"..."}, {"status":"error"}).
 	if !gjson.GetBytes(trimmed, "choices").Exists() && !gjson.GetBytes(trimmed, "output").Exists() && !gjson.GetBytes(trimmed, "content").Exists() {
-		codeVal := gjson.GetBytes(trimmed, "code")
-		msgVal := gjson.GetBytes(trimmed, "msg")
-		if !msgVal.Exists() {
-			msgVal = gjson.GetBytes(trimmed, "message")
-		}
-		if codeVal.Exists() && codeVal.Type != gjson.Null && msgVal.Exists() && strings.TrimSpace(msgVal.String()) != "" {
+		msgVal := firstExistingJSONField(trimmed, "msg", "message", "detail", "error_description", "error_msg")
+		hasMsg := msgVal.Exists() && msgVal.Type != gjson.Null && strings.TrimSpace(msgVal.String()) != ""
+		codeVal := firstExistingJSONField(trimmed, "code", "status_code", "statusCode")
+		if codeVal.Exists() && codeVal.Type != gjson.Null && hasMsg {
 			nonZero := (codeVal.Type == gjson.Number && codeVal.Int() != 0 && codeVal.Int() != 200) ||
-				(codeVal.Type == gjson.String && codeVal.String() != "" && codeVal.String() != "0" && !strings.EqualFold(codeVal.String(), "ok") && !strings.EqualFold(codeVal.String(), "success"))
+				(codeVal.Type == gjson.String && codeVal.String() != "" && codeVal.String() != "0" && codeVal.String() != "200" &&
+					!strings.EqualFold(codeVal.String(), "ok") && !strings.EqualFold(codeVal.String(), "success"))
 			if nonZero {
+				return buildStreamUpstreamError(dialect, string(trimmed), "")
+			}
+		}
+		if sVal := gjson.GetBytes(trimmed, "success"); sVal.Exists() && sVal.Type == gjson.False {
+			return buildStreamUpstreamError(dialect, string(trimmed), "")
+		}
+		if okVal := gjson.GetBytes(trimmed, "ok"); okVal.Exists() && okVal.Type == gjson.False {
+			return buildStreamUpstreamError(dialect, string(trimmed), "")
+		}
+		if stVal := gjson.GetBytes(trimmed, "status"); stVal.Exists() && stVal.Type != gjson.Null {
+			isErrStatus := (stVal.Type == gjson.Number && stVal.Int() >= 400) ||
+				(stVal.Type == gjson.String && (strings.EqualFold(strings.TrimSpace(stVal.String()), "error") ||
+					strings.EqualFold(strings.TrimSpace(stVal.String()), "failed") ||
+					strings.EqualFold(strings.TrimSpace(stVal.String()), "fail")))
+			if isErrStatus {
+				return buildStreamUpstreamError(dialect, string(trimmed), "")
+			}
+		}
+		if detailVal := gjson.GetBytes(trimmed, "detail"); detailVal.Exists() && detailVal.Type != gjson.Null {
+			rawDetail := strings.TrimSpace(detailVal.Raw)
+			if (detailVal.Type == gjson.String && strings.TrimSpace(detailVal.String()) != "") ||
+				((detailVal.IsArray() || detailVal.IsObject()) && rawDetail != "[]" && rawDetail != "{}") {
+				return buildStreamUpstreamError(dialect, string(trimmed), "")
+			}
+		}
+		if descVal := gjson.GetBytes(trimmed, "error_description"); descVal.Type == gjson.String && strings.TrimSpace(descVal.String()) != "" {
+			return buildStreamUpstreamError(dialect, string(trimmed), "")
+		}
+		// Some relays (e.g. ThinkPHP/custom gateways) report business errors
+		// with HTTP 200 and {"code":0,"msg":"...","data":null} or a bare
+		// {"message":"..."} without choices/output/content/body/data.
+		if hasMsg && !gjson.GetBytes(trimmed, "body").Exists() {
+			dataVal := gjson.GetBytes(trimmed, "data")
+			noData := !dataVal.Exists() || dataVal.Type == gjson.Null
+			msgLower := strings.ToLower(strings.TrimSpace(msgVal.String()))
+			if noData && msgLower != "ok" && msgLower != "success" {
 				return buildStreamUpstreamError(dialect, string(trimmed), "")
 			}
 		}
 	}
 	return nil
+}
+
+func firstExistingJSONField(raw []byte, names ...string) gjson.Result {
+	for _, name := range names {
+		if val := gjson.GetBytes(raw, name); val.Exists() && val.Type != gjson.Null {
+			return val
+		}
+	}
+	return gjson.Result{}
 }
 
 func buildStreamUpstreamError(dialect, body, fallbackMsg string) *streamUpstreamError {
@@ -475,6 +529,32 @@ func inferErrorStatusFromFields(rawCode, rawType, text string) int {
 	case "context_length_exceeded", "string_above_max_length", "contentlengthexceededexception",
 		"input_too_long", "invalid_request_error", "invalid_argument", "validationexception":
 		return http.StatusBadRequest
+	case "400":
+		return http.StatusBadRequest
+	case "401":
+		return http.StatusUnauthorized
+	case "403":
+		return http.StatusForbidden
+	case "404":
+		return http.StatusNotFound
+	case "408":
+		return http.StatusRequestTimeout
+	case "413":
+		return http.StatusRequestEntityTooLarge
+	case "422":
+		return http.StatusUnprocessableEntity
+	case "429":
+		return http.StatusTooManyRequests
+	case "500":
+		return http.StatusInternalServerError
+	case "502":
+		return http.StatusBadGateway
+	case "503":
+		return http.StatusServiceUnavailable
+	case "504":
+		return http.StatusGatewayTimeout
+	case "529":
+		return 529
 	}
 	switch lowerType {
 	case "rate_limit_error":

@@ -2,12 +2,17 @@ package oauthproxy
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
+
+const chatStreamDebugSampleBytes = 16 << 10
 
 // chatToolCall accumulates one streamed OpenAI tool_call across its argument
 // deltas, mirroring codexFunctionCall. Arguments arrive as partial JSON
@@ -22,35 +27,183 @@ type chatToolCall struct {
 }
 
 type chatCompletionsStreamState struct {
-	assembler    *responseAssembler
-	tools        map[string]*chatToolCall
-	activeSlot   map[int]string
-	nextSlot     int
-	usage        map[string]any
-	retained     int
-	terminalSeen bool
+	assembler         *responseAssembler
+	tools             map[string]*chatToolCall
+	activeSlot        map[int]string
+	nextSlot          int
+	usage             map[string]any
+	retained          int
+	terminalSeen      bool
+	sawResponsesEvent bool
+}
+
+type chatStreamDiagnostics struct {
+	nonStreamJSON bool
+	dataFrames    int
+	doneSeen      bool
+	nonSSEBytes   int
+	debugSample   []byte
+}
+
+type sseReadStats struct {
+	sawData     bool
+	dataFrames  int
+	doneSeen    bool
+	plain       string
+	debugSample []byte
 }
 
 // processChatCompletionsStream converts an OpenAI Chat Completions SSE stream
-// into OpenAI Responses SSE, feeding the shared assembler.
+// (or non-SSE HTTP 200 JSON Chat Completion / NDJSON fallback) into OpenAI
+// Responses events, feeding the shared assembler.
 func processChatCompletionsStream(reader io.Reader, assembler *responseAssembler) error {
+	_, err := processChatCompletionsStreamObserved(reader, assembler)
+	return err
+}
+
+func processChatCompletionsStreamObserved(reader io.Reader, assembler *responseAssembler) (chatStreamDiagnostics, error) {
+	var diag chatStreamDiagnostics
+	buffered := bufio.NewReaderSize(reader, 64<<10)
+	// Strip an optional UTF-8 BOM before sniffing the payload format.
+	if bom, err := buffered.Peek(3); err == nil && len(bom) == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
+		_, _ = buffered.Discard(3)
+	}
+	// Detect non-SSE JSON bodies up front (mirroring readCodexSSE) so upstreams
+	// that answer stream=true with HTTP 200 application/json Chat Completions,
+	// NDJSON chunks, or large JSON error envelopes work cleanly and bypass the
+	// 16 MiB SSE line scanner limit.
+	for {
+		b, err := buffered.ReadByte()
+		if err == io.EOF {
+			return diag, fmt.Errorf("OpenAI Chat stream ended before finish_reason: %w", io.ErrUnexpectedEOF)
+		}
+		if err != nil {
+			return diag, fmt.Errorf("read OpenAI Chat Completions event stream: %w", err)
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		_ = buffered.UnreadByte()
+		if b == '{' {
+			diag.nonStreamJSON = true
+			raw, readErr := io.ReadAll(io.LimitReader(buffered, chatMaxResponseBytes+1))
+			if readErr != nil {
+				return diag, fmt.Errorf("read non-streaming OpenAI Chat Completions payload: %w", readErr)
+			}
+			if int64(len(raw)) > chatMaxResponseBytes {
+				return diag, fmt.Errorf("OpenAI Chat Completions response exceeds %s limit", requestLimitLabel(chatMaxResponseBytes))
+			}
+			diag.nonSSEBytes = len(raw)
+			if LogDebugEnabled() {
+				diag.debugSample = boundedCopy(raw, chatStreamDebugSampleBytes)
+			}
+			if err := processChatCompletionsJSONPayload(raw, assembler); err != nil {
+				return diag, err
+			}
+			return diag, nil
+		}
+		break
+	}
+
 	state := &chatCompletionsStreamState{
 		assembler: assembler,
 		tools:     make(map[string]*chatToolCall),
 	}
-	if err := readSSEPayload(reader, "openai_chat", state.process); err != nil {
-		return err
+	stats, err := readSSEPayloadObserved(buffered, "openai_chat", LogDebugEnabled(), state.process)
+	diag.dataFrames = stats.dataFrames
+	diag.doneSeen = stats.doneSeen
+	diag.nonSSEBytes = len(stats.plain)
+	diag.debugSample = stats.debugSample
+	if err != nil {
+		return diag, err
+	}
+	if !stats.sawData && stats.plain != "" {
+		if stats.plain[0] == '{' {
+			diag.nonStreamJSON = true
+			if err := processChatCompletionsJSONPayload([]byte(stats.plain), assembler); err != nil {
+				return diag, err
+			}
+			return diag, nil
+		}
+		return diag, fmt.Errorf("OpenAI Chat upstream returned non-SSE response without data frames: %w", io.ErrUnexpectedEOF)
 	}
 	if !state.terminalSeen {
-		return fmt.Errorf("OpenAI Chat stream ended before finish_reason: %w", io.ErrUnexpectedEOF)
+		if state.sawResponsesEvent {
+			return diag, fmt.Errorf("OpenAI Chat stream ended before finish_reason (upstream emitted Responses API events; verify provider protocol): %w", io.ErrUnexpectedEOF)
+		}
+		return diag, fmt.Errorf("OpenAI Chat stream ended before finish_reason: %w", io.ErrUnexpectedEOF)
 	}
 	if err := state.emitTools(); err != nil {
-		return err
+		return diag, err
 	}
 	// The upstream usage is authoritative and arrives in the final chunk, so it
 	// must be applied after tool emission (which still counts tokens locally).
 	chatApplyUsage(assembler, state.usage)
-	return assembler.finish()
+	return diag, assembler.finish()
+}
+
+// processChatCompletionsJSONPayload decodes either a single non-streaming
+// Chat Completions JSON response (or JSON error envelope) or an NDJSON sequence
+// of Chat Completions chunk objects.
+func processChatCompletionsJSONPayload(raw []byte, assembler *responseAssembler) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && !gjson.ValidBytes(trimmed) {
+		if frames, ok := splitNDJSONObjects(trimmed); ok {
+			state := &chatCompletionsStreamState{
+				assembler: assembler,
+				tools:     make(map[string]*chatToolCall),
+			}
+			for _, frame := range frames {
+				if err := state.process(frame); err != nil {
+					return err
+				}
+			}
+			if !state.terminalSeen {
+				if state.sawResponsesEvent {
+					return fmt.Errorf("OpenAI Chat stream ended before finish_reason (upstream emitted Responses API events; verify provider protocol): %w", io.ErrUnexpectedEOF)
+				}
+				return fmt.Errorf("OpenAI Chat stream ended before finish_reason: %w", io.ErrUnexpectedEOF)
+			}
+			if err := state.emitTools(); err != nil {
+				return err
+			}
+			chatApplyUsage(assembler, state.usage)
+			return assembler.finish()
+		}
+	}
+	return processChatCompletionsNonStream(raw, assembler)
+}
+
+func splitNDJSONObjects(raw []byte) ([][]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var frames [][]byte
+	for {
+		var frame json.RawMessage
+		err := dec.Decode(&frame)
+		if err == io.EOF {
+			return frames, len(frames) >= 2
+		}
+		if err != nil {
+			return nil, false
+		}
+		trimmed := bytes.TrimSpace(frame)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return nil, false
+		}
+		frames = append(frames, trimmed)
+	}
+}
+
+func boundedCopy(data []byte, limit int) []byte {
+	if len(data) == 0 || limit <= 0 {
+		return nil
+	}
+	if len(data) > limit {
+		data = data[:limit]
+	}
+	out := make([]byte, len(data))
+	copy(out, data)
+	return out
 }
 
 // readChatCompletionsSSE reads OpenAI `data:` lines and hands each payload to
@@ -63,40 +216,92 @@ func readChatCompletionsSSE(reader io.Reader, consume func([]byte) error) error 
 // HTTP 200 JSON error envelopes (common on OpenRouter/OneAPI gateways) so
 // pre-stream gates can surface the real status and error.code instead of EOF.
 func readSSEPayload(reader io.Reader, dialect string, consume func([]byte) error) error {
+	_, err := readSSEPayloadObserved(reader, dialect, false, consume)
+	return err
+}
+
+func readSSEPayloadObserved(reader io.Reader, dialect string, captureDebug bool, consume func([]byte) error) (sseReadStats, error) {
+	var stats sseReadStats
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64<<10), codexResponsesMaxSSEEventBytes)
 	var data strings.Builder
 	var plain strings.Builder
-	sawData := false
+	var headSample bytes.Buffer
+	var lastFrame []byte
+	const halfSample = chatStreamDebugSampleBytes / 2
+	recordHead := func(line string) {
+		if !captureDebug || headSample.Len() >= halfSample {
+			return
+		}
+		remain := halfSample - headSample.Len()
+		if len(line)+1 <= remain {
+			headSample.WriteString(line)
+			headSample.WriteByte('\n')
+		} else {
+			headSample.WriteString(line[:remain])
+		}
+	}
+	finalizeDebug := func() {
+		if !captureDebug {
+			return
+		}
+		head := bytes.TrimSpace(headSample.Bytes())
+		tail := bytes.TrimSpace(lastFrame)
+		switch {
+		case len(head) == 0 && len(tail) == 0:
+			return
+		case len(tail) == 0 || bytes.Contains(head, tail):
+			stats.debugSample = boundedCopy(head, chatStreamDebugSampleBytes)
+		case len(head) == 0:
+			stats.debugSample = boundedCopy(tail, chatStreamDebugSampleBytes)
+		default:
+			var combined bytes.Buffer
+			combined.Write(head)
+			combined.WriteString("\n... [last frame] ...\n")
+			combined.Write(tail)
+			stats.debugSample = boundedCopy(combined.Bytes(), chatStreamDebugSampleBytes)
+		}
+	}
 	flush := func() error {
 		if data.Len() == 0 {
 			return nil
 		}
 		payload := strings.TrimSpace(data.String())
 		data.Reset()
-		if payload == "" || payload == "[DONE]" {
+		if payload == "" {
 			return nil
+		}
+		if payload == "[DONE]" {
+			stats.doneSeen = true
+			return nil
+		}
+		stats.dataFrames++
+		if captureDebug {
+			lastFrame = boundedCopy([]byte(payload), halfSample)
 		}
 		return consume([]byte(payload))
 	}
 	for scanner.Scan() {
 		line := scanner.Text()
+		recordHead(line)
 		if line == "" {
 			if err := flush(); err != nil {
-				return err
+				finalizeDebug()
+				return stats, err
 			}
 			continue
 		}
 		if value, ok := strings.CutPrefix(line, "data:"); ok {
-			sawData = true
+			stats.sawData = true
 			if data.Len() > 0 {
 				data.WriteByte('\n')
 			}
 			if data.Len()+len(value) > codexResponsesMaxSSEEventBytes {
-				return fmt.Errorf("OpenAI Chat Completions SSE event exceeds %d bytes", codexResponsesMaxSSEEventBytes)
+				finalizeDebug()
+				return stats, fmt.Errorf("OpenAI Chat Completions SSE event exceeds %d bytes", codexResponsesMaxSSEEventBytes)
 			}
 			data.WriteString(strings.TrimPrefix(value, " "))
-		} else if !sawData && !strings.HasPrefix(line, "event:") && !strings.HasPrefix(line, "id:") &&
+		} else if !stats.sawData && !strings.HasPrefix(line, "event:") && !strings.HasPrefix(line, "id:") &&
 			!strings.HasPrefix(line, "retry:") && !strings.HasPrefix(line, ":") {
 			if int64(plain.Len()+len(line)+1) <= chatMaxErrorBytes {
 				plain.WriteString(line)
@@ -105,19 +310,37 @@ func readSSEPayload(reader io.Reader, dialect string, consume func([]byte) error
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read OpenAI Chat Completions event stream: %w", err)
+		finalizeDebug()
+		return stats, fmt.Errorf("read OpenAI Chat Completions event stream: %w", err)
 	}
 	if err := flush(); err != nil {
-		return err
+		finalizeDebug()
+		return stats, err
 	}
-	if !sawData {
+	if !stats.sawData {
 		if trimmed := strings.TrimSpace(plain.String()); trimmed != "" {
+			stats.plain = trimmed
 			if envErr := detectJSONErrorEnvelope([]byte(trimmed), dialect); envErr != nil {
-				return envErr
+				finalizeDebug()
+				return stats, envErr
 			}
 		}
 	}
-	return nil
+	finalizeDebug()
+	return stats, nil
+}
+
+func isTruthyUpstreamError(v any) bool {
+	switch typed := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return typed
+	case string:
+		return strings.TrimSpace(typed) != ""
+	default:
+		return true
+	}
 }
 
 func (s *chatCompletionsStreamState) process(payload []byte) error {
@@ -125,7 +348,7 @@ func (s *chatCompletionsStreamState) process(payload []byte) error {
 	if err := json.Unmarshal(payload, &event); err != nil {
 		return fmt.Errorf("decode OpenAI Chat Completions chunk: %w", err)
 	}
-	if upstreamError := event["error"]; upstreamError != nil {
+	if isTruthyUpstreamError(event["error"]) {
 		return buildStreamUpstreamError("openai_chat", string(payload), "")
 	}
 	if usage := mapValue(event["usage"]); len(usage) > 0 {
@@ -133,12 +356,22 @@ func (s *chatCompletionsStreamState) process(payload []byte) error {
 	}
 	choices := sliceValue(event["choices"])
 	if len(choices) == 0 {
+		if envErr := detectJSONErrorEnvelope(payload, "openai_chat"); envErr != nil {
+			return envErr
+		}
+		if strings.HasPrefix(stringValue(event["type"]), "response.") {
+			s.sawResponsesEvent = true
+		}
 		// The final chunk can carry only usage when stream_options.include_usage
 		// is set, with an empty choices array.
 		return nil
 	}
 	choice := mapValue(choices[0])
-	if delta := mapValue(choice["delta"]); delta != nil {
+	delta := mapValue(choice["delta"])
+	if delta == nil {
+		delta = mapValue(choice["message"])
+	}
+	if delta != nil {
 		// Reasoning precedes assistant content, matching Responses item order.
 		if reasoning := chatExtractReasoningText(delta); reasoning != "" {
 			s.assembler.nativeReasoning = true
@@ -154,10 +387,8 @@ func (s *chatCompletionsStreamState) process(payload []byte) error {
 				return err
 			}
 		}
-		if text := stringValue(delta["content"]); text != "" {
-			if err := s.assembler.addAssistantContent(text); err != nil {
-				return err
-			}
+		if err := chatAddContent(s.assembler, delta["content"]); err != nil {
+			return err
 		}
 		for _, rawAnn := range sliceValue(delta["annotations"]) {
 			if ann := mapValue(rawAnn); ann != nil {
@@ -446,10 +677,33 @@ func processChatCompletionsNonStream(body []byte, assembler *responseAssembler) 
 	}
 	choices := sliceValue(payload["choices"])
 	if len(choices) == 0 {
+		if strings.EqualFold(stringValue(payload["object"]), "response") {
+			return fmt.Errorf("OpenAI Chat Completions response has no choices (upstream returned an OpenAI Responses object; verify provider protocol)")
+		}
 		return fmt.Errorf("OpenAI Chat Completions response has no choices")
 	}
 	choice := mapValue(choices[0])
 	message := mapValue(choice["message"])
+	if message == nil {
+		message = mapValue(choice["delta"])
+	}
+	finish := stringValue(choice["finish_reason"])
+	finishStop := ""
+	if finish != "" {
+		finishStop = chatStopReason(finish)
+	}
+	truncated := finishStop == stopMaxTokens || finishStop == stopContentFilter
+	rawCalls := sliceValue(message["tool_calls"])
+	if !truncated {
+		// Validate the whole tool batch before emitting any content or SSE headers.
+		for _, rawCall := range rawCalls {
+			call := mapValue(rawCall)
+			function := mapValue(call["function"])
+			if err := chatValidateToolName(stringValue(function["name"]), assembler.request.declaredToolNames); err != nil {
+				return err
+			}
+		}
+	}
 	// reasoning_content precedes content, matching Responses item order.
 	if reasoning := chatExtractReasoningText(message); reasoning != "" {
 		assembler.nativeReasoning = true
@@ -475,23 +729,12 @@ func processChatCompletionsNonStream(body []byte, assembler *responseAssembler) 
 			return err
 		}
 	}
-	if finish := stringValue(choice["finish_reason"]); finish != "" {
+	if finish != "" {
 		if finish != "stop" || assembler.stopReason != stopRefusal {
-			assembler.stopReason = chatStopReason(finish)
+			assembler.stopReason = finishStop
 		}
 	}
-	truncated := assembler.isTruncatedStop()
-	rawCalls := sliceValue(message["tool_calls"])
-	if !truncated {
-		// Validate the whole batch before exposing even its first function call.
-		for _, rawCall := range rawCalls {
-			call := mapValue(rawCall)
-			function := mapValue(call["function"])
-			if err := chatValidateToolName(stringValue(function["name"]), assembler.request.declaredToolNames); err != nil {
-				return err
-			}
-		}
-	}
+	truncated = assembler.isTruncatedStop()
 	for index, rawCall := range rawCalls {
 		call := mapValue(rawCall)
 		function := mapValue(call["function"])

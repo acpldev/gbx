@@ -305,3 +305,122 @@ func TestResponsesUsageObserverHandlesCRLF(t *testing.T) {
 		t.Fatalf("observer = %+v, want seen=true input=100 output=25 cached=40", obs)
 	}
 }
+
+func TestCodexResponsesPassthroughFiltersNonStandardSSEFrames(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			// Split response.metadata across TCP writes to verify frame-atomic filtering.
+			"event: response.met",
+			"adata\ndata: {\"type\":\"response.metadata\",\"metadata\":{\"trace\":\"abc\"}}\n\n",
+			"event: response.queued\r\ndata: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_1\",\"status\":\"queued\"}}\r\n\r\n",
+			"event: keepalive\ndata: {}\n\n",
+			"event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\",\"remaining\":10}\n\n",
+			": comment heartbeat\n\n",
+			"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+			"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+			"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+			"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n",
+			"data: {\"type\":\"response.metadata\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\n\n",
+			"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n",
+		}
+		for _, chunk := range chunks {
+			_, _ = io.WriteString(w, chunk)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	rt, err := StartOpenAIResponsesAPI(context.Background(), upstream.URL, "up-key", "gpt-5.6-sol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, rt.Endpoint()+"/responses", strings.NewReader(`{"model":"gpt-5.6-sol","stream":true,"input":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+rt.APIKey())
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	body := string(raw)
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	for _, forbidden := range []string{"response.metadata", "response.queued", "event: keepalive", "codex.rate_limits"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("non-standard SSE frame %q leaked to client:\n%s", forbidden, body)
+		}
+	}
+	for _, want := range []string{
+		": comment heartbeat",
+		"event: response.created",
+		"event: response.in_progress",
+		"event: response.output_item.added",
+		"event: response.output_text.delta",
+		"event: response.completed",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("standard SSE frame %q missing from relayed stream:\n%s", want, body)
+		}
+	}
+	totals, ok := rt.Usage().Snapshot()
+	if !ok || len(totals) == 0 || totals[0].InputTokens != 12 || totals[0].OutputTokens != 4 {
+		t.Fatalf("usage snapshot = %+v (ok=%v)", totals, ok)
+	}
+}
+
+func TestIsUnsupportedPassthroughResponsesEvent(t *testing.T) {
+	shouldAllow := []string{
+		"",
+		"error",
+		"response.created",
+		"response.in_progress",
+		"response.completed",
+		"response.failed",
+		"response.incomplete",
+		"response.output_item.added",
+		"response.output_item.done",
+		"response.output_text.delta",
+		"response.output_text.annotation.added",
+		"response.function_call_arguments.delta",
+		"response.custom_tool_call_input.done",
+		"response.reasoning_summary_text.delta",
+		"response.web_search_call.completed",
+		"response.x_search_call.searching",
+		"response.mcp_call.completed",
+	}
+	for _, kind := range shouldAllow {
+		if isUnsupportedPassthroughResponsesEvent(kind) {
+			t.Fatalf("standard Responses event %q was wrongly dropped", kind)
+		}
+	}
+	shouldDrop := []string{
+		"response.metadata",
+		"response.queued",
+		"response.keepalive",
+		"response.metadata.updated",
+		"response.rate_limits",
+		"keepalive",
+		"ping",
+		"heartbeat",
+		"metadata",
+		"codex.rate_limits",
+		"gateway.billing",
+	}
+	for _, kind := range shouldDrop {
+		if !isUnsupportedPassthroughResponsesEvent(kind) {
+			t.Fatalf("non-standard Responses event %q was not dropped", kind)
+		}
+	}
+}

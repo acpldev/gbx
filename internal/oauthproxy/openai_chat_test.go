@@ -3,10 +3,13 @@ package oauthproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -235,5 +238,328 @@ func TestOpenAIChatErrorMapping(t *testing.T) {
 	}
 	if attempts.Load() != 1 {
 		t.Fatalf("upstream attempts = %d, want 1 when upstream requests a wait", attempts.Load())
+	}
+}
+
+func TestOpenAIChatStreamingHandlesNonStreamJSONResponse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/chat/completions" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(writer, `{
+			"id":"chatcmpl_nonstream",
+			"object":"chat.completion",
+			"choices":[{
+				"index":0,
+				"message":{
+					"role":"assistant",
+					"reasoning_content":"plan first",
+					"content":"hello from json",
+					"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"go\"}"}}]
+				},
+				"finish_reason":"tool_calls"
+			}],
+			"usage":{"prompt_tokens":12,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":2}}
+		}`)
+	}))
+	defer upstream.Close()
+
+	runtime, err := StartOpenAIChatAPI(context.Background(), upstream.URL+"/v1", "key", "gpt-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Stop()
+
+	payload := `{
+		"model":"gpt-test",
+		"stream":true,
+		"tools":[{"type":"function","name":"lookup","description":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}],
+		"input":[{"role":"user","content":"hi"}]
+	}`
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, runtime.Endpoint()+"/responses", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+runtime.APIKey())
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	body := string(bodyBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("content-type = %q, want text/event-stream", ct)
+	}
+	for _, want := range []string{
+		"response.created",
+		"response.reasoning_summary_text.delta",
+		"plan first",
+		"response.output_text.delta",
+		"hello from json",
+		"response.function_call_arguments.done",
+		"lookup",
+		"response.completed",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("stream response missing %q: %s", want, body)
+		}
+	}
+	totals, ok := runtime.Usage().Snapshot()
+	if !ok || len(totals) == 0 || totals[0].InputTokens != 10 || totals[0].CacheReadTokens != 2 || totals[0].OutputTokens != 7 {
+		t.Fatalf("usage snapshot = %+v (ok=%v)", totals, ok)
+	}
+}
+
+func TestOpenAIChatStreamingHandlesNDJSONChunks(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(writer, "{\"choices\":[{\"delta\":{\"content\":\"hi \"}}]}\n")
+		_, _ = io.WriteString(writer, "{\"choices\":[{\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n")
+	}))
+	defer upstream.Close()
+
+	runtime, err := StartOpenAIChatAPI(context.Background(), upstream.URL+"/v1", "key", "gpt-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Stop()
+
+	body := postClaudeMessage(t, context.Background(), runtime, "gpt-test")
+	for _, want := range []string{"response.created", "hi ", "there", "response.completed"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("ndjson stream missing %q: %s", want, body)
+		}
+	}
+}
+
+func TestOpenAIChatStreamingHandlesSSEMessagePayloadWithJSONContentType(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(writer, "data: {\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"wrapped message\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	runtime, err := StartOpenAIChatAPI(context.Background(), upstream.URL+"/v1", "key", "gpt-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Stop()
+
+	body := postClaudeMessage(t, context.Background(), runtime, "gpt-test")
+	for _, want := range []string{"response.created", "wrapped message", "response.completed"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("sse message payload missing %q: %s", want, body)
+		}
+	}
+}
+
+func TestOpenAIChatHTTP200JSONErrorEnvelopes(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		wantStatus  int
+		wantCode    string
+		wantSnippet string
+	}{
+		{
+			name:        "fastapi detail error",
+			body:        `{"detail":"Model not supported on /codex/chat/completions"}`,
+			wantStatus:  http.StatusBadGateway,
+			wantCode:    "server_error",
+			wantSnippet: "Model not supported",
+		},
+		{
+			name:        "success false insufficient balance",
+			body:        `{"success":false,"message":"insufficient balance"}`,
+			wantStatus:  http.StatusTooManyRequests,
+			wantCode:    "insufficient_quota",
+			wantSnippet: "insufficient balance",
+		},
+		{
+			name:        "numeric 401 code",
+			body:        `{"code":401,"msg":"invalid token"}`,
+			wantStatus:  http.StatusUnauthorized,
+			wantSnippet: "invalid token",
+		},
+		{
+			name:        "numeric 429 status",
+			body:        `{"status":429,"message":"rate limit exceeded"}`,
+			wantStatus:  http.StatusTooManyRequests,
+			wantCode:    "rate_limit_exceeded",
+			wantSnippet: "rate limit exceeded",
+		},
+		{
+			name:        "boolean error true with context length",
+			body:        `{"error":true,"message":"context_length_exceeded: too many tokens"}`,
+			wantStatus:  http.StatusBadRequest,
+			wantCode:    "context_length_exceeded",
+			wantSnippet: "context_length_exceeded",
+		},
+		{
+			name:        "code 400 with detail",
+			body:        `{"code":400,"detail":"bad parameter"}`,
+			wantStatus:  http.StatusBadRequest,
+			wantSnippet: "bad parameter",
+		},
+		{
+			name:        "code 0 with msg and null data",
+			body:        `{"code":0,"msg":"gateway chat route disabled","data":null}`,
+			wantStatus:  http.StatusBadGateway,
+			wantCode:    "server_error",
+			wantSnippet: "gateway chat route disabled",
+		},
+		{
+			name:        "bare message without choices or data",
+			body:        `{"message":"Route not found"}`,
+			wantStatus:  http.StatusBadGateway,
+			wantCode:    "server_error",
+			wantSnippet: "Route not found",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+
+			svc := &chatCompletionsService{
+				apiKey:     "local-key",
+				endpoint:   upstream.URL,
+				authorizer: &chatStaticAuthorizer{token: "up-key"},
+				client:     upstream.Client(),
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-test","stream":true,"input":"hi"}`))
+			req.Header.Set("Authorization", "Bearer local-key")
+			rec := httptest.NewRecorder()
+			svc.handleResponses(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if strings.Contains(rec.Header().Get("Content-Type"), "event-stream") {
+				t.Fatalf("leaked SSE content-type on pre-stream failure: %v", rec.Header())
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantSnippet) {
+				t.Fatalf("error body missing %q: %s", tc.wantSnippet, rec.Body.String())
+			}
+			if tc.wantCode != "" && !strings.Contains(rec.Body.String(), `"code":"`+tc.wantCode+`"`) {
+				t.Fatalf("error body missing code %q: %s", tc.wantCode, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestOpenAIChatStreamingNonStreamToolValidationPreStreamGate(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"should not leak","tool_calls":[{"id":"call_1","type":"function","function":{"name":"undeclared_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)
+	}))
+	defer upstream.Close()
+
+	svc := &chatCompletionsService{
+		apiKey:     "local-key",
+		endpoint:   upstream.URL,
+		authorizer: &chatStaticAuthorizer{token: "up-key"},
+		client:     upstream.Client(),
+	}
+	reqBody := `{"model":"gpt-test","stream":true,"tools":[{"type":"function","name":"allowed_tool","parameters":{"type":"object"}}],"input":"hi"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer local-key")
+	rec := httptest.NewRecorder()
+	svc.handleResponses(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Header().Get("Content-Type"), "event-stream") || strings.Contains(rec.Body.String(), "should not leak") {
+		t.Fatalf("pre-stream gate leaked content/SSE: ct=%q body=%s", rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+}
+
+func TestOpenAIChatStreamingProtocolMismatchAndDebugDiagnostics(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "chat-debug.log")
+	if err := SetLogLevel(LogLevelDebug, logPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = SetLogLevel(LogLevelOff, "") })
+
+	t.Run("non-stream Responses object on openai-chat", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","status":"completed","output":[]}`)
+		}))
+		defer upstream.Close()
+
+		svc := &chatCompletionsService{
+			apiKey:     "local-key",
+			endpoint:   upstream.URL,
+			authorizer: &chatStaticAuthorizer{token: "up-key"},
+			client:     upstream.Client(),
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-test","stream":true,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer local-key")
+		rec := httptest.NewRecorder()
+		svc.handleResponses(rec, req)
+
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "Responses object") {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("SSE Responses events on openai-chat", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n")
+		}))
+		defer upstream.Close()
+
+		svc := &chatCompletionsService{
+			apiKey:     "local-key",
+			endpoint:   upstream.URL,
+			authorizer: &chatStaticAuthorizer{token: "up-key"},
+			client:     upstream.Client(),
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-test","stream":true,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer local-key")
+		rec := httptest.NewRecorder()
+		svc.handleResponses(rec, req)
+
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "Responses API events") {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("non-SSE HTML body wraps ErrUnexpectedEOF", func(t *testing.T) {
+		a := newResponseAssembler(&adapterRequest{clientModel: "gpt-test"}, nil)
+		err := processChatCompletionsStream(strings.NewReader("<html>502 Bad Gateway</html>"), a)
+		if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "non-SSE") {
+			t.Fatalf("err = %v, want non-SSE wrapping ErrUnexpectedEOF", err)
+		}
+	})
+
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(rawLog)
+	for _, want := range []string{
+		"stream_conversion_failed",
+		`content_type="application/json; charset=utf-8"`,
+		"non_stream_json=true",
+		"data_frames=1",
+		"openai chat stream failure",
+		`\"object\":\"response\"`,
+		`\"type\":\"response.created\"`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("debug log missing %q:\n%s", want, logText)
+		}
 	}
 }

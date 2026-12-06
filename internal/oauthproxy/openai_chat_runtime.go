@@ -347,7 +347,8 @@ func (s *chatCompletionsService) handleResponses(writer http.ResponseWriter, req
 	copyProxyResponseHeaders(writer.Header(), response.Header)
 	if converted.stream {
 		assembler := newResponseAssembler(&converted.adapterRequest, writer)
-		if err := processChatCompletionsStream(response.Body, assembler); err != nil {
+		diag, err := processChatCompletionsStreamObserved(response.Body, assembler)
+		if err != nil {
 			if errors.Is(err, context.Canceled) || requestCtx.Err() != nil {
 				LogDebugEvent("stream_cancelled", "component", "openai_chat", "request_id", requestID,
 					"model", converted.model, "duration", logDuration(started))
@@ -356,27 +357,44 @@ func (s *chatCompletionsService) handleResponses(writer http.ResponseWriter, req
 				}
 				return
 			}
+			if len(diag.debugSample) > 0 {
+				DebugHTTPBody(fmt.Sprintf("openai chat stream failure request_id=%s status=%d", requestID, response.StatusCode), diag.debugSample)
+			}
 			LogErrorEvent("stream_conversion_failed", "component", "openai_chat", "request_id", requestID,
-				"model", converted.model, "duration", logDuration(started), "error", err)
+				"model", converted.model, "content_type", response.Header.Get("Content-Type"),
+				"non_stream_json", diag.nonStreamJSON, "data_frames", diag.dataFrames,
+				"done_seen", diag.doneSeen, "non_sse_bytes", diag.nonSSEBytes,
+				"duration", logDuration(started), "error", err)
 			writeStreamFailure(writer, assembler, true, "openai_chat", err)
 			if assembler.started {
 				s.recordUsage(converted, assembler)
 			}
 			return
 		}
+		if diag.nonStreamJSON {
+			LogDebugEvent("upstream_non_stream_fallback", "component", "openai_chat", "request_id", requestID,
+				"model", converted.model, "content_type", response.Header.Get("Content-Type"), "body_bytes", diag.nonSSEBytes)
+		}
 		s.recordUsage(converted, assembler)
 	} else {
 		assembler := newResponseAssembler(&converted.adapterRequest, nil)
 		isSSE := strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream")
 		if isSSE {
-			if err := processChatCompletionsStream(response.Body, assembler); err != nil {
+			diag, err := processChatCompletionsStreamObserved(response.Body, assembler)
+			if err != nil {
 				if errors.Is(err, context.Canceled) || requestCtx.Err() != nil {
 					LogDebugEvent("stream_cancelled", "component", "openai_chat", "request_id", requestID,
 						"model", converted.model, "duration", logDuration(started))
 					return
 				}
+				if len(diag.debugSample) > 0 {
+					DebugHTTPBody(fmt.Sprintf("openai chat stream failure request_id=%s status=%d", requestID, response.StatusCode), diag.debugSample)
+				}
 				LogErrorEvent("stream_conversion_failed", "component", "openai_chat", "request_id", requestID,
-					"model", converted.model, "returned_status", http.StatusBadGateway, "duration", logDuration(started), "error", err)
+					"model", converted.model, "content_type", response.Header.Get("Content-Type"),
+					"non_stream_json", diag.nonStreamJSON, "data_frames", diag.dataFrames,
+					"done_seen", diag.doneSeen, "non_sse_bytes", diag.nonSSEBytes,
+					"returned_status", http.StatusBadGateway, "duration", logDuration(started), "error", err)
 				writeStreamFailure(writer, assembler, false, "openai_chat", err)
 				return
 			}
@@ -400,11 +418,17 @@ func (s *chatCompletionsService) handleResponses(writer http.ResponseWriter, req
 			if len(trimmed) > 0 && trimmed[0] != '{' && bytes.Contains(trimmed, []byte("data:")) {
 				parseErr = processChatCompletionsStream(bytes.NewReader(body), assembler)
 			} else {
-				parseErr = processChatCompletionsNonStream(body, assembler)
+				parseErr = processChatCompletionsJSONPayload(body, assembler)
 			}
 			if parseErr != nil {
+				if LogDebugEnabled() {
+					if sample := boundedCopy(body, chatStreamDebugSampleBytes); len(sample) > 0 {
+						DebugHTTPBody(fmt.Sprintf("openai chat response failure request_id=%s status=%d", requestID, response.StatusCode), sample)
+					}
+				}
 				LogErrorEvent("stream_conversion_failed", "component", "openai_chat", "request_id", requestID,
-					"model", converted.model, "returned_status", http.StatusBadGateway, "duration", logDuration(started), "error", parseErr)
+					"model", converted.model, "content_type", response.Header.Get("Content-Type"),
+					"body_bytes", len(body), "returned_status", http.StatusBadGateway, "duration", logDuration(started), "error", parseErr)
 				writeStreamFailure(writer, assembler, false, "openai_chat", parseErr)
 				return
 			}
