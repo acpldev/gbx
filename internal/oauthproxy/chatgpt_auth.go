@@ -117,7 +117,7 @@ func loginChatGPT(ctx context.Context, authDir string, opts LoginOptions) (Login
 		return LoginResult{}, err
 	}
 	resultCh := make(chan chatgptLoginCallback, 1)
-	_, stopServer := serveLoopbackCallback(ctx, listener, chatgptCallbackHandler(resultCh))
+	_, stopServer := serveLoopbackCallback(ctx, listener, chatgptCallbackHandler(state, resultCh))
 	defer stopServer()
 
 	// Always use 127.0.0.1 (never localhost) with the fixed /auth/callback path.
@@ -291,28 +291,60 @@ func resolveChatGPTIssuedClientID(savedClientID, callbackClientID string) (strin
 	return callbackClientID, nil
 }
 
-func chatgptCallbackHandler(resultCh chan<- chatgptLoginCallback) http.Handler {
+func chatgptCallbackHandler(expectedState string, resultCh chan<- chatgptLoginCallback) http.Handler {
+	var once sync.Once
 	mux := http.NewServeMux()
 	mux.HandleFunc(chatgptOAuthCallbackPath, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Cache-Control", "no-store")
+		writer.Header().Set("Referrer-Policy", "no-referrer")
+		if request.Method != http.MethodGet {
+			http.Error(writer, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		query := request.URL.Query()
+		state := strings.TrimSpace(query.Get("state"))
+		if subtle.ConstantTimeCompare([]byte(state), []byte(expectedState)) != 1 {
+			// Unrelated or stale loopback hits must not consume or abort the
+			// active browser authorization attempt.
+			writeChatGPTCallbackPage(writer, false)
+			return
+		}
 		result := chatgptLoginCallback{
 			code:             strings.TrimSpace(query.Get("code")),
-			state:            strings.TrimSpace(query.Get("state")),
+			state:            state,
 			clientID:         strings.TrimSpace(query.Get("client_id")),
 			errCode:          strings.TrimSpace(query.Get("error")),
 			errorDescription: strings.TrimSpace(query.Get("error_description")),
 		}
-		select {
-		case resultCh <- result:
-		default:
-		}
-		if result.errCode != "" || result.code == "" {
-			writeOAuthCallbackPage(writer, "ChatGPT", false)
+		delivered := false
+		once.Do(func() {
+			resultCh <- result
+			delivered = true
+		})
+		if !delivered {
+			writeChatGPTCallbackPage(writer, true)
 			return
 		}
-		writeOAuthCallbackPage(writer, "ChatGPT", true)
+		if result.errCode != "" || result.code == "" {
+			writeChatGPTCallbackPage(writer, false)
+			return
+		}
+		writeChatGPTCallbackPage(writer, true)
 	})
 	return mux
+}
+
+func writeChatGPTCallbackPage(writer http.ResponseWriter, success bool) {
+	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	status, message := "complete", "You can close this tab and return to GBX."
+	if !success {
+		writer.WriteHeader(http.StatusBadRequest)
+		status, message = "failed", "Return to GBX for details."
+	}
+	title := "ChatGPT login " + status
+	_, _ = fmt.Fprintf(writer,
+		"<!doctype html><meta charset=\"utf-8\"><title>%s</title><h2>%s</h2><p>%s</p><script>history.replaceState(null,\"\",\"/auth/complete\");</script>",
+		title, title, message)
 }
 
 func ensureChatGPTHostID(ctx context.Context, authDir string) (string, error) {
@@ -392,10 +424,16 @@ func exchangeChatGPTCode(ctx context.Context, client *http.Client, clientID, cod
 		return chatgptTokenResponse{}, fmt.Errorf("exchange ChatGPT authorization code: read response: %w", err)
 	}
 	if response.StatusCode != http.StatusOK {
-		if errCode := extractOAuthErrorCode(body); strings.EqualFold(errCode, "invalid_grant") {
-			return chatgptTokenResponse{}, fmt.Errorf("exchange ChatGPT authorization code: invalid_grant (authorization code expired or already used; run `gbx oauth gpt` to try again)")
+		reqID := firstHeader(response.Header, "X-Request-Id", "Request-Id")
+		reqSuffix := ""
+		if reqID != "" {
+			reqSuffix = fmt.Sprintf(" [request_id=%s]", reqID)
 		}
-		return chatgptTokenResponse{}, fmt.Errorf("exchange ChatGPT authorization code: HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+		trimmed := strings.TrimSpace(string(body))
+		if errCode := extractOAuthErrorCode(body); strings.EqualFold(errCode, "invalid_grant") {
+			return chatgptTokenResponse{}, fmt.Errorf("exchange ChatGPT authorization code: HTTP %d%s: %s (authorization code expired/reused, or this ChatGPT account/workspace/plan is not eligible for Sign in with ChatGPT plan usage — requires an active eligible Plus/Pro plan; otherwise configure an API key with `gbx set`)", response.StatusCode, reqSuffix, trimmed)
+		}
+		return chatgptTokenResponse{}, fmt.Errorf("exchange ChatGPT authorization code: HTTP %d%s: %s", response.StatusCode, reqSuffix, trimmed)
 	}
 	var token chatgptTokenResponse
 	if err := json.Unmarshal(body, &token); err != nil {
@@ -765,7 +803,9 @@ func randomChatGPTOAuthValue(numBytes int) (string, error) {
 }
 
 func codexPKCE() (verifier, challenge string, err error) {
-	random := make([]byte, 96)
+	// 32 random bytes -> 43 base64url chars, matching OpenAI's official
+	// Sign in with ChatGPT DevKit (@siwc/local) and RFC 7636.
+	random := make([]byte, 32)
 	if _, err = rand.Read(random); err != nil {
 		return "", "", err
 	}

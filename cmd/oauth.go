@@ -103,6 +103,7 @@ Details:
 `),
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SilenceUsage = true
 			return runAuth(cmd.Context(), cmd.OutOrStdout(), args, opts)
 		},
 	}

@@ -366,8 +366,26 @@ func TestLoginChatGPTNewRegistrationAndInferenceE2E(t *testing.T) {
 		t.Fatalf("unexpected /v1/models headers: %v", modelsReqHeaders)
 	}
 
-	// Normal inference call.
-	reqBody := `{"model":"gpt-6.2-sol","max_output_tokens":128,"stream":true,"input":[{"role":"user","content":"ping"}]}`
+	// Normal inference call: verify SIWC preview-limitations normalization
+	// (system hoisted to instructions/developer, unsupported fields &
+	// prompt_cache_breakpoint stripped, clean headers, no client_metadata).
+	reqBody := `{
+		"model":"gpt-6.2-sol",
+		"max_output_tokens":128,
+		"temperature":0.2,
+		"top_p":0.9,
+		"metadata":{"k":"v"},
+		"prompt_cache_retention":"24h",
+		"safety_identifier":"safe-1",
+		"truncation":"auto",
+		"user":"u1",
+		"stream":true,
+		"input":[
+			{"role":"system","content":"be brief"},
+			{"role":"user","content":[{"type":"input_text","text":"ping","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+			{"role":"system","content":"mid reminder"}
+		]
+	}`
 	req, _ := http.NewRequest(http.MethodPost, rt.Endpoint()+"/responses", strings.NewReader(reqBody))
 	req.Header.Set("Authorization", "Bearer "+rt.APIKey())
 	req.Header.Set("Content-Type", "application/json")
@@ -386,11 +404,23 @@ func TestLoginChatGPTNewRegistrationAndInferenceE2E(t *testing.T) {
 	if normalReqHeaders.Get("session-id") == "" || normalReqHeaders.Get("thread-id") == "" {
 		t.Fatalf("missing session affinity headers: %v", normalReqHeaders)
 	}
-	if normalReqBody["max_output_tokens"] != float64(128) {
-		t.Fatalf("max_output_tokens not preserved: %v", normalReqBody["max_output_tokens"])
+	for _, forbidden := range []string{"max_output_tokens", "temperature", "top_p", "metadata", "prompt_cache_retention", "safety_identifier", "truncation", "user", "client_metadata"} {
+		if _, present := normalReqBody[forbidden]; present {
+			t.Fatalf("SIWC unsupported field %q should be stripped: %+v", forbidden, normalReqBody)
+		}
 	}
-	if _, hasClientMeta := normalReqBody["client_metadata"]; hasClientMeta {
-		t.Fatalf("client_metadata should not be injected for Sign in with ChatGPT")
+	if normalReqBody["instructions"] != "be brief" {
+		t.Fatalf("leading system message should be hoisted to instructions, got %v", normalReqBody["instructions"])
+	}
+	encodedNormal, _ := json.Marshal(normalReqBody)
+	if strings.Contains(string(encodedNormal), "prompt_cache_breakpoint") {
+		t.Fatalf("prompt_cache_breakpoint should be stripped: %s", encodedNormal)
+	}
+	if strings.Contains(string(encodedNormal), `"role":"system"`) {
+		t.Fatalf("role:system should not appear in SIWC input: %s", encodedNormal)
+	}
+	if !strings.Contains(string(encodedNormal), `"role":"developer"`) {
+		t.Fatalf("mid-conversation system should be rewritten to developer: %s", encodedNormal)
 	}
 	if normalReqBody["store"] != false || normalReqBody["stream"] != true {
 		t.Fatalf("store/stream flags = %v / %v", normalReqBody["store"], normalReqBody["stream"])
@@ -895,5 +925,81 @@ func TestChatGPTTokenSharingRefreshAndNonRetryableErrors(t *testing.T) {
 	stillStored, _ := os.ReadFile(credPath)
 	if !bytes.Contains(stillStored, []byte(`"client_id": "oaiapp_ref_1"`)) {
 		t.Fatalf("terminal refresh failure must preserve client_id for reauth: %s", stillStored)
+	}
+}
+
+func TestChatGPTPKCECallbackHardeningAndExchangeDiagnostics(t *testing.T) {
+	// 1. PKCE verifier is 43 base64url chars (32 random bytes), matching OpenAI DevKit.
+	verifier, challenge, err := codexPKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(verifier) != 43 || len(challenge) != 43 {
+		t.Fatalf("PKCE lengths verifier=%d challenge=%d, want 43/43", len(verifier), len(challenge))
+	}
+	sum := sha256.Sum256([]byte(verifier))
+	if want := base64.RawURLEncoding.EncodeToString(sum[:]); challenge != want {
+		t.Fatalf("challenge = %q, want %q", challenge, want)
+	}
+
+	// 2. Callback handler ignores HEAD and wrong-state requests without consuming resultCh.
+	resultCh := make(chan chatgptLoginCallback, 1)
+	handler := chatgptCallbackHandler("good-state", resultCh)
+
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/auth/callback?code=c0&state=good-state", nil))
+	if headRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("HEAD status = %d, want 405", headRec.Code)
+	}
+
+	wrongRec := httptest.NewRecorder()
+	handler.ServeHTTP(wrongRec, httptest.NewRequest(http.MethodGet, "/auth/callback?code=c0&state=stale-state", nil))
+	if wrongRec.Code != http.StatusBadRequest {
+		t.Fatalf("wrong-state status = %d, want 400", wrongRec.Code)
+	}
+	select {
+	case unexpected := <-resultCh:
+		t.Fatalf("unrelated request consumed resultCh: %+v", unexpected)
+	default:
+	}
+
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, httptest.NewRequest(http.MethodGet, "/auth/callback?code=c1&state=good-state&client_id=oaiapp_1", nil))
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid callback status = %d, want 200", okRec.Code)
+	}
+	if okRec.Header().Get("Cache-Control") != "no-store" || okRec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing privacy/cache headers: %v", okRec.Header())
+	}
+	if !strings.Contains(okRec.Body.String(), "history.replaceState") {
+		t.Fatalf("callback page missing history.replaceState: %s", okRec.Body.String())
+	}
+	got := <-resultCh
+	if got.code != "c1" || got.clientID != "oaiapp_1" {
+		t.Fatalf("callback result = %+v", got)
+	}
+
+	// 3. exchangeChatGPTCode preserves HTTP status, x-request-id, and raw body on invalid_grant.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Request-Id", "req-debug-42")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+	}))
+	defer srv.Close()
+	overrideChatGPTEndpoints(t, srv.URL)
+	_, err = exchangeChatGPTCode(context.Background(), srv.Client(), "oaiapp_1", "code_1", "http://127.0.0.1:1455/auth/callback", verifier)
+	if err == nil || !strings.Contains(err.Error(), "req-debug-42") || !strings.Contains(err.Error(), `{"error":"invalid_grant"}`) {
+		t.Fatalf("expected raw body and request_id in error, got: %v", err)
+	}
+
+	// 4. normalizeChatGPTTokenSharingPayload converts string input into an array.
+	payload := map[string]any{"input": "hello", "max_output_tokens": 64}
+	normalizeChatGPTTokenSharingPayload(payload)
+	items, ok := payload["input"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("string input not wrapped as array: %#v", payload["input"])
+	}
+	if _, exists := payload["max_output_tokens"]; exists {
+		t.Fatalf("max_output_tokens not stripped: %#v", payload)
 	}
 }

@@ -107,8 +107,9 @@ type codexResponsesService struct {
 	// chatgptTokenSharing switches the GPT OAuth data plane to OpenAI's official
 	// Sign in with ChatGPT open-source contract (https://api.openai.com/v1):
 	// clean gbx User-Agent and session affinity headers (no Codex spoofing or
-	// Chatgpt-Account-Id), preserved max_output_tokens, zstd compression on
-	// large bodies, and local summary compaction.
+	// Chatgpt-Account-Id), SIWC preview-limitations payload normalization
+	// (array input, system->instructions/developer, unsupported fields stripped),
+	// zstd compression on large bodies, and local summary compaction.
 	chatgptTokenSharing bool
 	// flattenTools re-renders requests that use tool kinds only the OpenAI
 	// backend implements (custom tools, namespaces, client tool search) as
@@ -564,10 +565,10 @@ func (s *codexResponsesService) recordUsage(clientModel string, assembler *respo
 // as-is, letting Claude Code do its own full backoff over the relayed
 // status/body/Retry-After. The 401 refresh below is part of one attempt.
 func (s *codexResponsesService) call(ctx context.Context, body []byte, sessionID string, dumpPayload bool) (*http.Response, error) {
-	// The legacy Codex subscription backend does not accept max_output_tokens.
-	// Official Sign in with ChatGPT (/v1/responses) and generic Responses
-	// gateways (including xAI) keep the caller's limit.
-	if _, subscription := s.authorizer.(*codexOAuthAuthorizer); subscription && !s.chatgptTokenSharing {
+	// Both legacy Codex and Sign in with ChatGPT plan routes reject
+	// max_output_tokens (see OpenAI SIWC preview-limitations). Generic
+	// Responses API-key gateways (including xAI) keep the caller's limit.
+	if _, subscription := s.authorizer.(*codexOAuthAuthorizer); subscription {
 		var err error
 		body, err = sjson.DeleteBytes(body, "max_output_tokens")
 		if err != nil {
@@ -1324,6 +1325,64 @@ func normalizePassthroughImagePart(part map[string]any) {
 	}
 }
 
+// normalizeChatGPTTokenSharingPayload adapts Responses requests for OpenAI's
+// Sign in with ChatGPT plan route (https://api.openai.com/v1/responses):
+//   - ensures input is an array (string input is wrapped as a user message)
+//   - hoists leading role:"system" items to instructions and rewrites later
+//     role:"system" items to "developer"
+//   - strips fields rejected by the SIWC preview route and any nested
+//     prompt_cache_breakpoint markers
+func normalizeChatGPTTokenSharingPayload(payload map[string]any) {
+	if payload == nil {
+		return
+	}
+	if text, ok := payload["input"].(string); ok {
+		payload["input"] = []any{map[string]any{
+			"type":    "message",
+			"role":    "user",
+			"content": text,
+		}}
+	}
+	normalizePassthroughCodexOAuthPayload(payload)
+	for _, key := range []string{
+		"background",
+		"conversation",
+		"max_output_tokens",
+		"max_tool_calls",
+		"metadata",
+		"moderation",
+		"multi_agent",
+		"prompt",
+		"prompt_cache_retention",
+		"prompt_cache_options",
+		"safety_identifier",
+		"temperature",
+		"top_logprobs",
+		"top_p",
+		"truncation",
+		"user",
+	} {
+		delete(payload, key)
+	}
+	if input, ok := payload["input"]; ok {
+		stripPromptCacheBreakpoints(input)
+	}
+}
+
+func stripPromptCacheBreakpoints(value any) {
+	switch v := value.(type) {
+	case []any:
+		for _, elem := range v {
+			stripPromptCacheBreakpoints(elem)
+		}
+	case map[string]any:
+		delete(v, "prompt_cache_breakpoint")
+		for _, elem := range v {
+			stripPromptCacheBreakpoints(elem)
+		}
+	}
+}
+
 // servePassthrough forwards a Responses request to the Responses upstream. It
 // shares authorization, refresh and retry with converted requests, and reads
 // token usage off the relayed stream.
@@ -1338,7 +1397,9 @@ func (s *codexResponsesService) servePassthrough(writer http.ResponseWriter, req
 	payload["model"] = resolved
 	scope := s.reasoningScope(resolved)
 	wantsStream, _ := payload["stream"].(bool)
-	if s.isCodexOAuth() {
+	if s.chatgptTokenSharing {
+		normalizeChatGPTTokenSharingPayload(payload)
+	} else if s.isCodexOAuth() {
 		normalizePassthroughCodexOAuthPayload(payload)
 	}
 	normalizePassthroughResponsesImages(payload)
