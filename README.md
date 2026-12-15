@@ -42,7 +42,7 @@ Grok Build 1.0.45 (xai-org/grok-build@2bdd1d6a6369)
 
 ### 安装
 
-一行命令安装或升级（会校验 `SHA256SUMS`；`GBX_VERSION` 可指定版本，`GBX_INSTALL_DIR` 可指定安装目录）：
+一行命令安装或升级（会校验 `SHA256SUMS` 并自动配置 `PATH`；`GBX_VERSION` 可指定版本，`GBX_INSTALL_DIR` 可指定安装目录，`GBX_NO_MODIFY_PATH=1` 可跳过修改 shell 配置）：
 
 ```bash
 # macOS / Linux
@@ -214,7 +214,7 @@ Grok Build 1.0.45 (xai-org/grok-build@2bdd1d6a6369)
 
 ### Install
 
-One-line install or upgrade (verifies `SHA256SUMS`; set `GBX_VERSION` to pin a release, `GBX_INSTALL_DIR` to choose the directory):
+One-line install or upgrade (verifies `SHA256SUMS` and configures `PATH` automatically; set `GBX_VERSION` to pin a release, `GBX_INSTALL_DIR` to choose the directory, or `GBX_NO_MODIFY_PATH=1` to leave shell profiles untouched):
 
 ```bash
 # macOS / Linux

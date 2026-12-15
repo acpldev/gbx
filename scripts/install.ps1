@@ -5,10 +5,12 @@
 # Re-running it upgrades an existing install in place.
 #
 # Environment:
-#   GBX_VERSION      Release to install (e.g. 1.0.0-11). Default: latest.
-#   GBX_INSTALL_DIR  Install directory. Default: directory of an existing gbx.exe on
-#                    PATH, else %LOCALAPPDATA%\gbx\bin.
-#   GBX_REPO         GitHub repo. Default: acpldev/gbx.
+#   GBX_VERSION         Release to install (e.g. 1.0.0-17). Default: latest.
+#   GBX_INSTALL_DIR     Install directory. Default: directory of an existing gbx.exe on
+#                       PATH (unless npm-owned), else %LOCALAPPDATA%\gbx\bin.
+#   GBX_NO_MODIFY_PATH  Set to 1 to skip adding the install directory to your user PATH.
+#   GBX_REPO            GitHub repo. Default: acpldev/gbx.
+#   GBX_DOWNLOAD_BASE   Override release download base URL (for mirrors or testing).
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -23,7 +25,10 @@ $arch = switch ($env:PROCESSOR_ARCHITEW6432, $env:PROCESSOR_ARCHITECTURE | Where
 }
 $archive = "gbx-win32-$arch.exe.gz"
 
-if ($version) {
+if ($env:GBX_DOWNLOAD_BASE) {
+  $base = $env:GBX_DOWNLOAD_BASE.TrimEnd('/')
+  $tag = if ($version) { $version } else { 'custom' }
+} elseif ($version) {
   $tag = 'v' + $version.TrimStart('v')
   $base = "https://github.com/$repo/releases/download/$tag"
 } else {
@@ -31,22 +36,40 @@ if ($version) {
   $base = "https://github.com/$repo/releases/latest/download"
 }
 
+$npmOwned = $null
 if ($env:GBX_INSTALL_DIR) {
   $dir = $env:GBX_INSTALL_DIR
 } else {
   $existing = Get-Command gbx.exe -ErrorAction SilentlyContinue
+  if (-not $existing) {
+    $existingCmd = Get-Command gbx.cmd -ErrorAction SilentlyContinue
+    if ($existingCmd -and ($existingCmd.Source -match '[\\/]npm[\\/]' -or (Test-Path (Join-Path (Split-Path -Parent $existingCmd.Source) 'node_modules\@grokbuildx\gbx')))) {
+      $npmOwned = $existingCmd.Source
+    }
+  }
   # Never write into an npm-owned node_modules directory.
-  $dir = if ($existing -and $existing.Source -notmatch '[\\/]node_modules[\\/]') { Split-Path -Parent $existing.Source } else { Join-Path $env:LOCALAPPDATA 'gbx\bin' }
+  if ($existing -and $existing.Source -match '[\\/]node_modules[\\/]') {
+    $npmOwned = $existing.Source
+    $dir = Join-Path $env:LOCALAPPDATA 'gbx\bin'
+  } elseif ($existing) {
+    $dir = Split-Path -Parent $existing.Source
+  } else {
+    $dir = Join-Path $env:LOCALAPPDATA 'gbx\bin'
+  }
 }
+
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$dir = (Resolve-Path -LiteralPath $dir).Path.TrimEnd('\', '/')
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("gbx-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-  Write-Host "Downloading gbx ($tag, windows/$arch)..."
+  Write-Host "Installing gbx ($tag, windows/$arch)..."
+  Write-Host "Downloading $archive..."
   Invoke-WebRequest -UseBasicParsing -Uri "$base/$archive" -OutFile "$tmp\$archive"
   Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS"
 
+  Write-Host "Verifying SHA-256 checksum..."
   $want = $null
   foreach ($line in Get-Content "$tmp\SHA256SUMS") {
     $f = $line -split '\s+'
@@ -56,6 +79,7 @@ try {
   $got = (Get-FileHash -Algorithm SHA256 "$tmp\$archive").Hash.ToLower()
   if ($got -ne $want) { throw "checksum mismatch for $archive (got $got, want $want)" }
 
+  Write-Host "Installing to $dir..."
   $in = [IO.File]::OpenRead("$tmp\$archive")
   try {
     $gz = New-Object IO.Compression.GZipStream($in, [IO.Compression.CompressionMode]::Decompress)
@@ -76,12 +100,51 @@ try {
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
 }
 
-Write-Host "Installed: $target"
+$installedVersion = $null
+try {
+  $versionOut = & $target version 2>$null
+  if ($LASTEXITCODE -eq 0 -and $versionOut) {
+    $installedVersion = ($versionOut | Select-Object -First 1).ToString().Trim()
+  }
+} catch {}
+
+$normDir = $dir.TrimEnd('\', '/').ToLowerInvariant()
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($userPath -split ';') -notcontains $dir -and ($env:Path -split ';') -notcontains $dir) {
-  [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ";$dir"), 'User')
-  $env:Path += ";$dir"
-  Write-Host "Added $dir to your user PATH (open a new terminal to pick it up)."
+$userEntries = if ([string]::IsNullOrEmpty($userPath)) { @() } else { $userPath -split ';' | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\', '/').ToLowerInvariant() } }
+$procEntries = if ([string]::IsNullOrEmpty($env:Path)) { @() } else { $env:Path -split ';' | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\', '/').ToLowerInvariant() } }
+
+if ($procEntries -notcontains $normDir) {
+  if ($env:GBX_NO_MODIFY_PATH -eq '1' -or $env:GBX_NO_MODIFY_PATH -eq 'true') {
+    Write-Host ""
+    Write-Host "$dir is not on your PATH. Add it to your user PATH manually."
+  } elseif ($userEntries -contains $normDir) {
+    $env:Path = "$dir;$env:Path"
+    Write-Host ""
+    Write-Host "Note: $dir is already in your user PATH (reopen your terminal if needed)."
+  } else {
+    $newUserPath = if ([string]::IsNullOrEmpty($userPath)) { $dir } else { "$dir;" + $userPath.TrimStart(';') }
+    [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+    $env:Path = "$dir;$env:Path"
+    Write-Host ""
+    Write-Host "Added $dir to your user PATH (open a new terminal to pick it up)."
+  }
 }
+
+if ($npmOwned) {
+  Write-Host ""
+  Write-Host "Found an npm-installed gbx at $npmOwned; it was left untouched."
+  Write-Host "Remove it so it does not shadow this install:"
+  Write-Host "  npm uninstall -g @grokbuildx/gbx"
+}
+
+Write-Host ""
+Write-Host "----------------------------------------"
+if ($installedVersion) {
+  Write-Host "Success! $installedVersion is ready to use."
+} else {
+  Write-Host "Success! gbx is ready to use."
+}
+Write-Host "Installed: $target"
+Write-Host "----------------------------------------"
 Write-Host "Windows builds do not bundle the Grok runtime: install Grok Build, or set GBX_GROK_BIN."
 Write-Host "Run 'gbx --help' to get started."
