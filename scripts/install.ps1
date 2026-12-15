@@ -6,14 +6,69 @@
 #
 # Environment:
 #   GBX_VERSION         Release to install (e.g. 1.0.0-17). Default: latest.
-#   GBX_INSTALL_DIR     Install directory. Default: directory of an existing gbx.exe on
-#                       PATH (unless npm-owned), else %LOCALAPPDATA%\gbx\bin.
+#   GBX_INSTALL_DIR     Install directory. Default: %LOCALAPPDATA%\gbx\bin.
 #   GBX_NO_MODIFY_PATH  Set to 1 to skip adding the install directory to your user PATH.
 #   GBX_REPO            GitHub repo. Default: acpldev/gbx.
 #   GBX_DOWNLOAD_BASE   Override release download base URL (for mirrors or testing).
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+function Format-DownloadProgress([long]$Done, [long]$Total) {
+  $mb = 1048576.0
+  $kb = 1024.0
+  if ($Total -gt 0) {
+    if ($Done -gt $Total) { $Done = $Total }
+    $pct = [int][Math]::Floor(($Done * 100.0) / $Total)
+    if ($Total -ge $mb) {
+      return ('{0:F1} of {1:F1} MB ({2}%)' -f ($Done / $mb), ($Total / $mb), $pct)
+    }
+    return ('{0:F0} of {1:F0} KB ({2}%)' -f ($Done / $kb), ($Total / $kb), $pct)
+  }
+  if ($Done -ge $mb) { return ('{0:F1} MB' -f ($Done / $mb)) }
+  return ('{0:F0} KB' -f ($Done / $kb))
+}
+
+function Invoke-DownloadWithProgress([string]$Uri, [string]$OutFile, [string]$Label) {
+  $req = [Net.HttpWebRequest]::Create($Uri)
+  $req.AllowAutoRedirect = $true
+  $req.UserAgent = 'gbx-installer'
+  $resp = $req.GetResponse()
+  try {
+    $total = $resp.ContentLength
+    $inStream = $resp.GetResponseStream()
+    $outStream = [IO.File]::Create($OutFile)
+    try {
+      $buf = New-Object byte[] 65536
+      [long]$done = 0
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      $lastDraw = -1000
+      $interactive = $false
+      try { $interactive = -not [Console]::IsOutputRedirected } catch {}
+      while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+        $outStream.Write($buf, 0, $read)
+        $done += $read
+        if ($interactive -and ($sw.ElapsedMilliseconds - $lastDraw) -ge 150) {
+          $lastDraw = $sw.ElapsedMilliseconds
+          $prog = Format-DownloadProgress $done $total
+          Write-Host -NoNewline ("`rDownloading $Label...  $prog   ")
+        }
+      }
+      $finalTotal = if ($total -gt 0) { $total } else { $done }
+      $finalProg = Format-DownloadProgress $done $finalTotal
+      if ($interactive) {
+        Write-Host ("`rDownloading $Label...  $finalProg   ")
+      } else {
+        Write-Host ("Downloading $Label...  $finalProg")
+      }
+    } finally {
+      $outStream.Dispose()
+      $inStream.Dispose()
+    }
+  } finally {
+    $resp.Close()
+  }
+}
 
 $repo = if ($env:GBX_REPO) { $env:GBX_REPO } else { 'acpldev/gbx' }
 $version = $env:GBX_VERSION
@@ -36,26 +91,12 @@ if ($env:GBX_DOWNLOAD_BASE) {
   $base = "https://github.com/$repo/releases/latest/download"
 }
 
-$npmOwned = $null
+# Always install to a predictable user-owned directory (%LOCALAPPDATA%\gbx\bin
+# unless GBX_INSTALL_DIR is explicitly set) rather than hijacking Go/npm paths.
 if ($env:GBX_INSTALL_DIR) {
   $dir = $env:GBX_INSTALL_DIR
 } else {
-  $existing = Get-Command gbx.exe -ErrorAction SilentlyContinue
-  if (-not $existing) {
-    $existingCmd = Get-Command gbx.cmd -ErrorAction SilentlyContinue
-    if ($existingCmd -and ($existingCmd.Source -match '[\\/]npm[\\/]' -or (Test-Path (Join-Path (Split-Path -Parent $existingCmd.Source) 'node_modules\@grokbuildx\gbx')))) {
-      $npmOwned = $existingCmd.Source
-    }
-  }
-  # Never write into an npm-owned node_modules directory.
-  if ($existing -and $existing.Source -match '[\\/]node_modules[\\/]') {
-    $npmOwned = $existing.Source
-    $dir = Join-Path $env:LOCALAPPDATA 'gbx\bin'
-  } elseif ($existing) {
-    $dir = Split-Path -Parent $existing.Source
-  } else {
-    $dir = Join-Path $env:LOCALAPPDATA 'gbx\bin'
-  }
+  $dir = Join-Path $env:LOCALAPPDATA 'gbx\bin'
 }
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -65,8 +106,7 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("gbx-" + [Guid]::NewGuid().ToString
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
   Write-Host "Installing gbx ($tag, windows/$arch)..."
-  Write-Host "Downloading $archive..."
-  Invoke-WebRequest -UseBasicParsing -Uri "$base/$archive" -OutFile "$tmp\$archive"
+  Invoke-DownloadWithProgress "$base/$archive" "$tmp\$archive" $archive
   Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS"
 
   Write-Host "Verifying SHA-256 checksum..."
@@ -130,11 +170,26 @@ if ($procEntries -notcontains $normDir) {
   }
 }
 
-if ($npmOwned) {
-  Write-Host ""
-  Write-Host "Found an npm-installed gbx at $npmOwned; it was left untouched."
-  Write-Host "Remove it so it does not shadow this install:"
-  Write-Host "  npm uninstall -g @grokbuildx/gbx"
+$normTarget = $target.ToLowerInvariant()
+$seen = @{}
+foreach ($cmd in @(Get-Command gbx -All -ErrorAction SilentlyContinue)) {
+  if (-not $cmd.Source) { continue }
+  $src = $cmd.Source
+  $key = $src.ToLowerInvariant()
+  if ($key -eq $normTarget -or $seen.ContainsKey($key)) { continue }
+  $seen[$key] = $true
+  $isNpm = ($src -match '[\\/]node_modules[\\/]') -or ($src -match '[\\/]npm[\\/].*gbx(\.cmd|\.ps1)?$')
+  if ($isNpm) {
+    Write-Host ""
+    Write-Host "Found an npm-installed gbx at $src; it was left untouched."
+    Write-Host "Remove it so it does not shadow this install:"
+    Write-Host "  npm uninstall -g @grokbuildx/gbx"
+  } else {
+    Write-Host ""
+    Write-Host "Found another gbx at $src."
+    Write-Host "Remove the old copy so your shell uses $target:"
+    Write-Host "  Remove-Item -Force `"$src`""
+  }
 }
 
 Write-Host ""

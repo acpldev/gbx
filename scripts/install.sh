@@ -7,8 +7,7 @@
 #
 # Environment:
 #   GBX_VERSION         Release to install (e.g. 1.0.0-17 or v1.0.0-17). Default: latest.
-#   GBX_INSTALL_DIR     Where to put the binary. Default: the directory of an existing
-#                       `gbx` on PATH (unless npm-owned), /usr/local/bin when run as root,
+#   GBX_INSTALL_DIR     Where to put the binary. Default: /usr/local/bin when run as root,
 #                       else ~/.local/bin.
 #   GBX_NO_MODIFY_PATH  Set to 1 to skip automatically adding the install directory to
 #                       your shell profile when it is not on PATH.
@@ -26,16 +25,128 @@ command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 \
   || die "curl or wget is required to install or upgrade gbx"
 command -v gzip >/dev/null 2>&1 || die "gzip is required to unpack gbx"
 
-fetch() { # fetch <url> <dest> [show_progress]
-  local url="$1" dest="$2" show_progress="${3:-0}"
+fetch_quiet() { # fetch_quiet <url> <dest>
   if command -v curl >/dev/null 2>&1; then
-    if [ "$show_progress" = "1" ] && [ -t 2 ]; then
-      curl -fSL --progress-bar --retry 3 --connect-timeout 15 -o "$dest" "$url"
+    curl -fsSL --retry 3 --connect-timeout 15 -o "$2" "$1"
+  else
+    wget -q -O "$2" "$1"
+  fi
+}
+
+file_size_bytes() {
+  if [ ! -f "$1" ]; then
+    printf '0\n'
+    return 0
+  fi
+  if stat -c %s "$1" 2>/dev/null; then
+    return 0
+  fi
+  if stat -f %z "$1" 2>/dev/null; then
+    return 0
+  fi
+  wc -c < "$1" 2>/dev/null | tr -d '[:space:]' || printf '0\n'
+}
+
+content_length_from_headers() {
+  [ -f "$1" ] || return 0
+  awk '
+    { sub(/\r$/, "") }
+    /^HTTP\// { status = $2 + 0; len = 0; next }
+    tolower($1) == "content-length:" && status >= 200 && status < 300 {
+      v = $2 + 0
+      if (v > 0) len = v
+    }
+    END { if (len > 0) print len }
+  ' "$1" 2>/dev/null || true
+}
+
+format_progress() { # format_progress <done_bytes> <total_bytes>
+  awk -v d="${1:-0}" -v t="${2:-0}" 'BEGIN {
+    mb = 1048576
+    kb = 1024
+    if (t > 0) {
+      if (d > t) d = t
+      pct = int((d * 100) / t)
+      if (t >= mb) {
+        printf "%.1f of %.1f MB (%d%%)", d / mb, t / mb, pct
+      } else {
+        printf "%.0f of %.0f KB (%d%%)", d / kb, t / kb, pct
+      }
+    } else if (d > 0) {
+      if (d >= mb) {
+        printf "%.1f MB", d / mb
+      } else {
+        printf "%.0f KB", d / kb
+      }
+    }
+  }'
+}
+
+fetch_archive() { # fetch_archive <url> <dest> <label>
+  local url="$1" dest="$2" label="$3"
+  local hdr="$tmp/download.headers"
+  local err="$tmp/download.stderr"
+  rm -f "$hdr" "$err" "$dest"
+
+  if [ -t 1 ]; then
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL -D "$hdr" --retry 3 --connect-timeout 15 -o "$dest" "$url" 2>"$err" &
     else
-      curl -fsSL --retry 3 --connect-timeout 15 -o "$dest" "$url"
+      wget -q -O "$dest" "$url" 2>"$err" &
+    fi
+    dl_pid=$!
+
+    local total=0 done_bytes=0 progress=""
+    printf 'Downloading %s...' "$label"
+    while kill -0 "$dl_pid" 2>/dev/null; do
+      if [ "$total" = "0" ]; then
+        total="$(content_length_from_headers "$hdr")"
+        [ -n "$total" ] || total=0
+      fi
+      done_bytes="$(file_size_bytes "$dest")"
+      progress="$(format_progress "$done_bytes" "$total")"
+      if [ -n "$progress" ]; then
+        printf '\r\033[KDownloading %s...  %s' "$label" "$progress"
+      fi
+      sleep 0.15 2>/dev/null || sleep 1
+    done
+
+    local rc=0
+    wait "$dl_pid" || rc=$?
+    dl_pid=""
+    if [ "$rc" -ne 0 ]; then
+      printf '\n'
+      if [ -s "$err" ]; then
+        cat "$err" >&2
+      fi
+      return "$rc"
+    fi
+
+    done_bytes="$(file_size_bytes "$dest")"
+    total="$(content_length_from_headers "$hdr")"
+    [ -n "$total" ] || total="$done_bytes"
+    progress="$(format_progress "$done_bytes" "$total")"
+    if [ -n "$progress" ]; then
+      printf '\r\033[KDownloading %s...  %s\n' "$label" "$progress"
+    else
+      printf '\n'
     fi
   else
-    wget -q -O "$dest" "$url"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL -D "$hdr" --retry 3 --connect-timeout 15 -o "$dest" "$url" || return $?
+    else
+      wget -q -O "$dest" "$url" || return $?
+    fi
+    local done_bytes total progress
+    done_bytes="$(file_size_bytes "$dest")"
+    total="$(content_length_from_headers "$hdr")"
+    [ -n "$total" ] || total="$done_bytes"
+    progress="$(format_progress "$done_bytes" "$total")"
+    if [ -n "$progress" ]; then
+      say "Downloading ${label}...  ${progress}"
+    else
+      say "Downloading ${label}..."
+    fi
   fi
 }
 
@@ -57,6 +168,23 @@ strip_trailing_slashes() {
     p="${p%/}"
   done
   printf '%s\n' "$p"
+}
+
+canonical_path() {
+  local p="$1"
+  local resolved=""
+  if resolved="$(readlink -f "$p" 2>/dev/null)" && [ -n "$resolved" ]; then
+    printf '%s\n' "$resolved"
+    return 0
+  fi
+  local dir_part base_part dir_abs
+  dir_part="$(dirname "$p")"
+  base_part="$(basename "$p")"
+  if dir_abs="$(cd "$dir_part" 2>/dev/null && pwd -P)"; then
+    printf '%s/%s\n' "${dir_abs%/}" "$base_part"
+  else
+    printf '%s\n' "$p"
+  fi
 }
 
 path_contains() {
@@ -178,6 +306,44 @@ configure_path() {
   fi
 }
 
+warn_other_installs() {
+  local installed="$1"
+  local installed_canon
+  installed_canon="$(canonical_path "$installed")"
+  local seen=":"
+  local candidate="" cand_canon="" link_target=""
+
+  # Surface any older gbx copies elsewhere on PATH (e.g. from `go install`,
+  # `npm install -g`, or an older `/usr/local/bin` install) with removal steps.
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    cand_canon="$(canonical_path "$candidate")"
+    if [ "$cand_canon" = "$installed_canon" ] || [ "$candidate" = "$installed" ]; then
+      continue
+    fi
+    case "$seen" in
+      *":$cand_canon:"*) continue ;;
+    esac
+    seen="${seen}${cand_canon}:"
+
+    link_target="$(readlink "$candidate" 2>/dev/null || true)"
+    case "${cand_canon}:${link_target}" in
+      */node_modules/*)
+        say ""
+        say "Found an npm-installed gbx at $candidate; it was left untouched."
+        say "Remove it so it does not shadow this install:"
+        say "  npm uninstall -g @grokbuildx/gbx"
+        ;;
+      *)
+        say ""
+        say "Found another gbx at $candidate."
+        say "Remove the old copy so your shell uses $installed:"
+        say "  rm -f \"$candidate\""
+        ;;
+    esac
+  done < <(type -aP gbx 2>/dev/null || true)
+}
+
 raw_os="$(uname -s)"
 case "$raw_os" in
   Darwin) os=darwin ;;
@@ -209,36 +375,16 @@ else
   base="https://github.com/${REPO}/releases/latest/download"
 fi
 
-# Pick the install directory:
-#   1. GBX_INSTALL_DIR if set;
-#   2. the directory of a gbx already on PATH (so re-running upgrades it in
-#      place), unless that copy is owned by a package manager (npm);
-#   3. /usr/local/bin when run as root and writable, else ~/.local/bin.
-npm_owned=""
-dir=""
+# Always install into a predictable user-owned directory (~/.local/bin by
+# default, or /usr/local/bin when run as root) rather than hijacking a Go SDK
+# GOPATH/bin, npm, or package-manager directory found on PATH.
 if [ -n "${GBX_INSTALL_DIR:-}" ]; then
   dir="$GBX_INSTALL_DIR"
-elif existing="$(command -v gbx 2>/dev/null || true)" && [ -n "$existing" ]; then
-  resolved="$(readlink -f "$existing" 2>/dev/null || true)"
-  link_target="$(readlink "$existing" 2>/dev/null || true)"
-  case "${resolved:-$link_target}" in
-    */node_modules/*) npm_owned="${resolved:-$existing}" ;;
-    *)
-      if [ -n "$resolved" ]; then
-        dir="$(dirname "$resolved")"
-      else
-        dir="$(dirname "$existing")"
-      fi
-      ;;
-  esac
-fi
-if [ -z "$dir" ]; then
-  if [ "$(id -u)" = "0" ] && [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
-    dir="/usr/local/bin"
-  else
-    [ -n "${HOME:-}" ] || die "HOME is not set; set GBX_INSTALL_DIR explicitly"
-    dir="$HOME/.local/bin"
-  fi
+elif [ "$(id -u)" = "0" ] && [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+  dir="/usr/local/bin"
+else
+  [ -n "${HOME:-}" ] || die "HOME is not set; set GBX_INSTALL_DIR explicitly"
+  dir="$HOME/.local/bin"
 fi
 
 mkdir -p "$dir" 2>/dev/null || die "cannot create $dir; set GBX_INSTALL_DIR to a writable directory"
@@ -247,7 +393,12 @@ dir="$(cd "$dir" && pwd)"
 
 tmp="$(mktemp -d)"
 stage=""
+dl_pid=""
 cleanup() {
+  if [ -n "$dl_pid" ]; then
+    kill "$dl_pid" 2>/dev/null || true
+    wait "$dl_pid" 2>/dev/null || true
+  fi
   rm -rf "$tmp"
   if [ -n "$stage" ]; then
     rm -f "$stage"
@@ -256,9 +407,8 @@ cleanup() {
 trap cleanup EXIT
 
 say "Installing gbx (${tag}, ${os}/${arch})..."
-say "Downloading ${archive}..."
-fetch "${base}/${archive}" "$tmp/$archive" 1 || die "download failed: ${base}/${archive}"
-fetch "${base}/SHA256SUMS" "$tmp/SHA256SUMS" 0 || die "download failed: ${base}/SHA256SUMS"
+fetch_archive "${base}/${archive}" "$tmp/$archive" "$archive" || die "download failed: ${base}/${archive}"
+fetch_quiet "${base}/SHA256SUMS" "$tmp/SHA256SUMS" || die "download failed: ${base}/SHA256SUMS"
 
 say "Verifying SHA-256 checksum..."
 want="$(awk -v f="$archive" '{n=$2; sub(/^\*/, "", n)} n==f {print tolower($1)}' "$tmp/SHA256SUMS")"
@@ -283,19 +433,7 @@ if version_out="$("$dir/gbx" version 2>/dev/null)"; then
 fi
 
 configure_path "$dir"
-
-if [ -n "$npm_owned" ]; then
-  say ""
-  say "Found an npm-installed gbx at $npm_owned; it was left untouched."
-  say "Remove it so it does not shadow this install:"
-  say "  npm uninstall -g @grokbuildx/gbx"
-elif other="$(command -v gbx 2>/dev/null || true)" && [ -n "$other" ]; then
-  other_dir="$(cd "$(dirname "$other")" 2>/dev/null && pwd || dirname "$other")"
-  if [ "$other_dir" != "$dir" ]; then
-    say ""
-    say "Note: another gbx exists at $other; ensure $dir appears earlier on PATH."
-  fi
-fi
+warn_other_installs "$dir/gbx"
 
 say ""
 say "----------------------------------------"
