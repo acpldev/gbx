@@ -29,7 +29,7 @@ Available step tools and their args_json fields:
 • ui_list_windows: {"app":"Safari","include_offscreen":false}
 • ui_inspect: {"scope":"window|menubar|dock","window_id":123,"app":"Safari","query":"Save","interactive_only":false,"max_depth":14}
 • ui_screenshot: {"window_id":123,"app":"Safari","annotate":false,"max_dim":1280,"format":"png"}
-• ui_act: {"action":"press|set_value|move_window|resize_window|minimize_window|unminimize_window|close_window|open_app|quit_app|click|double_click|right_click|drag|scroll|type|hotkey|menu|focus|activate|wait","ref":"e1","window_id":123,"x":100,"y":200,"width":900,"height":700,"coord_space":"window|image|screen","text":"...","keys":["cmd","l"],"inspect_after":false,"screenshot_after":false}
+• ui_act: {"action":"press|set_value|move_window|resize_window|minimize_window|unminimize_window|close_window|open_app|quit_app|click|double_click|right_click|drag|scroll|type|hotkey|menu|focus|activate|wait","ref":"e1","window_id":123,"x":100,"y":200,"width":900,"height":700,"coord_space":"window|image|screen","text":"...","keys":["cmd","l"],"background":true,"activate":false,"restore_focus":true,"inspect_after":false,"screenshot_after":false}
 • mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
 • mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false}
 • mobile_screenshot: {"device_id":"...","platform":"android|ios","annotate":false,"max_dim":1280,"format":"png"}
@@ -57,7 +57,7 @@ Available step tools and their args_json fields (all tools accept optional "work
 • ui_list_windows: {"app":"Safari","include_offscreen":false}
 • ui_inspect: {"scope":"window|menubar|dock","window_id":123,"app":"Safari","query":"Save","interactive_only":false,"max_depth":14}
 • ui_screenshot: {"window_id":123,"app":"Safari","annotate":false,"max_dim":1280,"format":"png"}
-• ui_act: {"action":"press|set_value|move_window|resize_window|minimize_window|unminimize_window|close_window|open_app|quit_app|click|double_click|right_click|drag|scroll|type|hotkey|menu|focus|activate|wait","ref":"e1","window_id":123,"x":100,"y":200,"width":900,"height":700,"coord_space":"window|image|screen","text":"...","keys":["cmd","l"],"inspect_after":false,"screenshot_after":false}
+• ui_act: {"action":"press|set_value|move_window|resize_window|minimize_window|unminimize_window|close_window|open_app|quit_app|click|double_click|right_click|drag|scroll|type|hotkey|menu|focus|activate|wait","ref":"e1","window_id":123,"x":100,"y":200,"width":900,"height":700,"coord_space":"window|image|screen","text":"...","keys":["cmd","l"],"background":true,"activate":false,"restore_focus":true,"inspect_after":false,"screenshot_after":false}
 • mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
 • mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false}
 • mobile_screenshot: {"device_id":"...","platform":"android|ios","annotate":false,"max_dim":1280,"format":"png"}

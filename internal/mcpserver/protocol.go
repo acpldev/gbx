@@ -46,6 +46,8 @@ type Config struct {
 	ComputerUseOnly      bool
 	ComputerUseOnlySet   bool
 	ComputerUseDisabled  bool
+	BackgroundOnly       bool
+	BackgroundOnlySet    bool
 	AllowedApps          []string
 	AllowedAppsSet       bool
 	CUABackend           CUABackend
@@ -95,9 +97,10 @@ type Server struct {
 	richToolMap   map[string]richToolHandler
 	readOnlyTools map[string]bool
 
-	cua         CUABackend
-	mobile      MobileBackend
-	allowedApps []string
+	cua            CUABackend
+	mobile         MobileBackend
+	allowedApps    []string
+	backgroundOnly bool
 
 	refGuardMu       sync.Mutex
 	latestRefAllowed map[string]bool // non-nil after dock/menubar/window inspect to block disallowed refs in Go
@@ -240,6 +243,9 @@ func New(cfg Config) (*Server, error) {
 			if !cfg.ComputerUseOnlySet && !cfg.ComputerUseOnly && !(cfg.EnableComputerUseSet && !cfg.EnableComputerUse) && persisted.ComputerUseOnly {
 				cfg.ComputerUseOnly = true
 			}
+			if !cfg.BackgroundOnlySet && !cfg.BackgroundOnly && persisted.BackgroundOnly {
+				cfg.BackgroundOnly = true
+			}
 			if !cfg.AllowedAppsSet && len(cfg.AllowedApps) == 0 && len(persisted.AllowedApps) > 0 {
 				cfg.AllowedApps = append([]string(nil), persisted.AllowedApps...)
 			}
@@ -270,6 +276,7 @@ func New(cfg Config) (*Server, error) {
 		toolMap:           make(map[string]toolHandler),
 		richToolMap:       make(map[string]richToolHandler),
 		allowedApps:       cleanAllowedApps(cfg.AllowedApps),
+		backgroundOnly:    cfg.BackgroundOnly,
 	}
 	if cfg.EnableComputerUse {
 		if cfg.CUABackend != nil {
@@ -280,7 +287,9 @@ func New(cfg Config) (*Server, error) {
 		if cfg.MobileBackend != nil {
 			s.mobile = cfg.MobileBackend
 		} else {
-			s.mobile = newDefaultMobileBackend(s.cua, s.isAppAllowed)
+			mob := newDefaultMobileBackend(s.cua, s.isAppAllowed)
+			mob.backgroundOnly = s.backgroundOnly
+			s.mobile = mob
 		}
 	}
 	s.batchOnly.Store(cfg.BatchOnly)
@@ -306,8 +315,8 @@ func (s *Server) logf(format string, args ...any) {
 // Serve runs the stdio JSON-RPC loop until in reaches EOF or ctx is cancelled.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	s.out = out
-	s.logf("ready (version=%s workspaces=%d batch_only=%v no_file_tools=%v computer_use=%v computer_use_only=%v lock=%v no_exec=%v)",
-		s.cfg.Version, len(s.workspaces.List()), s.batchOnly.Load(), s.noFileTools.Load(), s.cfg.EnableComputerUse, s.cfg.ComputerUseOnly, s.cfg.LockWorkspaces, s.cfg.DisableExec)
+	s.logf("ready (version=%s workspaces=%d batch_only=%v no_file_tools=%v computer_use=%v computer_use_only=%v background_only=%v lock=%v no_exec=%v)",
+		s.cfg.Version, len(s.workspaces.List()), s.batchOnly.Load(), s.noFileTools.Load(), s.cfg.EnableComputerUse, s.cfg.ComputerUseOnly, s.backgroundOnly, s.cfg.LockWorkspaces, s.cfg.DisableExec)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer s.cancelAllInFlight()
@@ -744,14 +753,20 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 			if s.cfg.ComputerUseDisabled {
 				instructions = "GBX computer-use server is disabled for this session (GBX_NO_COMPUTER_USE)."
 			} else {
-				instructions = "GBX computer-use server (macOS desktop + Android/iOS mobile). For macOS desktop: start with 'ui_list_windows' and 'ui_inspect' (Accessibility handles e1/e2...) before 'ui_screenshot' + 'ui_act' (prefer AX press/set_value/menu to avoid focus stealing). For Android/iOS devices & simulators: start with 'mobile_list_devices', then 'mobile_inspect' / 'mobile_screenshot' / 'mobile_act'. Group multi-step reads with 'read_batch' and actions with 'run_batch'."
+				instructions = "GBX computer-use server (macOS desktop + Android/iOS mobile). For macOS desktop: start with 'ui_list_windows' and 'ui_inspect' (Accessibility handles e1/e2...) before 'ui_screenshot' + 'ui_act'. 'ui_act' is background-first by default (never steals focus or moves the physical cursor; prefers AX press/set_value/menu/hit-test and PID-targeted events; pass activate=true only if an app ignores background input, and previous focus is restored automatically). For Android/iOS devices & simulators: start with 'mobile_list_devices', then 'mobile_inspect' / 'mobile_screenshot' / 'mobile_act'. Group multi-step reads with 'read_batch' and actions with 'run_batch'."
+				if s.backgroundOnly {
+					instructions += " Strict --background-only mode is active: foreground activation, physical cursor drag/move, and global clipboard paste are disabled to avoid interrupting the user."
+				}
 			}
 		} else {
 			if s.noFileTools.Load() {
 				instructions = "GBX local coding server (file write tools disabled). Edit and create files with your host's native file tools. Use GBX 'read_batch' for multi-step read-only inspection (workspace_list, list_dir, search_code, read_file, git_status, git_diff, git_log) and 'run_batch' to group host toolchain commands, Git commits, and worktree operations (run_command, git_commit, worktree_create/merge/remove) into ONE call. Pass each step's arguments as a JSON string in 'args_json'."
 			}
 			if s.cfg.EnableComputerUse {
-				instructions += " Desktop & mobile computer use is enabled: use 'ui_list_windows'/'ui_inspect'/'ui_screenshot'/'ui_act' for macOS apps (prefer AX handles e1/e2...) and 'mobile_list_devices'/'mobile_inspect'/'mobile_screenshot'/'mobile_act' for Android (adb) and iOS (simctl/devicectl/WDA/Simulator)."
+				instructions += " Desktop & mobile computer use is enabled: use 'ui_list_windows'/'ui_inspect'/'ui_screenshot'/'ui_act' for macOS apps (background-first by default without stealing focus; prefer AX handles e1/e2...) and 'mobile_list_devices'/'mobile_inspect'/'mobile_screenshot'/'mobile_act' for Android (adb) and iOS (simctl/devicectl/WDA/Simulator)."
+				if s.backgroundOnly {
+					instructions += " Strict --background-only mode is active: foreground activation and physical mouse/clipboard actions are disabled."
+				}
 			}
 		}
 		s.sendResult(id, map[string]any{

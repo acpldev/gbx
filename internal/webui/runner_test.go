@@ -1051,6 +1051,24 @@ func TestComputerUseMCPServerInjection(t *testing.T) {
 		t.Fatalf("unexpected stdio MCP server spec: %+v", stdio)
 	}
 
+	bgSrv, err := New(Config{
+		Workspace:                 ws,
+		StoreRoot:                 t.TempDir(),
+		SelfBinary:                "/opt/bin/gbx",
+		ComputerUse:               true,
+		ComputerUseBackgroundOnly: true,
+		AllowedApps:               []string{"Calculator"},
+	})
+	if err != nil {
+		t.Fatalf("New(background_only): %v", err)
+	}
+	t.Cleanup(func() { _ = bgSrv.Close(context.Background()) })
+	bgInjected := bgSrv.sessionMCPServers()
+	wantBGArgs := []string{"mcp-server", "--computer-use-only", "--lock-workspaces", "--background-only", "--allow-app", "Calculator"}
+	if len(bgInjected) != 1 || bgInjected[0].Stdio == nil || strings.Join(bgInjected[0].Stdio.Args, "\x00") != strings.Join(wantBGArgs, "\x00") {
+		t.Fatalf("unexpected background-only stdio MCP server spec: %+v", bgInjected)
+	}
+
 	// Verify ACP wire round-trip on both NewSession and LoadSession, plus nested _x.ai/mcp/list parsing.
 	store := newTestStore(t)
 	session, err := store.Create(Meta{Title: "cua", Workspace: ws})

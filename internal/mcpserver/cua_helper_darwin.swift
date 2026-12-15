@@ -546,6 +546,16 @@ final class CUAHelper {
         return nil
     }
 
+    private func axInt(_ el: AXUIElement, _ attr: String) -> Int? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success, let val = raw else {
+            return nil
+        }
+        if let i = val as? Int { return i }
+        if let n = val as? NSNumber { return n.intValue }
+        return nil
+    }
+
     private func axPoint(_ el: AXUIElement, _ attr: String) -> CGPoint? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success, let val = raw else {
@@ -1644,6 +1654,20 @@ final class CUAHelper {
         return nil
     }
 
+    private func currentFrontmostPID() -> pid_t? {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    private func restoreFrontmostApp(previousPID: pid_t?, activatedPID: pid_t?) -> Bool {
+        guard let prev = previousPID, prev > 0 else { return false }
+        if let act = activatedPID, act == prev { return false }
+        if let app = NSRunningApplication(processIdentifier: prev), !app.isTerminated {
+            usleep(40_000)
+            return app.activate(options: [])
+        }
+        return false
+    }
+
     private func activateApp(pid: pid_t, axWin: AXUIElement? = nil) {
         if let app = NSRunningApplication(processIdentifier: pid) {
             app.activate(options: [])
@@ -1653,6 +1677,110 @@ final class CUAHelper {
             _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
             usleep(60_000)
         }
+    }
+
+    private func performPrimaryAXAction(_ el: AXUIElement) -> (Bool, String, AXError) {
+        let primaryErr = AXUIElementPerformAction(el, kAXPressAction as CFString)
+        if primaryErr == .success {
+            return (true, "ax_press", primaryErr)
+        }
+        let supported = axActions(el)
+        for alt in ["AXConfirm", "AXPick"] where supported.contains(alt) {
+            let altErr = AXUIElementPerformAction(el, alt as CFString)
+            if altErr == .success {
+                return (true, alt == "AXConfirm" ? "ax_confirm" : "ax_pick", altErr)
+            }
+        }
+        return (false, "", primaryErr)
+    }
+
+    private func tryBackgroundAXPressAtPoint(pid: pid_t, pt: CGPoint) -> String? {
+        let appEl = AXUIElementCreateApplication(pid)
+        unlockWebAccessibility(appElement: appEl, pid: pid)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appEl, Float(pt.x), Float(pt.y), &hit) == .success,
+              var current = hit
+        else {
+            return nil
+        }
+        let skipRoles: Set<String> = ["AXWindow", "AXApplication", "AXScrollArea", "AXWebArea"]
+        for _ in 0..<5 {
+            let role = axString(current, kAXRoleAttribute) ?? ""
+            if !skipRoles.contains(role) && (axBool(current, kAXEnabledAttribute) ?? true) {
+                let actions = axActions(current)
+                for candidateAction in ["AXPress", "AXConfirm", "AXPick"] where actions.contains(candidateAction) {
+                    if AXUIElementPerformAction(current, candidateAction as CFString) == .success {
+                        return candidateAction
+                    }
+                }
+            }
+            var rawParent: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &rawParent) == .success,
+                  let parent = asAXElement(rawParent)
+            else {
+                break
+            }
+            current = parent
+        }
+        return nil
+    }
+
+    private func tryTriggerMenuShortcut(pid: pid_t, key: String, keyCode: CGKeyCode, flags: CGEventFlags) -> String? {
+        // Only resolve shortcuts carrying at least one modifier so plain keys never invoke menu items.
+        let hasShortcutMod = flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate)
+        guard hasShortcutMod else { return nil }
+
+        // Apple AXMenuItemCmdModifiers bitmask: Shift=1, Option=2, Control=4, NoCommand=8 (0 means Command only).
+        var expectedMod = 0
+        if flags.contains(.maskShift) { expectedMod |= 1 }
+        if flags.contains(.maskAlternate) { expectedMod |= 2 }
+        if flags.contains(.maskControl) { expectedMod |= 4 }
+        if !flags.contains(.maskCommand) { expectedMod |= 8 }
+
+        let targetKey = key.lowercased()
+        let appEl = AXUIElementCreateApplication(pid)
+        var rawBar: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &rawBar) == .success,
+              let barEl = asAXElement(rawBar)
+        else {
+            return nil
+        }
+
+        var queue: [(AXUIElement, Int)] = []
+        for topItem in axChildren(barEl, role: "AXMenuBar") {
+            if axString(topItem, kAXTitleAttribute) == "Apple" {
+                continue
+            }
+            queue.append((topItem, 0))
+        }
+        var idx = 0
+        var visited = 0
+        while idx < queue.count && visited < 400 {
+            let (el, depth) = queue[idx]
+            idx += 1
+            visited += 1
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            if role == "AXMenuItem" && (axBool(el, kAXEnabledAttribute) ?? true) {
+                let cmdChar = axString(el, "AXMenuItemCmdChar")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cmdVK = axInt(el, "AXMenuItemCmdVirtualKey")
+                if cmdChar != nil || cmdVK != nil {
+                    let modMask = axInt(el, "AXMenuItemCmdModifiers") ?? 0
+                    let hasCmdChar = (cmdChar != nil && !cmdChar!.isEmpty)
+                    let charMatch = hasCmdChar && cmdChar!.lowercased() == targetKey
+                    let vkMatch = !hasCmdChar && (cmdVK != nil && cmdVK! > 0 && cmdVK! == Int(keyCode))
+                    if modMask == expectedMod && (charMatch || vkMatch) {
+                        if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
+                            return truncateText(axString(el, kAXTitleAttribute)) ?? targetKey
+                        }
+                    }
+                }
+            }
+            if depth >= 4 { continue }
+            for child in axChildren(el, role: role) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return nil
     }
 
     private func resolveScreenPoint(params: [String: Any], background: Bool = false) throws -> (CGPoint, pid_t?) {
@@ -1729,7 +1857,7 @@ final class CUAHelper {
     }
 
     private func postMouseClick(at pt: CGPoint, button: CGMouseButton, clickCount: Int64, flags: CGEventFlags, pid: pid_t?, background: Bool, restoreCursor: Bool, holdMs: Int = 30) {
-        let prevLoc = CGEvent(source: nil)?.location
+        let prevLoc = background ? nil : CGEvent(source: nil)?.location
         let downType: CGEventType
         let upType: CGEventType
         switch button {
@@ -1776,29 +1904,37 @@ final class CUAHelper {
     }
 
     private func postUnicodeText(_ text: String, pid: pid_t?, background: Bool) {
-        let utf16 = Array(text.utf16)
-        var i = 0
-        while i < utf16.count {
-            var end = min(i + 16, utf16.count)
-            // Do not split a UTF-16 surrogate pair across events.
-            if end < utf16.count && utf16[end - 1] >= 0xD800 && utf16[end - 1] <= 0xDBFF {
-                end -= 1
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        for (lineIdx, line) in lines.enumerated() {
+            let utf16 = Array(line.utf16)
+            var i = 0
+            while i < utf16.count {
+                var end = min(i + 16, utf16.count)
+                // Do not split a UTF-16 surrogate pair across events.
+                if end < utf16.count && utf16[end - 1] >= 0xD800 && utf16[end - 1] <= 0xDBFF {
+                    end -= 1
+                }
+                if end <= i { end = min(i + 2, utf16.count) }
+                var chunk = Array(utf16[i..<end])
+                let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+                let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+                down?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                if background, let pid, pid > 0 {
+                    down?.postToPid(pid)
+                    up?.postToPid(pid)
+                } else {
+                    down?.post(tap: .cghidEventTap)
+                    up?.post(tap: .cghidEventTap)
+                }
+                usleep(12_000)
+                i = end
             }
-            if end <= i { end = min(i + 2, utf16.count) }
-            var chunk = Array(utf16[i..<end])
-            let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
-            let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
-            down?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
-            up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
-            if background, let pid, pid > 0 {
-                down?.postToPid(pid)
-                up?.postToPid(pid)
-            } else {
-                down?.post(tap: .cghidEventTap)
-                up?.post(tap: .cghidEventTap)
+            if lineIdx < lines.count - 1 {
+                postKey(code: 36, flags: [], pid: pid, background: background)
+                usleep(12_000)
             }
-            usleep(12_000)
-            i = end
         }
     }
 
@@ -1921,11 +2057,73 @@ final class CUAHelper {
         }
 
         let allowedApps = extractAllowedApps(params)
-        let background = (params["background"] as? Bool) ?? false
+        let backgroundOnly = (params["background_only"] as? Bool) ?? false
+        let explicitActivate = params["activate"] as? Bool
+        let explicitBackground = params["background"] as? Bool
         let restoreCursor = (params["restore_cursor"] as? Bool) ?? true
-        let shouldActivate = (params["activate"] as? Bool) ?? !background
         let fallbackClick = (params["fallback_click"] as? Bool) ?? true
-        var detail: [String: Any] = ["action": action]
+
+        if backgroundOnly {
+            if action == "activate" || action == "raise" {
+                throw HelperError(message: "action '\(action)' requires foreground activation, which is blocked in background_only mode")
+            }
+            if action == "drag" || action == "move" {
+                throw HelperError(message: "action '\(action)' requires physical mouse/foreground input, which is blocked in background_only mode")
+            }
+            if explicitActivate == true || explicitBackground == false {
+                throw HelperError(message: "foreground activation (activate=true / background=false) is blocked in background_only mode")
+            }
+        }
+
+        // Background-first by default: never steal focus or move the physical mouse
+        // unless the caller explicitly requests foreground activation (`activate: true`
+        // or `background: false`).
+        let background: Bool
+        if backgroundOnly {
+            background = true
+        } else if let b = explicitBackground {
+            background = b
+        } else if let act = explicitActivate {
+            background = !act
+        } else {
+            background = true
+        }
+
+        let shouldActivate: Bool
+        if backgroundOnly {
+            shouldActivate = false
+        } else if let act = explicitActivate {
+            shouldActivate = act
+        } else {
+            shouldActivate = !background
+        }
+
+        let restoreFocusDefault = (action != "activate" && action != "raise" && action != "open_app")
+        let restoreFocus = (params["restore_focus"] as? Bool) ?? restoreFocusDefault
+        let previousFrontPID = currentFrontmostPID()
+        var activatedTargetPID: pid_t?
+        var didRestoreFocus = false
+
+        func activateIfNeeded(pid: pid_t, axWin: AXUIElement? = nil, force: Bool = false) {
+            guard !backgroundOnly, (force || shouldActivate) else { return }
+            if previousFrontPID != pid {
+                activateApp(pid: pid, axWin: axWin)
+                activatedTargetPID = pid
+            } else if let axWin {
+                _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                usleep(60_000)
+            }
+        }
+
+        @discardableResult
+        func maybeRestoreFocus() -> Bool {
+            guard !didRestoreFocus, restoreFocus, let actPID = activatedTargetPID else { return false }
+            didRestoreFocus = true
+            return restoreFrontmostApp(previousPID: previousFrontPID, activatedPID: actPID)
+        }
+        defer { _ = maybeRestoreFocus() }
+
+        var detail: [String: Any] = ["action": action, "background": background]
         var actedWindowID: Int = intParam(params["window_id"]) ?? 0
         if actedWindowID == 0,
            let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1943,6 +2141,7 @@ final class CUAHelper {
             let win = try resolveTargetWindow(params: params)
             let axWin = findAXWindow(for: win)
             activateApp(pid: win.pid, axWin: axWin)
+            detail["background"] = false
             detail["window_id"] = win.window_id
             detail["app"] = win.app
             detail["method"] = "activate"
@@ -1964,6 +2163,7 @@ final class CUAHelper {
                 throw HelperError(message: "move_window failed (AX code \(err.rawValue))")
             }
             actedWindowID = win.window_id
+            detail["background"] = true
             detail["method"] = "ax_set_position"
             detail["window_id"] = win.window_id
             detail["x"] = round1(x)
@@ -1992,6 +2192,7 @@ final class CUAHelper {
                 throw HelperError(message: "resize_window failed (AX code \(err.rawValue))")
             }
             actedWindowID = win.window_id
+            detail["background"] = true
             detail["method"] = "ax_set_size"
             detail["window_id"] = win.window_id
             detail["width"] = round1(w)
@@ -2007,10 +2208,11 @@ final class CUAHelper {
             if err != .success {
                 throw HelperError(message: "\(action) failed (AX code \(err.rawValue))")
             }
-            if !minimize {
+            if !minimize && !background {
                 _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
             }
             actedWindowID = win.window_id
+            detail["background"] = minimize || background
             detail["method"] = "ax_minimized"
             detail["window_id"] = win.window_id
             detail["minimized"] = minimize
@@ -2030,6 +2232,7 @@ final class CUAHelper {
             if err != .success {
                 throw HelperError(message: "close_window failed (AX code \(err.rawValue))")
             }
+            detail["background"] = true
             detail["method"] = "ax_close_button"
             detail["window_id"] = win.window_id
 
@@ -2083,6 +2286,7 @@ final class CUAHelper {
             if let openErr {
                 throw HelperError(message: "open_app failed: \(openErr.localizedDescription)")
             }
+            detail["background"] = !openCfg.activates
             detail["method"] = "nsworkspace_open"
             detail["app"] = openedApp?.localizedName ?? resolvedDisplayName
             detail["bundle_id"] = openedApp?.bundleIdentifier ?? resolvedBundleID
@@ -2109,6 +2313,7 @@ final class CUAHelper {
             let rBundleID = running.bundleIdentifier ?? ""
             try ensureAppPermitted(appName: rAppName, bundleName: rBundleName, bundleID: rBundleID, allowedApps: allowedApps)
             let ok = running.terminate()
+            detail["background"] = true
             detail["method"] = "nsrunningapp_terminate"
             detail["app"] = rAppName
             detail["bundle_id"] = rBundleID
@@ -2119,12 +2324,13 @@ final class CUAHelper {
                 throw HelperError(message: "press requires 'ref'")
             }
             let entry = try lookupRef(ref, allowedApps: allowedApps)
-            let err = AXUIElementPerformAction(entry.element, kAXPressAction as CFString)
-            if err == .success {
-                detail["method"] = "ax_press"
+            let (ok, axMethod, err) = performPrimaryAXAction(entry.element)
+            if ok {
+                detail["background"] = true
+                detail["method"] = axMethod
                 detail["ref"] = ref
             } else if fallbackClick, let frame = axFrame(entry.element) {
-                if shouldActivate { activateApp(pid: entry.pid) }
+                activateIfNeeded(pid: entry.pid)
                 let pt = CGPoint(x: frame.midX, y: frame.midY)
                 if !background, let top = topWindowAt(pt), top.pid != entry.pid {
                     try ensureAppPermitted(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID, allowedApps: allowedApps)
@@ -2151,6 +2357,7 @@ final class CUAHelper {
                 if err != .success {
                     throw HelperError(message: "AXSetValue on \(ref) failed (code \(err.rawValue))")
                 }
+                detail["background"] = true
                 detail["method"] = "ax_set_value"
                 detail["ref"] = ref
                 if (params["press_enter"] as? Bool) == true {
@@ -2168,7 +2375,7 @@ final class CUAHelper {
                 throw HelperError(message: "focus requires 'ref'")
             }
             let entry = try lookupRef(ref, allowedApps: allowedApps)
-            if shouldActivate { activateApp(pid: entry.pid) }
+            activateIfNeeded(pid: entry.pid)
             _ = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             detail["method"] = "ax_focus"
             detail["ref"] = ref
@@ -2177,24 +2384,42 @@ final class CUAHelper {
             let win = try resolveTargetWindow(params: params)
             let menuPath = (params["menu_path"] as? [String]) ?? []
             try triggerMenuPath(pid: win.pid, path: menuPath)
+            detail["background"] = true
             detail["method"] = "ax_menu"
             detail["menu_path"] = menuPath
 
         case "click", "double_click", "right_click", "move":
             let (pt, targetPID) = try resolveScreenPoint(params: params, background: background)
-            if action != "move", shouldActivate, let pid = targetPID {
-                activateApp(pid: pid)
-            }
             let flags = parseModifiers(params["modifiers"])
             if action == "move" {
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-            } else {
-                let button: CGMouseButton = (action == "right_click") ? .right : .left
-                let count: Int64 = (action == "double_click") ? 2 : 1
-                let holdMs = intParam(params["hold_ms"]) ?? 30
-                postMouseClick(at: pt, button: button, clickCount: count, flags: flags, pid: targetPID, background: background, restoreCursor: restoreCursor, holdMs: holdMs)
+                detail["background"] = false
+                detail["method"] = "cg_hid"
+                detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
+                break
             }
-            detail["method"] = background ? "cg_pid" : "cg_hid"
+            if action == "click", background, flags.isEmpty, let pid = targetPID, pid > 0,
+               let hitAction = tryBackgroundAXPressAtPoint(pid: pid, pt: pt)
+            {
+                detail["background"] = true
+                detail["method"] = "ax_hit_press"
+                detail["ax_action"] = hitAction
+                detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
+                break
+            }
+            if backgroundOnly && (targetPID ?? 0) <= 0 {
+                throw HelperError(message: "background_only \(action) requires a target window, app, or ref")
+            }
+            if let pid = targetPID {
+                activateIfNeeded(pid: pid)
+            }
+            let button: CGMouseButton = (action == "right_click") ? .right : .left
+            let count: Int64 = (action == "double_click") ? 2 : 1
+            let holdMs = intParam(params["hold_ms"]) ?? 30
+            let useBG = background && (targetPID ?? 0) > 0
+            postMouseClick(at: pt, button: button, clickCount: count, flags: flags, pid: targetPID, background: useBG, restoreCursor: restoreCursor, holdMs: holdMs)
+            detail["background"] = useBG
+            detail["method"] = useBG ? "cg_pid" : "cg_hid"
             detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
 
         case "drag":
@@ -2211,7 +2436,11 @@ final class CUAHelper {
             p2Params["x"] = tx; p2Params["y"] = ty
             let (startPt, targetPID) = try resolveScreenPoint(params: p1Params, background: false)
             let (endPt, _) = try resolveScreenPoint(params: p2Params, background: false)
-            if shouldActivate, let pid = targetPID { activateApp(pid: pid) }
+            // Dragging uses hardware HID events and requires the target window to be visible;
+            // restore_focus automatically switches back to the user's prior app afterward.
+            if let pid = targetPID {
+                activateIfNeeded(pid: pid, force: explicitActivate ?? true)
+            }
             let durationMs = min(max(intParam(params["duration_ms"]) ?? 250, 50), 3000)
             let prevLoc = CGEvent(source: nil)?.location
             CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: startPt, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -2230,6 +2459,8 @@ final class CUAHelper {
                 usleep(35_000)
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: prev, mouseButton: .left)?.post(tap: .cghidEventTap)
             }
+            detail["background"] = false
+            detail["method"] = "cg_hid_drag"
             detail["from"] = ["x": round1(Double(startPt.x)), "y": round1(Double(startPt.y))]
             detail["to"] = ["x": round1(Double(endPt.x)), "y": round1(Double(endPt.y))]
 
@@ -2237,22 +2468,37 @@ final class CUAHelper {
             let (pt, targetPID) = try resolveScreenPoint(params: params, background: background)
             let dx = Int32(intParam(params["dx"]) ?? 0)
             let dy = Int32(intParam(params["dy"]) ?? -5)
-            let prevLoc = CGEvent(source: nil)?.location
-            if shouldActivate, let pid = targetPID { activateApp(pid: pid) }
-            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-            usleep(25_000)
-            let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
-            if background, let pid = targetPID, pid > 0 {
-                ev?.postToPid(pid)
-            } else {
-                ev?.post(tap: .cghidEventTap)
+            if backgroundOnly && (targetPID ?? 0) <= 0 {
+                throw HelperError(message: "background_only scroll requires a target window, app, or ref")
             }
-            if restoreCursor, !background, let prev = prevLoc {
-                usleep(35_000)
-                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: prev, mouseButton: .left)?.post(tap: .cghidEventTap)
+            let useBG = background && (targetPID ?? 0) > 0
+            if useBG, let pid = targetPID {
+                // Deliver process-targeted scroll directly at `pt` without moving the physical cursor.
+                if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+                    ev.location = pt
+                    ev.postToPid(pid)
+                }
+                detail["background"] = true
+                detail["method"] = "cg_pid_scroll"
+            } else {
+                let prevLoc = CGEvent(source: nil)?.location
+                if let pid = targetPID { activateIfNeeded(pid: pid) }
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                usleep(25_000)
+                if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+                    ev.location = pt
+                    ev.post(tap: .cghidEventTap)
+                }
+                if restoreCursor, let prev = prevLoc {
+                    usleep(35_000)
+                    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: prev, mouseButton: .left)?.post(tap: .cghidEventTap)
+                }
+                detail["background"] = false
+                detail["method"] = "cg_hid_scroll"
             }
             detail["dx"] = Int(dx)
             detail["dy"] = Int(dy)
+            detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
 
         case "type":
             let text = (params["text"] as? String) ?? ""
@@ -2261,6 +2507,10 @@ final class CUAHelper {
             let clearFirst = (params["clear"] as? Bool) ?? false
             let pressEnter = (params["press_enter"] as? Bool) ?? false
 
+            if backgroundOnly && method == "paste" {
+                throw HelperError(message: "method='paste' modifies the global clipboard and is blocked in background_only mode; use method='auto' or action='set_value'")
+            }
+
             var targetPID: pid_t?
             if let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
                 let entry = try lookupRef(ref, allowedApps: allowedApps)
@@ -2268,7 +2518,7 @@ final class CUAHelper {
                     throw HelperError(message: "refusing to type into secure password field \(ref)")
                 }
                 targetPID = entry.pid
-                // AX direct set_value works silently in background when available (including multiline AXTextArea).
+                // 1. AX direct set_value works silently in background when available (including multiline AXTextArea).
                 let elRole = axString(entry.element, kAXRoleAttribute) ?? ""
                 let allowAXSet = method == "auto" && axIsSettable(entry.element, kAXValueAttribute) && (!text.contains("\n") || elRole == "AXTextArea")
                 if allowAXSet {
@@ -2286,14 +2536,29 @@ final class CUAHelper {
                                 postKey(code: 36, flags: [], pid: entry.pid, background: background)
                             }
                         }
+                        detail["background"] = true
                         detail["method"] = "ax_set_value"
                         detail["ref"] = ref
                         break
                     }
                 }
-                if shouldActivate { activateApp(pid: entry.pid) }
-                _ = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                if let frame = axFrame(entry.element) {
+                // 2. AXSelectedText inserts text silently in background on Cocoa/WebKit/Electron editors.
+                if !clearFirst && method == "auto" && axIsSettable(entry.element, kAXSelectedTextAttribute) {
+                    if AXUIElementSetAttributeValue(entry.element, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
+                        if pressEnter {
+                            if AXUIElementPerformAction(entry.element, kAXConfirmAction as CFString) != .success {
+                                postKey(code: 36, flags: [], pid: entry.pid, background: background)
+                            }
+                        }
+                        detail["background"] = true
+                        detail["method"] = "ax_selected_text"
+                        detail["ref"] = ref
+                        break
+                    }
+                }
+                activateIfNeeded(pid: entry.pid)
+                let focusErr = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if (!background || focusErr != .success), let frame = axFrame(entry.element) {
                     let pt = CGPoint(x: frame.midX, y: frame.midY)
                     if !background, let top = topWindowAt(pt), top.pid != entry.pid {
                         try ensureAppPermitted(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID, allowedApps: allowedApps)
@@ -2303,39 +2568,51 @@ final class CUAHelper {
             } else if params["x"] != nil && params["y"] != nil {
                 let (pt, pid) = try resolveScreenPoint(params: params, background: background)
                 targetPID = pid
-                if shouldActivate, let pid { activateApp(pid: pid) }
-                postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: pid, background: background, restoreCursor: restoreCursor)
+                if backgroundOnly && (pid ?? 0) <= 0 {
+                    throw HelperError(message: "background_only type requires a target window, app, or ref")
+                }
+                if let pid { activateIfNeeded(pid: pid) }
+                let clickBG = background && (pid ?? 0) > 0
+                postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: pid, background: clickBG, restoreCursor: restoreCursor)
             } else if hasExplicitWindowSelector(params) {
                 let win = try resolveTargetWindow(params: params)
                 targetPID = win.pid
-                if shouldActivate { activateApp(pid: win.pid) }
+                activateIfNeeded(pid: win.pid)
+            } else if backgroundOnly {
+                throw HelperError(message: "background_only type requires ref, window_id, app, or pid so text is never sent to the user's active window")
             } else if let win = try? resolveTargetWindow(params: params) {
                 targetPID = win.pid
-                if shouldActivate { activateApp(pid: win.pid) }
+                activateIfNeeded(pid: win.pid)
             }
 
             if targetPID == nil {
+                if backgroundOnly {
+                    throw HelperError(message: "background_only type requires a target window, app, or ref")
+                }
                 try ensureFrontmostPermitted(allowedApps: allowedApps)
             }
 
+            let useBG = background && (targetPID ?? 0) > 0
             if clearFirst {
-                postKey(code: 0, flags: .maskCommand, pid: targetPID, background: background) // Cmd+A
+                postKey(code: 0, flags: .maskCommand, pid: targetPID, background: useBG) // Cmd+A
                 usleep(30_000)
-                postKey(code: 51, flags: [], pid: targetPID, background: background) // Backspace
+                postKey(code: 51, flags: [], pid: targetPID, background: useBG) // Backspace
                 usleep(30_000)
             }
 
-            let usePaste = method == "paste" || (method == "auto" && (text.contains("\n") || text.count > 40))
+            // Never touch the global clipboard automatically in background mode to avoid racing the user's copy/paste.
+            let usePaste = method == "paste" || (!useBG && method == "auto" && (text.contains("\n") || text.count > 40))
             if usePaste {
-                pasteTextPreservingClipboard(text, pid: targetPID, background: background)
+                pasteTextPreservingClipboard(text, pid: targetPID, background: useBG)
                 detail["method"] = "paste"
             } else {
-                postUnicodeText(text, pid: targetPID, background: background)
+                postUnicodeText(text, pid: targetPID, background: useBG)
                 detail["method"] = "unicode_keystrokes"
             }
+            detail["background"] = useBG
             if pressEnter {
                 usleep(40_000)
-                postKey(code: 36, flags: [], pid: targetPID, background: background)
+                postKey(code: 36, flags: [], pid: targetPID, background: useBG)
             }
 
         case "hotkey":
@@ -2345,12 +2622,14 @@ final class CUAHelper {
             if hasExplicitWindowSelector(params) {
                 let win = try resolveTargetWindow(params: params)
                 targetPID = win.pid
-                if shouldActivate { activateApp(pid: win.pid) }
+            } else if backgroundOnly {
+                throw HelperError(message: "background_only hotkey requires window_id, app, or pid so keystrokes are never sent to the user's active window")
             } else {
                 try ensureFrontmostPermitted(allowedApps: allowedApps)
             }
             var flags: CGEventFlags = []
             var keyCode: CGKeyCode?
+            var primaryKeyName = ""
             for rawKey in keys {
                 let k = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 switch k {
@@ -2361,6 +2640,7 @@ final class CUAHelper {
                 default:
                     if let c = virtualKeyCode(for: k) {
                         keyCode = c
+                        primaryKeyName = k
                     } else {
                         throw HelperError(message: "unsupported key \(rawKey)")
                     }
@@ -2369,8 +2649,22 @@ final class CUAHelper {
             guard let code = keyCode else {
                 throw HelperError(message: "hotkey requires a non-modifier key")
             }
-            postKey(code: code, flags: flags, pid: targetPID, background: background)
             detail["keys"] = keys
+            if background, let pid = targetPID, pid > 0,
+               let menuTitle = tryTriggerMenuShortcut(pid: pid, key: primaryKeyName, keyCode: code, flags: flags)
+            {
+                detail["background"] = true
+                detail["method"] = "ax_menu_shortcut"
+                detail["menu_item"] = menuTitle
+                break
+            }
+            if let pid = targetPID {
+                activateIfNeeded(pid: pid)
+            }
+            let useBG = background && (targetPID ?? 0) > 0
+            postKey(code: code, flags: flags, pid: targetPID, background: useBG)
+            detail["background"] = useBG
+            detail["method"] = useBG ? "cg_pid_key" : "cg_hid_key"
 
         case "wait":
             if hasExplicitWindowSelector(params) {
@@ -2416,6 +2710,13 @@ final class CUAHelper {
             let settleMs = min(max(intParam(params["wait_ms"]) ?? 120, 0), 5000)
             if settleMs > 0 {
                 usleep(UInt32(settleMs * 1000))
+            }
+        }
+
+        // Restore the user's previous frontmost app before optional background inspect/screenshot.
+        if restoreFocus && activatedTargetPID != nil {
+            if maybeRestoreFocus() {
+                detail["focus_restored"] = true
             }
         }
 

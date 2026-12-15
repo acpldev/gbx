@@ -498,6 +498,29 @@ func TestDefaultMobileBackendAndroidAndWDARoundTrip(t *testing.T) {
 	if len(pts) != 2 || pts[0] != 950 || pts[1] != 500 {
 		t.Fatalf("expected screen_point [950, 500], got %+v", coordRes.Detail)
 	}
+	if lastParams := cuaBridge.params[len(cuaBridge.params)-1]; lastParams["restore_focus"] != true || lastParams["activate"] != true {
+		t.Fatalf("expected host_window_tap to pass activate=true and restore_focus=true, got %+v", lastParams)
+	}
+
+	// Under backgroundOnly=true, background AXPress / AXSetValue still work while foreground host-window fallbacks are blocked.
+	simBackend.backgroundOnly = true
+	bgTapRes := MobileActResult{Action: "tap", Detail: map[string]any{}}
+	if err := simBackend.actIOSHostWindow(context.Background(), simDev, MobileCapabilities{}, "", MobileActRequest{Action: "tap", Ref: "e1"}, &bgTapRes); err != nil || bgTapRes.Method != "ios_ax_press" {
+		t.Fatalf("expected background ios_ax_press to stay allowed in backgroundOnly mode, got method=%q err=%v", bgTapRes.Method, err)
+	}
+	bgTypeRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := simBackend.actIOSHostWindow(context.Background(), simDev, MobileCapabilities{}, "", MobileActRequest{Action: "type", Ref: "e2", Text: "hello"}, &bgTypeRes); err != nil || bgTypeRes.Method != "ios_ax_set_value" {
+		t.Fatalf("expected background ios_ax_set_value to stay allowed in backgroundOnly mode, got method=%q err=%v", bgTypeRes.Method, err)
+	}
+	blockedCoordRes := MobileActResult{Action: "tap", Detail: map[string]any{}}
+	if err := simBackend.actIOSHostWindow(context.Background(), simDev, MobileCapabilities{}, "", MobileActRequest{Action: "tap", X: &cx, Y: &cy}, &blockedCoordRes); err == nil || !strings.Contains(err.Error(), "--background-only") {
+		t.Fatalf("expected foreground host-window tap blocked in backgroundOnly mode, got err=%v", err)
+	}
+	blockedSwipeRes := MobileActResult{Action: "swipe", Detail: map[string]any{}}
+	if err := simBackend.actIOSHostWindow(context.Background(), simDev, MobileCapabilities{}, "", MobileActRequest{Action: "swipe", Direction: "up"}, &blockedSwipeRes); err == nil || !strings.Contains(err.Error(), "--background-only") {
+		t.Fatalf("expected foreground host-window swipe blocked in backgroundOnly mode, got err=%v", err)
+	}
+	simBackend.backgroundOnly = false
 	_ = os.Getenv("HOME")
 }
 

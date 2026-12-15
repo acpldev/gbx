@@ -13,15 +13,17 @@ import (
 )
 
 type fakeCUABackend struct {
-	mu      sync.Mutex
-	calls   []string
-	windows []map[string]any
-	closed  bool
+	mu         sync.Mutex
+	calls      []string
+	lastParams map[string]any
+	windows    []map[string]any
+	closed     bool
 }
 
 func (f *fakeCUABackend) Call(_ context.Context, op string, params map[string]any) (json.RawMessage, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, op)
+	f.lastParams = params
 	wins := f.windows
 	f.mu.Unlock()
 
@@ -626,5 +628,127 @@ func TestCUAWindowAppGuardrailsAndScopeFiltering(t *testing.T) {
 	}
 	if out, errFlag := unrestrictedHost.callTool("ui_act", map[string]any{"action": "press", "ref": "s8:e2"}); !errFlag || !strings.Contains(out, "blocked or non-permitted") {
 		t.Fatalf("expected SecurityAgent menubar ref s8:e2 rejected even without --allow-app, got err=%v out=%s", errFlag, out)
+	}
+}
+
+func TestCUABackgroundFirstAndStrictBackgroundOnlyMode(t *testing.T) {
+	cua := &fakeCUABackend{
+		windows: []map[string]any{
+			{"window_id": 101, "pid": 10, "app": "Calculator", "bundle_name": "Calculator", "bundle_id": "com.apple.calculator", "title": "Calculator", "is_on_screen": true, "frontmost": false},
+		},
+	}
+
+	// 1. Default mode: background-first schema, restore_focus exposed, background_only=false.
+	defaultHost := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		CUABackend:      cua,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	initResp := defaultHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+	if !strings.Contains(string(initResp.Result), "background-first by default") {
+		t.Fatalf("expected background-first instructions in initialize result: %s", initResp.Result)
+	}
+	toolsRaw := string(defaultHost.call("tools/list", nil).Result)
+	if !strings.Contains(toolsRaw, `"restore_focus"`) {
+		t.Fatalf("expected restore_focus in ui_act schema: %s", toolsRaw)
+	}
+	listOut, errFlag := defaultHost.callTool("ui_list_windows", map[string]any{})
+	if errFlag || !strings.Contains(listOut, `"background_only": false`) {
+		t.Fatalf("expected background_only=false in ui_list_windows, got err=%v out=%s", errFlag, listOut)
+	}
+	// Explicit foreground activation is still permitted in default mode.
+	if out, errFlag := defaultHost.callTool("ui_act", map[string]any{"action": "click", "window_id": 101, "x": 20, "y": 30, "activate": true}); errFlag {
+		t.Fatalf("expected explicit activate=true allowed in default mode, got err=%v out=%s", errFlag, out)
+	}
+
+	// 2. Strict --background-only mode blocks foreground activation, drag/move, clipboard paste, and untargeted input.
+	bgHost := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		BackgroundOnly:  true,
+		CUABackend:      cua,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	bgInit := bgHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+	if !strings.Contains(string(bgInit.Result), "--background-only") {
+		t.Fatalf("expected --background-only notice in initialize instructions: %s", bgInit.Result)
+	}
+	bgList, errFlag := bgHost.callTool("ui_list_windows", map[string]any{})
+	if errFlag || !strings.Contains(bgList, `"background_only": true`) {
+		t.Fatalf("expected background_only=true in ui_list_windows, got err=%v out=%s", errFlag, bgList)
+	}
+
+	blockedCases := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"activate action", map[string]any{"action": "activate", "window_id": 101}, "--background-only"},
+		{"raise action", map[string]any{"action": "raise", "window_id": 101}, "--background-only"},
+		{"drag action", map[string]any{"action": "drag", "window_id": 101, "from_x": 10, "from_y": 10, "to_x": 50, "to_y": 50}, "--background-only"},
+		{"move action", map[string]any{"action": "move", "window_id": 101, "x": 10, "y": 10}, "--background-only"},
+		{"explicit activate=true", map[string]any{"action": "click", "window_id": 101, "x": 10, "y": 10, "activate": true}, "activate=true"},
+		{"explicit background=false", map[string]any{"action": "click", "window_id": 101, "x": 10, "y": 10, "background": false}, "background=false"},
+		{"clipboard paste", map[string]any{"action": "type", "window_id": 101, "text": "hello", "method": "paste"}, "clipboard"},
+		{"untargeted type", map[string]any{"action": "type", "text": "hello"}, "--background-only"},
+		{"untargeted hotkey", map[string]any{"action": "hotkey", "keys": []string{"cmd", "s"}}, "--background-only"},
+	}
+	for _, tc := range blockedCases {
+		if out, errFlag := bgHost.callTool("ui_act", tc.args); !errFlag || !strings.Contains(out, tc.want) {
+			t.Fatalf("%s: expected error containing %q, got err=%v out=%s", tc.name, tc.want, errFlag, out)
+		}
+	}
+
+	// Targeted background click/scroll/hotkey/type/press remain allowed and force background=true, activate=false, background_only=true.
+	allowedCases := []map[string]any{
+		{"action": "press", "ref": "e1"},
+		{"action": "click", "window_id": 101, "x": 20, "y": 30},
+		{"action": "scroll", "window_id": 101, "x": 20, "y": 30, "dy": -3},
+		{"action": "hotkey", "window_id": 101, "keys": []string{"cmd", "s"}},
+		{"action": "type", "window_id": 101, "text": "hello"},
+	}
+	for _, args := range allowedCases {
+		if out, errFlag := bgHost.callTool("ui_act", args); errFlag {
+			t.Fatalf("expected %v allowed in --background-only mode, got err=%v out=%s", args["action"], errFlag, out)
+		}
+		cua.mu.Lock()
+		lp := cua.lastParams
+		cua.mu.Unlock()
+		if lp["background"] != true || lp["activate"] != false || lp["background_only"] != true {
+			t.Fatalf("expected forced background params for %v, got %+v", args["action"], lp)
+		}
+	}
+
+	// 3. PersistedConfig saves and loads background_only cleanly, and explicit false overrides persisted true.
+	cfgPath := filepath.Join(t.TempDir(), "mcp.json")
+	if _, saved, err := mcpserver.SavePersistedConfig(cfgPath, mcpserver.PersistedConfig{
+		ComputerUse:       true,
+		BackgroundOnly:    true,
+		BackgroundOnlySet: true,
+	}, true); err != nil || !saved.BackgroundOnly {
+		t.Fatalf("SavePersistedConfig BackgroundOnly failed: err=%v saved=%+v", err, saved)
+	}
+	persistedHost := startTestServer(t, mcpserver.Config{
+		ConfigPath:      cfgPath,
+		ComputerUseOnly: true,
+		CUABackend:      cua,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	persistedHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+	if out, errFlag := persistedHost.callTool("ui_list_windows", map[string]any{}); errFlag || !strings.Contains(out, `"background_only": true`) {
+		t.Fatalf("expected persisted background_only=true loaded from mcp.json, got err=%v out=%s", errFlag, out)
+	}
+	overrideHost := startTestServer(t, mcpserver.Config{
+		ConfigPath:        cfgPath,
+		ComputerUseOnly:   true,
+		BackgroundOnly:    false,
+		BackgroundOnlySet: true,
+		CUABackend:        cua,
+		MobileBackend:     &fakeMobileBackend{},
+	}, nil)
+	overrideHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+	if out, errFlag := overrideHost.callTool("ui_list_windows", map[string]any{}); errFlag || !strings.Contains(out, `"background_only": false`) {
+		t.Fatalf("expected explicit BackgroundOnlySet=true to override persisted mcp.json, got err=%v out=%s", errFlag, out)
 	}
 }

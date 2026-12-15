@@ -15,6 +15,7 @@ import (
 const (
 	grokComputerUseServerName = "gbx-computer-use"
 	envNoComputerUse          = "GBX_NO_COMPUTER_USE"
+	envCUABackgroundOnly      = "GBX_CUA_BACKGROUND_ONLY"
 )
 
 // computerUseAutoBinary is overridden in unit tests so tests do not skip
@@ -23,6 +24,15 @@ var computerUseAutoBinary func() string
 
 func computerUseDisabledByEnv() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(envNoComputerUse))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func computerUseBackgroundOnlyByEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(envCUABackgroundOnly))) {
 	case "1", "true", "yes", "on":
 		return true
 	default:

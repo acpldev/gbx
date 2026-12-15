@@ -342,6 +342,7 @@ func outputSchemaFor(name string) *JSONSchema {
 		schema = schemaObj(map[string]JSONSchema{
 			"accessibility":    schemaBool,
 			"screen_recording": schemaBool,
+			"background_only":  schemaBool,
 			"allowed_apps":     schemaArr(schemaStr),
 			"windows": schemaArr(schemaObj(map[string]JSONSchema{
 				"window_id":     schemaInt,

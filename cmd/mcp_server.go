@@ -20,6 +20,7 @@ type mcpServerOptions struct {
 	noFileTools       bool
 	enableComputerUse bool
 	computerUseOnly   bool
+	backgroundOnly    bool
 	allowedApps       []string
 	worktreeDir       string
 	configPath        string
@@ -59,13 +60,14 @@ Workspace discovery & persistence:
 			noFileChanged := cmd.Flags().Changed("no-file-tools")
 			cuaChanged := cmd.Flags().Changed("enable-computer-use")
 			cuaOnlyChanged := cmd.Flags().Changed("computer-use-only")
+			bgOnlyChanged := cmd.Flags().Changed("background-only")
 			allowAppsChanged := cmd.Flags().Changed("allow-app")
 
 			if opts.save {
-				if len(opts.workspaces) == 0 && len(opts.workspaceRoots) == 0 && !batchChanged && !noFileChanged && !cuaChanged && !cuaOnlyChanged && !allowAppsChanged {
+				if len(opts.workspaces) == 0 && len(opts.workspaceRoots) == 0 && !batchChanged && !noFileChanged && !cuaChanged && !cuaOnlyChanged && !bgOnlyChanged && !allowAppsChanged {
 					return fmt.Errorf("%s", locale.T(
-						"--save 需要配合 --workspace、--workspace-root、--batch-only、--no-file-tools、--enable-computer-use、--computer-use-only 或 --allow-app",
-						"--save requires --workspace, --workspace-root, --batch-only, --no-file-tools, --enable-computer-use, --computer-use-only, or --allow-app",
+						"--save 需要配合 --workspace、--workspace-root、--batch-only、--no-file-tools、--enable-computer-use、--computer-use-only、--background-only 或 --allow-app",
+						"--save requires --workspace, --workspace-root, --batch-only, --no-file-tools, --enable-computer-use, --computer-use-only, --background-only, or --allow-app",
 					))
 				}
 				if len(opts.workspaces) > 0 || len(opts.workspaceRoots) > 0 {
@@ -88,11 +90,13 @@ Workspace discovery & persistence:
 					NoFileTools:        existing.NoFileTools,
 					ComputerUse:        existing.ComputerUse,
 					ComputerUseOnly:    existing.ComputerUseOnly,
+					BackgroundOnly:     existing.BackgroundOnly,
 					AllowedApps:        existing.AllowedApps,
 					BatchOnlySet:       batchChanged,
 					NoFileToolsSet:     noFileChanged,
 					ComputerUseSet:     cuaChanged,
 					ComputerUseOnlySet: cuaOnlyChanged,
+					BackgroundOnlySet:  bgOnlyChanged,
 					AllowedAppsSet:     allowAppsChanged,
 				}
 				if batchChanged {
@@ -113,6 +117,9 @@ Workspace discovery & persistence:
 						nextCfg.ComputerUse = true
 					}
 				}
+				if bgOnlyChanged {
+					nextCfg.BackgroundOnly = opts.backgroundOnly
+				}
 				if allowAppsChanged {
 					nextCfg.AllowedApps = opts.allowedApps
 				}
@@ -121,10 +128,17 @@ Workspace discovery & persistence:
 					return err
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "%s\n", locale.T(
-					fmt.Sprintf("已保存 MCP 默认配置至 %s（workspaces: %d, workspace_roots: %d, batch_only: %v, no_file_tools: %v, computer_use: %v, computer_use_only: %v, allowed_apps: %d）", savedPath, len(savedCfg.Workspaces), len(savedCfg.WorkspaceRoots), savedCfg.BatchOnly, savedCfg.NoFileTools, savedCfg.ComputerUse, savedCfg.ComputerUseOnly, len(savedCfg.AllowedApps)),
-					fmt.Sprintf("Saved MCP defaults to %s (workspaces: %d, workspace_roots: %d, batch_only: %v, no_file_tools: %v, computer_use: %v, computer_use_only: %v, allowed_apps: %d)", savedPath, len(savedCfg.Workspaces), len(savedCfg.WorkspaceRoots), savedCfg.BatchOnly, savedCfg.NoFileTools, savedCfg.ComputerUse, savedCfg.ComputerUseOnly, len(savedCfg.AllowedApps)),
+					fmt.Sprintf("已保存 MCP 默认配置至 %s（workspaces: %d, workspace_roots: %d, batch_only: %v, no_file_tools: %v, computer_use: %v, computer_use_only: %v, background_only: %v, allowed_apps: %d）", savedPath, len(savedCfg.Workspaces), len(savedCfg.WorkspaceRoots), savedCfg.BatchOnly, savedCfg.NoFileTools, savedCfg.ComputerUse, savedCfg.ComputerUseOnly, savedCfg.BackgroundOnly, len(savedCfg.AllowedApps)),
+					fmt.Sprintf("Saved MCP defaults to %s (workspaces: %d, workspace_roots: %d, batch_only: %v, no_file_tools: %v, computer_use: %v, computer_use_only: %v, background_only: %v, allowed_apps: %d)", savedPath, len(savedCfg.Workspaces), len(savedCfg.WorkspaceRoots), savedCfg.BatchOnly, savedCfg.NoFileTools, savedCfg.ComputerUse, savedCfg.ComputerUseOnly, savedCfg.BackgroundOnly, len(savedCfg.AllowedApps)),
 				))
 				return nil
+			}
+
+			bgOnly := opts.backgroundOnly
+			bgOnlySet := bgOnlyChanged
+			if !bgOnlyChanged && computerUseBackgroundOnlyByEnv() {
+				bgOnly = true
+				bgOnlySet = true
 			}
 
 			srv, err := mcpserver.New(mcpserver.Config{
@@ -141,6 +155,8 @@ Workspace discovery & persistence:
 				ComputerUseOnly:      opts.computerUseOnly,
 				ComputerUseOnlySet:   cuaOnlyChanged,
 				ComputerUseDisabled:  computerUseDisabledByEnv(),
+				BackgroundOnly:       bgOnly,
+				BackgroundOnlySet:    bgOnlySet,
 				AllowedApps:          opts.allowedApps,
 				AllowedAppsSet:       allowAppsChanged,
 				WorktreeDir:          opts.worktreeDir,
@@ -170,6 +186,7 @@ Workspace discovery & persistence:
 	flags.BoolVar(&opts.noFileTools, "no-file-tools", false, locale.T("禁用 edit_file 与 write_file（保留只读文件/搜索/Git/Worktree 与宿主命令执行），适合 Gemini App 等原生可免弹窗改文件的客户端", "Disable edit_file and write_file (keep read-only file/search/Git/worktree and command tools), ideal for hosts with native file editing such as Gemini App"))
 	flags.BoolVar(&opts.enableComputerUse, "enable-computer-use", false, locale.T("启用开源桌面与移动端控制工具（macOS ui_* + Android/iOS mobile_*，默认关闭，适合 Grok Build / Gemini CLI / Claude Desktop 等非沙盒 MCP 宿主）", "Enable open-source desktop & mobile computer-use tools (macOS ui_* + Android/iOS mobile_*; off by default; intended for non-sandboxed MCP hosts such as Grok Build, Gemini CLI, or Claude Desktop)"))
 	flags.BoolVar(&opts.computerUseOnly, "computer-use-only", false, locale.T("仅暴露桌面与移动端控制工具（ui_*、mobile_* 与对应批处理，省略文件/Git/命令工具且无需工作区），适合已有原生编码工具的宿主（如 Grok Build / Claude Code / Gemini CLI）", "Expose only desktop & mobile computer-use tools (ui_*, mobile_*, and read_batch/run_batch; omits file/Git/exec tools and needs no workspace), ideal for agents with built-in coding tools (Grok Build, Claude Code, Gemini CLI)"))
+	flags.BoolVar(&opts.backgroundOnly, "background-only", false, locale.T("严格后台免打扰模式：禁止任何前台激活、物理鼠标拖动/移动与全局剪贴板粘贴（也可设 GBX_CUA_BACKGROUND_ONLY=1）", "Strict background-only mode: forbid foreground app activation, physical cursor drag/move, and global clipboard paste (or set GBX_CUA_BACKGROUND_ONLY=1)"))
 	flags.StringArrayVar(&opts.allowedApps, "allow-app", nil, locale.T("限定 Computer Use 允许操作的应用名称或 Bundle ID（可重复指定，留空则允许除系统安全弹窗外的常规应用）", "Restrict Computer Use to specific app names or bundle IDs (repeatable; empty allows non-sensitive apps)"))
 	flags.StringVar(&opts.worktreeDir, "worktree-dir", "", locale.T("隔离 Git Worktree 的存放根目录（默认 ~/.gbx/serve）", "Base directory for managed Git worktrees (default: ~/.gbx/serve)"))
 	flags.StringVar(&opts.configPath, "config", "", locale.T("MCP 工作区配置文件路径（默认 ~/.gbx/mcp.json）", "Path to MCP workspace config file (default: ~/.gbx/mcp.json)"))

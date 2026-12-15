@@ -85,6 +85,9 @@ type Config struct {
 	// ComputerUse auto-injects gbx's built-in macOS desktop computer-use MCP server
 	// into Grok Build ACP sessions (gbx serve --computer-use).
 	ComputerUse bool
+	// ComputerUseBackgroundOnly passes --background-only to the auto-injected
+	// computer-use MCP server so foreground activation is strictly blocked.
+	ComputerUseBackgroundOnly bool
 	// AllowedApps restricts auto-injected ComputerUse to specific app names or bundle IDs.
 	AllowedApps []string
 	// LockWorkspaces keeps the page from adding folders (--lock-workspaces).
@@ -142,15 +145,16 @@ type Server struct {
 
 	presence *presenceTracker
 
-	selfBinary    string
-	computerUse   bool
-	allowedApps   []string
-	latestVersion func() (string, error)
-	update        updateCache
-	logins        loginRegistry
-	schedules     *scheduler
-	shell         bool
-	terminals     terminalRegistry
+	selfBinary                string
+	computerUse               bool
+	computerUseBackgroundOnly bool
+	allowedApps               []string
+	latestVersion             func() (string, error)
+	update                    updateCache
+	logins                    loginRegistry
+	schedules                 *scheduler
+	shell                     bool
+	terminals                 terminalRegistry
 	// basePath is the normalized URL prefix ("" at the root); index is the
 	// page with its base filled in for it.
 	basePath  string
@@ -261,36 +265,37 @@ func New(cfg Config) (*Server, error) {
 	}
 	serverCtx, serverCancel := context.WithCancel(context.Background())
 	server := &Server{
-		workspaces:       workspaces,
-		projects:         loadProjects(filepath.Join(root, "projects.json")),
-		store:            store,
-		runner:           runner,
-		timeline:         NewTimeline(),
-		token:            token,
-		version:          cfg.Version,
-		ctx:              serverCtx,
-		cancel:           serverCancel,
-		runtimePool:      pool,
-		sandbox:          sandbox,
-		explicitProvider: strings.TrimSpace(cfg.DefaultProvider) != "",
-		catalogs:         make(map[string]providerRuntimeCatalog),
-		catalogInflight:  make(map[string]*catalogRefreshCall),
-		catalogGen:       make(map[string]uint64),
-		fileCache:        make(map[string]cachedFileList),
-		fileCacheGen:     make(map[string]uint64),
-		subscribers:      make(map[string][]chan struct{}),
-		presence:         newPresenceTracker(cfg.AutoExitGrace, cfg.PresenceHeartbeat, cfg.OnAutoExit),
-		selfBinary:       cfg.SelfBinary,
-		computerUse:      cfg.ComputerUse,
-		allowedApps:      append([]string(nil), cfg.AllowedApps...),
-		latestVersion:    cfg.LatestVersion,
-		logins:           loginRegistry{logins: map[string]*oauthLogin{}},
-		schedules:        newScheduler(schedulePath(root)),
-		shell:            cfg.Shell,
-		terminals:        terminalRegistry{terminals: map[string]*terminal{}},
-		basePath:         basePath,
-		index:            index,
-		indexETag:        contentETag(index),
+		workspaces:                workspaces,
+		projects:                  loadProjects(filepath.Join(root, "projects.json")),
+		store:                     store,
+		runner:                    runner,
+		timeline:                  NewTimeline(),
+		token:                     token,
+		version:                   cfg.Version,
+		ctx:                       serverCtx,
+		cancel:                    serverCancel,
+		runtimePool:               pool,
+		sandbox:                   sandbox,
+		explicitProvider:          strings.TrimSpace(cfg.DefaultProvider) != "",
+		catalogs:                  make(map[string]providerRuntimeCatalog),
+		catalogInflight:           make(map[string]*catalogRefreshCall),
+		catalogGen:                make(map[string]uint64),
+		fileCache:                 make(map[string]cachedFileList),
+		fileCacheGen:              make(map[string]uint64),
+		subscribers:               make(map[string][]chan struct{}),
+		presence:                  newPresenceTracker(cfg.AutoExitGrace, cfg.PresenceHeartbeat, cfg.OnAutoExit),
+		selfBinary:                cfg.SelfBinary,
+		computerUse:               cfg.ComputerUse,
+		computerUseBackgroundOnly: cfg.ComputerUseBackgroundOnly,
+		allowedApps:               append([]string(nil), cfg.AllowedApps...),
+		latestVersion:             cfg.LatestVersion,
+		logins:                    loginRegistry{logins: map[string]*oauthLogin{}},
+		schedules:                 newScheduler(schedulePath(root)),
+		shell:                     cfg.Shell,
+		terminals:                 terminalRegistry{terminals: map[string]*terminal{}},
+		basePath:                  basePath,
+		index:                     index,
+		indexETag:                 contentETag(index),
 	}
 	runner.OnRuntimeCatalog = server.recordProviderCatalog
 	defProvider := strings.TrimSpace(cfg.DefaultProvider)
@@ -1187,6 +1192,9 @@ func (s *Server) sessionMCPServers() []acp.McpServer {
 		return nil
 	}
 	args := []string{"mcp-server", "--computer-use-only", "--lock-workspaces"}
+	if s.computerUseBackgroundOnly {
+		args = append(args, "--background-only")
+	}
 	for _, app := range s.allowedApps {
 		if trimmed := strings.TrimSpace(app); trimmed != "" {
 			args = append(args, "--allow-app", trimmed)

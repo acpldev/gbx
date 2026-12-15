@@ -124,29 +124,29 @@ func TestMCPServerRunsWithoutProviderConfigAndKeepsStdoutPure(t *testing.T) {
 		t.Fatalf("expected computer_use: true and allowed_apps: 1, got: %s", cuaOut.String())
 	}
 
-	// 6. Verify --computer-use-only --save persists computer_use_only cleanly, and --enable-computer-use=false --save clears both.
+	// 6. Verify --computer-use-only and --background-only persist via --save, and --enable-computer-use=false clears CUA flags.
 	cuaOnlySave := newMCPServerCommand()
 	var cuaOnlySaveOut syncBuffer
 	cuaOnlySave.SetOut(&cuaOnlySaveOut)
 	cuaOnlySave.SetErr(&cuaOnlySaveOut)
-	cuaOnlySave.SetArgs([]string{"--computer-use-only", "--save"})
+	cuaOnlySave.SetArgs([]string{"--computer-use-only", "--background-only", "--save"})
 	if err := cuaOnlySave.Execute(); err != nil {
-		t.Fatalf("--computer-use-only --save failed: %v (%s)", err, cuaOnlySaveOut.String())
+		t.Fatalf("--computer-use-only --background-only --save failed: %v (%s)", err, cuaOnlySaveOut.String())
 	}
-	if !strings.Contains(cuaOnlySaveOut.String(), "computer_use_only: true") {
-		t.Fatalf("expected computer_use_only: true in save output, got: %s", cuaOnlySaveOut.String())
+	if !strings.Contains(cuaOnlySaveOut.String(), "computer_use_only: true") || !strings.Contains(cuaOnlySaveOut.String(), "background_only: true") {
+		t.Fatalf("expected computer_use_only: true and background_only: true in save output, got: %s", cuaOnlySaveOut.String())
 	}
 
 	cuaDisableSave := newMCPServerCommand()
 	var cuaDisableOut syncBuffer
 	cuaDisableSave.SetOut(&cuaDisableOut)
 	cuaDisableSave.SetErr(&cuaDisableOut)
-	cuaDisableSave.SetArgs([]string{"--enable-computer-use=false", "--save"})
+	cuaDisableSave.SetArgs([]string{"--enable-computer-use=false", "--background-only=false", "--save"})
 	if err := cuaDisableSave.Execute(); err != nil {
 		t.Fatalf("--enable-computer-use=false --save failed: %v (%s)", err, cuaDisableOut.String())
 	}
-	if !strings.Contains(cuaDisableOut.String(), "computer_use: false, computer_use_only: false") {
-		t.Fatalf("expected both computer_use and computer_use_only false, got: %s", cuaDisableOut.String())
+	if !strings.Contains(cuaDisableOut.String(), "computer_use: false, computer_use_only: false, background_only: false") {
+		t.Fatalf("expected computer_use, computer_use_only, and background_only false, got: %s", cuaDisableOut.String())
 	}
 
 	// 7. Verify --batch-only --save followed by runtime --batch-only=false overrides mcp.json.

@@ -248,10 +248,11 @@ func (osMobileCmdRunner) Run(ctx context.Context, stdin []byte, name string, arg
 }
 
 type defaultMobileBackend struct {
-	cua         CUABackend
-	allowMacApp func(appName, bundleName, bundleID string) bool
-	runner      mobileCmdRunner
-	httpClient  *http.Client
+	cua            CUABackend
+	allowMacApp    func(appName, bundleName, bundleID string) bool
+	backgroundOnly bool
+	runner         mobileCmdRunner
+	httpClient     *http.Client
 
 	mu           sync.Mutex
 	snapshotSeq  int
@@ -2926,6 +2927,26 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 		return round1(sx), round1(sy), canvas, nil
 	}
 
+	errIOSForegroundBlocked := func() error {
+		return errors.New("iOS host-window fallback requires foreground activation, which is blocked in --background-only mode; install idb (`brew tap facebook/fb && brew install idb-companion`) or configure WebDriverAgent for headless background iOS control")
+	}
+	callHostForeground := func(params map[string]any) (json.RawMessage, error) {
+		if b.backgroundOnly {
+			return nil, errIOSForegroundBlocked()
+		}
+		merged := make(map[string]any, len(params)+2)
+		for k, v := range params {
+			merged[k] = v
+		}
+		if _, ok := merged["activate"]; !ok {
+			merged["activate"] = true
+		}
+		if _, ok := merged["restore_focus"]; !ok {
+			merged["restore_focus"] = true
+		}
+		return b.cua.Call(ctx, "act", merged)
+	}
+
 	switch res.Action {
 	case "tap":
 		x, y, entry, err := b.resolveMobilePoint(ctx, dev, caps, req, req.X, req.Y)
@@ -2948,13 +2969,12 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 		if err != nil {
 			return err
 		}
-		if _, err := b.cua.Call(ctx, "act", map[string]any{
+		if _, err := callHostForeground(map[string]any{
 			"action":         "click",
 			"coord_space":    "screen",
 			"x":              sx,
 			"y":              sy,
 			"window_id":      canvas.WindowID,
-			"activate":       true,
 			"restore_cursor": true,
 		}); err != nil {
 			return err
@@ -2972,13 +2992,12 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 		if err != nil {
 			return err
 		}
-		if _, err := b.cua.Call(ctx, "act", map[string]any{
+		if _, err := callHostForeground(map[string]any{
 			"action":         "double_click",
 			"coord_space":    "screen",
 			"x":              sx,
 			"y":              sy,
 			"window_id":      canvas.WindowID,
-			"activate":       true,
 			"restore_cursor": true,
 		}); err != nil {
 			return err
@@ -3001,14 +3020,13 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 		if err != nil {
 			return err
 		}
-		if _, err := b.cua.Call(ctx, "act", map[string]any{
+		if _, err := callHostForeground(map[string]any{
 			"action":         "click",
 			"coord_space":    "screen",
 			"x":              sx,
 			"y":              sy,
 			"window_id":      canvas.WindowID,
 			"hold_ms":        dur,
-			"activate":       true,
 			"restore_cursor": true,
 		}); err != nil {
 			return err
@@ -3035,7 +3053,7 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 		} else if dur > 3000 {
 			dur = 3000
 		}
-		if _, err := b.cua.Call(ctx, "act", map[string]any{
+		if _, err := callHostForeground(map[string]any{
 			"action":         "drag",
 			"coord_space":    "screen",
 			"from_x":         sfx,
@@ -3044,7 +3062,6 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 			"to_y":           sty,
 			"duration_ms":    dur,
 			"window_id":      canvas.WindowID,
-			"activate":       true,
 			"restore_cursor": true,
 		}); err != nil {
 			return err
@@ -3078,32 +3095,60 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 					return nil
 				}
 			}
-			// Tap the field to focus it on iOS.
-			sx, sy, canvas, err := mapToScreen(e.CenterX, e.CenterY)
-			if err != nil {
-				return err
-			}
-			if _, err := b.cua.Call(ctx, "act", map[string]any{
-				"action":         "click",
-				"coord_space":    "screen",
-				"x":              sx,
-				"y":              sy,
-				"window_id":      canvas.WindowID,
-				"activate":       true,
-				"restore_cursor": true,
-			}); err != nil {
-				return err
-			}
-			time.Sleep(150 * time.Millisecond)
+		}
+		if b.backgroundOnly {
+			return errIOSForegroundBlocked()
 		}
 		canvas, err := b.resolveIOSCanvasRect(ctx, dev, caps)
 		if err != nil {
 			return err
 		}
+		// Capture the user's current frontmost app once so multi-step Simulator typing
+		// runs without mid-sequence focus flicker and restores focus cleanly afterward.
+		prevFrontPID := 0
+		if stRaw, stErr := b.cua.Call(ctx, "status", nil); stErr == nil {
+			var st struct {
+				FrontmostApp struct {
+					PID int `json:"pid"`
+				} `json:"frontmost_app"`
+			}
+			if json.Unmarshal(stRaw, &st) == nil && st.FrontmostApp.PID > 0 && st.FrontmostApp.PID != canvas.PID {
+				prevFrontPID = st.FrontmostApp.PID
+			}
+		}
+		subRestore := prevFrontPID == 0
+		if prevFrontPID > 0 {
+			defer func() {
+				_, _ = b.cua.Call(ctx, "act", map[string]any{
+					"action":        "activate",
+					"pid":           prevFrontPID,
+					"restore_focus": false,
+				})
+			}()
+		}
+		if entry != nil {
+			// Tap the field to focus it on iOS.
+			sx, sy, tapCanvas, err := mapToScreen(entry.CenterX, entry.CenterY)
+			if err != nil {
+				return err
+			}
+			if _, err := callHostForeground(map[string]any{
+				"action":         "click",
+				"coord_space":    "screen",
+				"x":              sx,
+				"y":              sy,
+				"window_id":      tapCanvas.WindowID,
+				"restore_cursor": true,
+				"restore_focus":  subRestore,
+			}); err != nil {
+				return err
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
 		if req.Clear {
-			_, _ = b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"cmd", "a"}, "activate": true})
+			_, _ = callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"cmd", "a"}, "restore_focus": subRestore})
 			time.Sleep(40 * time.Millisecond)
-			_, _ = b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"backspace"}})
+			_, _ = callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"backspace"}, "restore_focus": subRestore})
 			time.Sleep(40 * time.Millisecond)
 		}
 		if req.Text != "" {
@@ -3113,34 +3158,34 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 				_, _, pbErr := b.runner.Run(pbCtx, []byte(req.Text), xcrun, "simctl", "pbcopy", dev.DeviceID)
 				cancel()
 				if pbErr == nil {
-					if _, err := b.cua.Call(ctx, "act", map[string]any{
-						"action":    "hotkey",
-						"window_id": canvas.WindowID,
-						"keys":      []string{"cmd", "v"},
-						"activate":  true,
+					if _, err := callHostForeground(map[string]any{
+						"action":        "hotkey",
+						"window_id":     canvas.WindowID,
+						"keys":          []string{"cmd", "v"},
+						"restore_focus": subRestore,
 					}); err != nil {
 						return err
 					}
 					res.Method = "simctl_pbcopy_paste"
 				} else {
-					if _, err := b.cua.Call(ctx, "act", map[string]any{
-						"action":    "type",
-						"window_id": canvas.WindowID,
-						"text":      req.Text,
-						"method":    "paste",
-						"activate":  true,
+					if _, err := callHostForeground(map[string]any{
+						"action":        "type",
+						"window_id":     canvas.WindowID,
+						"text":          req.Text,
+						"method":        "paste",
+						"restore_focus": subRestore,
 					}); err != nil {
 						return err
 					}
 					res.Method = "host_window_paste"
 				}
 			} else {
-				if _, err := b.cua.Call(ctx, "act", map[string]any{
-					"action":    "type",
-					"window_id": canvas.WindowID,
-					"text":      req.Text,
-					"method":    "paste",
-					"activate":  true,
+				if _, err := callHostForeground(map[string]any{
+					"action":        "type",
+					"window_id":     canvas.WindowID,
+					"text":          req.Text,
+					"method":        "paste",
+					"restore_focus": subRestore,
 				}); err != nil {
 					return err
 				}
@@ -3149,7 +3194,7 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 		}
 		if req.PressEnter {
 			time.Sleep(60 * time.Millisecond)
-			_, _ = b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"enter"}})
+			_, _ = callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"enter"}, "restore_focus": subRestore})
 		}
 		if entry != nil {
 			res.Detail["ref"] = req.Ref
@@ -3194,7 +3239,7 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 			if strings.EqualFold(canvas.BundleID, "com.apple.ScreenContinuity") {
 				keys = []string{"cmd", "1"}
 			}
-			if _, err := b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": keys, "activate": true}); err != nil {
+			if _, err := callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": keys}); err != nil {
 				return err
 			}
 			res.Method = "host_window_hotkey"
@@ -3214,7 +3259,7 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 			if err != nil {
 				return err
 			}
-			if _, err := b.cua.Call(ctx, "act", map[string]any{
+			if _, err := callHostForeground(map[string]any{
 				"action":         "drag",
 				"coord_space":    "screen",
 				"from_x":         sfx,
@@ -3223,7 +3268,6 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 				"to_y":           sty,
 				"duration_ms":    260,
 				"window_id":      canvas.WindowID,
-				"activate":       true,
 				"restore_cursor": true,
 			}); err != nil {
 				return err
@@ -3232,27 +3276,27 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 			res.Detail["key"] = "back"
 
 		case "enter", "return":
-			if _, err := b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"enter"}, "activate": true}); err != nil {
+			if _, err := callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"enter"}}); err != nil {
 				return err
 			}
 			res.Method = "host_window_hotkey"
 		case "delete", "backspace":
-			if _, err := b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"backspace"}, "activate": true}); err != nil {
+			if _, err := callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"backspace"}}); err != nil {
 				return err
 			}
 			res.Method = "host_window_hotkey"
 		case "escape", "esc":
-			if _, err := b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"escape"}, "activate": true}); err != nil {
+			if _, err := callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"escape"}}); err != nil {
 				return err
 			}
 			res.Method = "host_window_hotkey"
 		case "tab":
-			if _, err := b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"tab"}, "activate": true}); err != nil {
+			if _, err := callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"tab"}}); err != nil {
 				return err
 			}
 			res.Method = "host_window_hotkey"
 		case "lock", "power":
-			if _, err := b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"cmd", "l"}, "activate": true}); err != nil {
+			if _, err := callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"cmd", "l"}}); err != nil {
 				return err
 			}
 			res.Method = "host_window_hotkey"
@@ -3270,10 +3314,10 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 					if err != nil {
 						return err
 					}
-					if _, err := b.cua.Call(ctx, "act", map[string]any{
+					if _, err := callHostForeground(map[string]any{
 						"action": "drag", "coord_space": "screen",
 						"from_x": sfx, "from_y": sfy, "to_x": stx, "to_y": sty, "duration_ms": 400,
-						"window_id": canvas.WindowID, "activate": true, "restore_cursor": true,
+						"window_id": canvas.WindowID, "restore_cursor": true,
 					}); err != nil {
 						return err
 					}
@@ -3281,7 +3325,7 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 					return nil
 				}
 			}
-			if _, err := b.cua.Call(ctx, "act", map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": keys, "activate": true}); err != nil {
+			if _, err := callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": keys}); err != nil {
 				return err
 			}
 			res.Method = "host_window_hotkey"

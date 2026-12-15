@@ -35,12 +35,14 @@ type PersistedConfig struct {
 	NoFileTools     bool     `json:"no_file_tools,omitempty"`
 	ComputerUse     bool     `json:"computer_use,omitempty"`
 	ComputerUseOnly bool     `json:"computer_use_only,omitempty"`
+	BackgroundOnly  bool     `json:"background_only,omitempty"`
 	AllowedApps     []string `json:"allowed_apps,omitempty"`
 
 	BatchOnlySet       bool `json:"-"`
 	NoFileToolsSet     bool `json:"-"`
 	ComputerUseSet     bool `json:"-"`
 	ComputerUseOnlySet bool `json:"-"`
+	BackgroundOnlySet  bool `json:"-"`
 	AllowedAppsSet     bool `json:"-"`
 }
 
@@ -92,6 +94,7 @@ func SavePersistedConfig(configPath string, incoming PersistedConfig, merge bool
 		merged.NoFileTools = existing.NoFileTools
 		merged.ComputerUse = existing.ComputerUse
 		merged.ComputerUseOnly = existing.ComputerUseOnly
+		merged.BackgroundOnly = existing.BackgroundOnly
 		merged.AllowedApps = append(merged.AllowedApps, existing.AllowedApps...)
 
 		if incoming.BatchOnlySet {
@@ -121,6 +124,11 @@ func SavePersistedConfig(configPath string, incoming PersistedConfig, merge bool
 			merged.ComputerUseOnly = true
 			merged.ComputerUse = true
 		}
+		if incoming.BackgroundOnlySet {
+			merged.BackgroundOnly = incoming.BackgroundOnly
+		} else if incoming.BackgroundOnly {
+			merged.BackgroundOnly = true
+		}
 		if incoming.AllowedAppsSet {
 			merged.AllowedApps = cleanAllowedApps(incoming.AllowedApps)
 		} else {
@@ -131,6 +139,7 @@ func SavePersistedConfig(configPath string, incoming PersistedConfig, merge bool
 		merged.NoFileTools = incoming.NoFileTools
 		merged.ComputerUse = incoming.ComputerUse
 		merged.ComputerUseOnly = incoming.ComputerUseOnly
+		merged.BackgroundOnly = incoming.BackgroundOnly
 		if merged.ComputerUseOnly {
 			merged.ComputerUse = true
 		}

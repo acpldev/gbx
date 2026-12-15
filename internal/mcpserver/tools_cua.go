@@ -217,7 +217,7 @@ func (s *Server) registerCUATools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_act",
-		Description: "Perform a desktop UI action on macOS. Prefer Accessibility actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles or window_id (works in background without moving the mouse). Also supports 'open_app'/'quit_app' and coordinate actions ('click', 'double_click', 'right_click', 'drag', 'scroll', 'type', 'hotkey', 'wait') with coord_space='window'|'image'|'screen'. Supports screenshot_after/inspect_after to verify in one call.",
+		Description: "Perform a desktop UI action on macOS. Background-first by default: never steals focus or moves the physical mouse unless activate=true or background=false is explicitly requested (and restore_focus=true restores your previous app afterward). Prefer Accessibility actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles or window_id; coordinate 'click' first tries background AX hit-testing, 'hotkey' first tries background AX menu shortcuts, and 'scroll'/'type' use PID-targeted delivery without moving the cursor or touching the clipboard. Also supports 'open_app'/'quit_app', 'double_click', 'right_click', 'drag', 'wait', and screenshot_after/inspect_after to verify in one call.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
@@ -260,7 +260,7 @@ func (s *Server) registerCUATools() {
 			"text":   {Type: "string", Description: "UTF-8/CJK text for 'set_value' or 'type'."},
 			"method": {
 				Type:        "string",
-				Description: "Text entry strategy for 'type': 'auto' (default: AX set_value -> unicode/paste), 'keystrokes', or 'paste' (preserves clipboard).",
+				Description: "Text entry strategy for 'type': 'auto' (default: AX set_value/AXSelectedText -> PID unicode keystrokes in background, or paste in foreground), 'keystrokes', or 'paste' (foreground clipboard paste; blocked in --background-only mode).",
 				Enum:        []string{"auto", "keystrokes", "paste"},
 			},
 			"clear":       {Type: "boolean", Description: "Clear existing text before typing/setting value."},
@@ -282,15 +282,19 @@ func (s *Server) registerCUATools() {
 			},
 			"background": {
 				Type:        "boolean",
-				Description: "Attempt background process-targeted delivery without raising the window (default false for coordinate clicks; AX press/set_value/menu always run in background).",
+				Description: "Run in background without stealing focus or moving the physical mouse (default true). Set false or activate=true only when an app ignores background AX/PID events.",
 			},
 			"activate": {
 				Type:        "boolean",
-				Description: "Explicitly activate target app before acting.",
+				Description: "Explicitly bring the target app to the foreground before acting (default false; blocked in --background-only mode).",
+			},
+			"restore_focus": {
+				Type:        "boolean",
+				Description: "Restore the previously active application after a foreground action finishes (default true when foreground activation occurs, except for activate/raise/open_app).",
 			},
 			"restore_cursor": {
 				Type:        "boolean",
-				Description: "Restore physical mouse pointer after coordinate actions (default true).",
+				Description: "Restore physical mouse pointer after foreground coordinate actions (default true).",
 			},
 			"wait_ms": {
 				Type:        "integer",
@@ -323,12 +327,17 @@ func nonNilStrings(in []string) []string {
 }
 
 func (s *Server) callCUA(ctx context.Context, op string, params map[string]any) (json.RawMessage, error) {
-	merged := make(map[string]any, len(params)+1)
+	merged := make(map[string]any, len(params)+2)
 	for k, v := range params {
 		merged[k] = v
 	}
 	if _, exists := merged["allowed_apps"]; !exists {
 		merged["allowed_apps"] = nonNilStrings(s.allowedApps)
+	}
+	if s.backgroundOnly {
+		merged["background_only"] = true
+	} else if _, exists := merged["background_only"]; !exists {
+		merged["background_only"] = false
 	}
 	return s.cua.Call(ctx, op, merged)
 }
@@ -489,6 +498,7 @@ func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (st
 	return marshalToolJSON(map[string]any{
 		"accessibility":    parsed.Accessibility,
 		"screen_recording": parsed.ScreenRecording,
+		"background_only":  s.backgroundOnly,
 		"allowed_apps":     nonNilStrings(s.allowedApps),
 		"windows":          filtered,
 	})
@@ -630,6 +640,36 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 	}
 	if s.isSnapshotRefBlocked(ref) {
 		return toolOutput{}, fmt.Errorf("ui ref %q belongs to a blocked or non-permitted application", strings.TrimSpace(ref))
+	}
+
+	if s.backgroundOnly {
+		if action == "activate" || action == "raise" {
+			return toolOutput{}, fmt.Errorf("action %q requires foreground activation, which is blocked in --background-only mode", action)
+		}
+		if action == "drag" || action == "move" {
+			return toolOutput{}, fmt.Errorf("action %q requires physical mouse/foreground input, which is blocked in --background-only mode", action)
+		}
+		if actFlag, ok := args["activate"].(bool); ok && actFlag {
+			return toolOutput{}, errors.New("activate=true is blocked in --background-only mode")
+		}
+		if bgFlag, ok := args["background"].(bool); ok && !bgFlag {
+			return toolOutput{}, errors.New("background=false is blocked in --background-only mode")
+		}
+		if action == "type" {
+			if method, _ := args["method"].(string); strings.EqualFold(strings.TrimSpace(method), "paste") {
+				return toolOutput{}, errors.New("type with method='paste' modifies the global clipboard and is blocked in --background-only mode; use method='auto' or action='set_value'")
+			}
+			hasCoords := args["x"] != nil && args["y"] != nil
+			if strings.TrimSpace(ref) == "" && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" && !hasCoords {
+				return toolOutput{}, errors.New("type in --background-only mode requires ref, window_id, app, pid, or coordinates so text is never sent to the user's active window")
+			}
+		}
+		if action == "hotkey" && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" {
+			return toolOutput{}, errors.New("hotkey in --background-only mode requires window_id, app, or pid so keystrokes are never sent to the user's active window")
+		}
+		args["background"] = true
+		args["activate"] = false
+		args["background_only"] = true
 	}
 
 	hasWaitQuery := args["wait_for_query"] != nil && strings.TrimSpace(fmt.Sprint(args["wait_for_query"])) != ""

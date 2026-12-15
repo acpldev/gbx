@@ -48,6 +48,7 @@ type serveOptions struct {
 	noShell        bool
 	computerUse    bool
 	noComputerUse  bool
+	backgroundOnly bool
 	allowedApps    []string
 	lockWorkspaces bool
 	socket         string
@@ -83,6 +84,7 @@ func addServeFlags(cmd *cobra.Command, opts *serveOptions, defaultOpen, allowAut
 	flags.BoolVar(&opts.noShell, "no-shell", false, locale.T("禁用页面终端（覆盖 --shell）", "Do not offer a terminal in the page; overrides --shell"))
 	flags.BoolVar(&opts.computerUse, "computer-use", true, locale.T("默认自动向 Grok Build 会话注入 gbx 内置开源 Computer Use（支持 macOS 桌面与 Android/iOS 移动设备，零配置即用；使用 --no-computer-use 可关闭）", "Automatically inject gbx's built-in open-source Computer Use (macOS desktop + Android/iOS mobile) into Grok Build sessions by default (use --no-computer-use to disable)"))
 	flags.BoolVar(&opts.noComputerUse, "no-computer-use", false, locale.T("禁用自动注入 Computer Use（覆盖 --computer-use）", "Do not auto-inject Computer Use into Grok Build sessions; overrides --computer-use"))
+	flags.BoolVar(&opts.backgroundOnly, "background-only", false, locale.T("Computer Use 严格后台免打扰模式：禁止任何前台激活与物理鼠标拖动（也可设 GBX_CUA_BACKGROUND_ONLY=1）", "Strict background-only Computer Use mode: forbid foreground app activation and physical mouse drag/move (or set GBX_CUA_BACKGROUND_ONLY=1)"))
 	flags.StringArrayVar(&opts.allowedApps, "allow-app", nil, locale.T("限定 Computer Use 允许操作的 macOS 应用名称或 Bundle ID（可重复指定）", "Restrict Computer Use desktop control to specific macOS app names or bundle IDs (repeatable)"))
 	flags.BoolVar(&opts.lockWorkspaces, "lock-workspaces", false, locale.T("锁定项目列表，禁止从页面添加目录", "Serve only --workspace / --workspace-root folders; disallow adding others from the page"))
 	flags.StringVar(&opts.socket, "socket", "", locale.T("改为监听本机 Unix socket（不带路径时使用 ~/.gbx/serve/gbx.sock）", "Listen on a local Unix socket instead of TCP (no value: ~/.gbx/serve/gbx.sock)"))
@@ -325,23 +327,24 @@ func runServeServer(cmd *cobra.Command, opts *serveOptions, args []string, mode 
 	}
 
 	cfg := webui.Config{
-		Token:           token,
-		RequireToken:    socket == "",
-		Workspaces:      opts.workspaces,
-		WorkspaceRoots:  opts.workspaceRoots,
-		MaxConcurrency:  opts.maxConcurrency,
-		DefaultProvider: opts.providerName,
-		DefaultModel:    opts.model,
-		DefaultEffort:   opts.effort,
-		Version:         Version,
-		SelfBinary:      selfBinary(),
-		LatestVersion:   selfupdate.FetchLatestReleaseVersion,
-		Shell:           opts.shell && !opts.noShell,
-		ComputerUse:     opts.computerUse && !opts.noComputerUse && !computerUseDisabledByEnv(),
-		AllowedApps:     opts.allowedApps,
-		LockWorkspaces:  opts.lockWorkspaces,
-		BasePath:        opts.basePath,
-		Sandbox:         opts.sandbox,
+		Token:                     token,
+		RequireToken:              socket == "",
+		Workspaces:                opts.workspaces,
+		WorkspaceRoots:            opts.workspaceRoots,
+		MaxConcurrency:            opts.maxConcurrency,
+		DefaultProvider:           opts.providerName,
+		DefaultModel:              opts.model,
+		DefaultEffort:             opts.effort,
+		Version:                   Version,
+		SelfBinary:                selfBinary(),
+		LatestVersion:             selfupdate.FetchLatestReleaseVersion,
+		Shell:                     opts.shell && !opts.noShell,
+		ComputerUse:               opts.computerUse && !opts.noComputerUse && !computerUseDisabledByEnv(),
+		ComputerUseBackgroundOnly: opts.backgroundOnly || computerUseBackgroundOnlyByEnv(),
+		AllowedApps:               opts.allowedApps,
+		LockWorkspaces:            opts.lockWorkspaces,
+		BasePath:                  opts.basePath,
+		Sandbox:                   opts.sandbox,
 	}
 	if enableAutoExit {
 		cfg.AutoExitGrace = exitGrace
@@ -557,6 +560,9 @@ func runServeStart(cmd *cobra.Command, opts *serveOptions, args []string) error 
 	}
 	if !opts.computerUse || opts.noComputerUse {
 		daemonArgs = append(daemonArgs, "--no-computer-use")
+	}
+	if opts.backgroundOnly {
+		daemonArgs = append(daemonArgs, "--background-only")
 	}
 	for _, app := range opts.allowedApps {
 		if trimmed := strings.TrimSpace(app); trimmed != "" {
