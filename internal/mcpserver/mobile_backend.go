@@ -46,6 +46,7 @@ type MobileListRequest struct {
 
 type MobileCapabilities struct {
 	ADBPath               string `json:"adb_path,omitempty"`
+	AndroidTouchAgent     bool   `json:"android_touch_agent,omitempty"`
 	EmulatorPath          string `json:"emulator_path,omitempty"`
 	SimctlAvailable       bool   `json:"simctl_available"`
 	DevicectlAvailable    bool   `json:"devicectl_available"`
@@ -106,6 +107,7 @@ type MobileInspectResult struct {
 	Backend      string       `json:"backend"`
 	DeviceWidth  int          `json:"device_width,omitempty"`
 	DeviceHeight int          `json:"device_height,omitempty"`
+	Orientation  string       `json:"orientation,omitempty"`
 	NodeCount    int          `json:"node_count"`
 	Truncated    bool         `json:"truncated"`
 	Hint         string       `json:"hint,omitempty"`
@@ -120,15 +122,20 @@ type MobileRegion struct {
 }
 
 type MobileScreenshotRequest struct {
-	DeviceID        string        `json:"device_id,omitempty"`
-	Platform        string        `json:"platform,omitempty"`
-	MaxDim          int           `json:"max_dim,omitempty"`
-	Format          string        `json:"format,omitempty"` // "png" | "jpeg"
-	Region          *MobileRegion `json:"region,omitempty"`
-	Annotate        bool          `json:"annotate,omitempty"`
-	InteractiveOnly *bool         `json:"interactive_only,omitempty"`
-	Query           string        `json:"query,omitempty"`
-	WDAURL          string        `json:"wda_url,omitempty"`
+	DeviceID        string            `json:"device_id,omitempty"`
+	Platform        string            `json:"platform,omitempty"`
+	MaxDim          int               `json:"max_dim,omitempty"`
+	Format          string            `json:"format,omitempty"` // "png" | "jpeg"
+	Region          *MobileRegion     `json:"region,omitempty"`
+	Annotate        bool              `json:"annotate,omitempty"`
+	InteractiveOnly *bool             `json:"interactive_only,omitempty"`
+	Query           string            `json:"query,omitempty"`
+	Grid            bool              `json:"grid,omitempty"`
+	GridStep        int               `json:"grid_step,omitempty"`
+	Markers         []MobileMarker    `json:"markers,omitempty"`
+	Lines           []MobileGuideLine `json:"lines,omitempty"`
+	ShowTouches     *bool             `json:"show_touches,omitempty"`
+	WDAURL          string            `json:"wda_url,omitempty"`
 }
 
 type MobileScreenshotResult struct {
@@ -137,6 +144,7 @@ type MobileScreenshotResult struct {
 	Backend        string                   `json:"backend"`
 	DeviceWidth    int                      `json:"device_width"`
 	DeviceHeight   int                      `json:"device_height"`
+	Orientation    string                   `json:"orientation,omitempty"`
 	CropX          int                      `json:"crop_x,omitempty"`
 	CropY          int                      `json:"crop_y,omitempty"`
 	ImageWidth     int                      `json:"image_width"`
@@ -145,6 +153,9 @@ type MobileScreenshotResult struct {
 	ScaleY         float64                  `json:"scale_y"`
 	MimeType       string                   `json:"mime_type"`
 	Bytes          int                      `json:"bytes"`
+	Grid           bool                     `json:"grid,omitempty"`
+	GridStep       int                      `json:"grid_step,omitempty"`
+	ActiveTouches  []MobileActiveTouch      `json:"active_touches,omitempty"`
 	Annotated      bool                     `json:"annotated,omitempty"`
 	Snapshot       int                      `json:"snapshot,omitempty"`
 	AnnotatedCount int                      `json:"annotated_count,omitempty"`
@@ -152,34 +163,52 @@ type MobileScreenshotResult struct {
 	ImageBase64    string                   `json:"image_base64,omitempty"`
 }
 
+type MobilePathPoint struct {
+	X          float64 `json:"x"`
+	Y          float64 `json:"y"`
+	DurationMs int     `json:"duration_ms,omitempty"`
+	HoldMs     int     `json:"hold_ms,omitempty"`
+}
+
 type MobileActRequest struct {
-	Action          string   `json:"action"`
-	DeviceID        string   `json:"device_id,omitempty"`
-	Platform        string   `json:"platform,omitempty"`
-	Ref             string   `json:"ref,omitempty"`
-	CoordSpace      string   `json:"coord_space,omitempty"` // "device" | "image" | "percent"
-	X               *float64 `json:"x,omitempty"`
-	Y               *float64 `json:"y,omitempty"`
-	FromX           *float64 `json:"from_x,omitempty"`
-	FromY           *float64 `json:"from_y,omitempty"`
-	ToX             *float64 `json:"to_x,omitempty"`
-	ToY             *float64 `json:"to_y,omitempty"`
-	Direction       string   `json:"direction,omitempty"` // "up" | "down" | "left" | "right"
-	Distance        float64  `json:"distance,omitempty"`  // 0.1..0.9 for directional swipe
-	DurationMs      int      `json:"duration_ms,omitempty"`
-	Text            string   `json:"text,omitempty"`
-	Clear           bool     `json:"clear,omitempty"`
-	PressEnter      bool     `json:"press_enter,omitempty"`
-	Key             string   `json:"key,omitempty"`
-	App             string   `json:"app,omitempty"`
-	URL             string   `json:"url,omitempty"`
-	WaitMs          int      `json:"wait_ms,omitempty"`
-	WaitForQuery    string   `json:"wait_for_query,omitempty"`
-	WaitUntil       string   `json:"wait_until,omitempty"` // "present" | "gone"
-	TimeoutMs       int      `json:"timeout_ms,omitempty"`
-	InspectAfter    bool     `json:"inspect_after,omitempty"`
-	ScreenshotAfter bool     `json:"screenshot_after,omitempty"`
-	WDAURL          string   `json:"wda_url,omitempty"`
+	Action           string            `json:"action"`
+	DeviceID         string            `json:"device_id,omitempty"`
+	Platform         string            `json:"platform,omitempty"`
+	Ref              string            `json:"ref,omitempty"`
+	CoordSpace       string            `json:"coord_space,omitempty"` // "device" | "image" | "percent"
+	X                *float64          `json:"x,omitempty"`
+	Y                *float64          `json:"y,omitempty"`
+	DX               *float64          `json:"dx,omitempty"`
+	DY               *float64          `json:"dy,omitempty"`
+	PointerID        int               `json:"pointer_id,omitempty"`
+	AllPointers      bool              `json:"all_pointers,omitempty"`
+	FromX            *float64          `json:"from_x,omitempty"`
+	FromY            *float64          `json:"from_y,omitempty"`
+	ToX              *float64          `json:"to_x,omitempty"`
+	ToY              *float64          `json:"to_y,omitempty"`
+	Points           []MobilePathPoint `json:"points,omitempty"`
+	Direction        string            `json:"direction,omitempty"` // "up" | "down" | "left" | "right"
+	Distance         float64           `json:"distance,omitempty"`  // 0.1..0.9 for directional swipe / pinch
+	Scale            float64           `json:"scale,omitempty"`     // >1 zoom in, <1 zoom out for pinch
+	DurationMs       int               `json:"duration_ms,omitempty"`
+	HoldStartMs      int               `json:"hold_start_ms,omitempty"`
+	HoldEndMs        int               `json:"hold_end_ms,omitempty"`
+	Text             string            `json:"text,omitempty"`
+	Clear            bool              `json:"clear,omitempty"`
+	PressEnter       bool              `json:"press_enter,omitempty"`
+	Key              string            `json:"key,omitempty"`
+	App              string            `json:"app,omitempty"`
+	URL              string            `json:"url,omitempty"`
+	WaitMs           int               `json:"wait_ms,omitempty"`
+	WaitForQuery     string            `json:"wait_for_query,omitempty"`
+	WaitUntil        string            `json:"wait_until,omitempty"` // "present" | "gone"
+	TimeoutMs        int               `json:"timeout_ms,omitempty"`
+	InspectAfter     bool              `json:"inspect_after,omitempty"`
+	ScreenshotAfter  bool              `json:"screenshot_after,omitempty"`
+	ScreenshotGrid   bool              `json:"screenshot_grid,omitempty"`
+	ScreenshotFormat string            `json:"screenshot_format,omitempty"`
+	ScreenshotMaxDim int               `json:"screenshot_max_dim,omitempty"`
+	WDAURL           string            `json:"wda_url,omitempty"`
 }
 
 type MobileActResult struct {
@@ -248,23 +277,28 @@ func (osMobileCmdRunner) Run(ctx context.Context, stdin []byte, name string, arg
 }
 
 type defaultMobileBackend struct {
-	cua            CUABackend
-	allowMacApp    func(appName, bundleName, bundleID string) bool
-	backgroundOnly bool
-	runner         mobileCmdRunner
-	httpClient     *http.Client
+	cua                 CUABackend
+	allowMacApp         func(appName, bundleName, bundleID string) bool
+	backgroundOnly      bool
+	runner              mobileCmdRunner
+	httpClient          *http.Client
+	androidAgentFactory func(ctx context.Context, adbPath, serial string) (androidTouchClient, error)
 
-	mu           sync.Mutex
-	snapshotSeq  int
-	snapshots    map[string]map[int]map[string]mobileRefEntry // deviceID -> snapID -> ref -> entry
-	latestRefs   map[string]map[string]mobileRefEntry         // deviceID -> ref -> entry
-	lastShots    map[string]mobileShotMeta                    // deviceID -> last screenshot meta
-	deviceSizes  map[string][2]int                            // deviceID -> [w, h]
-	wdaSessionID map[string]string                            // baseURL -> cached WDA session ID
-	simHostOnce  sync.Once
-	simHostApp   string
-	cachedListAt time.Time
-	cachedList   MobileListResult
+	mu                 sync.Mutex
+	snapshotSeq        int
+	snapshots          map[string]map[int]map[string]mobileRefEntry // deviceID -> snapID -> ref -> entry
+	latestRefs         map[string]map[string]mobileRefEntry         // deviceID -> ref -> entry
+	lastShots          map[string]mobileShotMeta                    // deviceID -> last screenshot meta
+	deviceSizes        map[string][2]int                            // deviceID -> [w, h]
+	wdaSessionID       map[string]string                            // baseURL -> cached WDA session ID
+	androidAgents      map[string]androidTouchClient                // serial -> live GbxTouchAgent
+	androidAgentFailed map[string]time.Time                         // serial -> last startup failure time
+	activeTouches      map[string]map[int][2]float64                // serial -> pointerID -> [x, y] in device px
+	rawScreencapBad    map[string]bool                              // serial -> raw screencap unsupported
+	simHostOnce        sync.Once
+	simHostApp         string
+	cachedListAt       time.Time
+	cachedList         MobileListResult
 }
 
 func newDefaultMobileBackend(cua CUABackend, allowMacApp func(appName, bundleName, bundleID string) bool) *defaultMobileBackend {
@@ -284,15 +318,183 @@ func newDefaultMobileBackend(cua CUABackend, allowMacApp func(appName, bundleNam
 				return nil
 			},
 		},
-		snapshots:    map[string]map[int]map[string]mobileRefEntry{},
-		latestRefs:   map[string]map[string]mobileRefEntry{},
-		lastShots:    map[string]mobileShotMeta{},
-		deviceSizes:  map[string][2]int{},
-		wdaSessionID: map[string]string{},
+		snapshots:          map[string]map[int]map[string]mobileRefEntry{},
+		latestRefs:         map[string]map[string]mobileRefEntry{},
+		lastShots:          map[string]mobileShotMeta{},
+		deviceSizes:        map[string][2]int{},
+		wdaSessionID:       map[string]string{},
+		androidAgents:      map[string]androidTouchClient{},
+		androidAgentFailed: map[string]time.Time{},
+		activeTouches:      map[string]map[int][2]float64{},
+		rawScreencapBad:    map[string]bool{},
 	}
 }
 
-func (b *defaultMobileBackend) Close() error { return nil }
+func (b *defaultMobileBackend) Close() error {
+	b.mu.Lock()
+	agents := make([]androidTouchClient, 0, len(b.androidAgents))
+	for serial, agent := range b.androidAgents {
+		if agent != nil {
+			agents = append(agents, agent)
+		}
+		delete(b.androidAgents, serial)
+	}
+	b.activeTouches = map[string]map[int][2]float64{}
+	b.mu.Unlock()
+
+	for _, a := range agents {
+		_ = a.Close()
+	}
+	return nil
+}
+
+func mobileOrientation(w, h int) string {
+	if w <= 0 || h <= 0 {
+		return ""
+	}
+	if w > h {
+		return "landscape"
+	}
+	return "portrait"
+}
+
+func (b *defaultMobileBackend) getAndroidTouchClient(ctx context.Context, adbPath, serial string) (androidTouchClient, error) {
+	b.mu.Lock()
+	if existing := b.androidAgents[serial]; existing != nil {
+		b.mu.Unlock()
+		return existing, nil
+	}
+	if failedAt, ok := b.androidAgentFailed[serial]; ok && time.Since(failedAt) < androidAgentRetryWindow {
+		b.mu.Unlock()
+		return nil, errors.New("android touch agent temporarily unavailable; using adb input fallback")
+	}
+	factory := b.androidAgentFactory
+	b.mu.Unlock()
+
+	var (
+		client androidTouchClient
+		err    error
+	)
+	if factory != nil {
+		client, err = factory(ctx, adbPath, serial)
+	} else {
+		client, err = startExecAndroidTouchClient(ctx, b.runner, adbPath, serial)
+	}
+	if err != nil {
+		b.mu.Lock()
+		b.androidAgentFailed[serial] = time.Now()
+		b.mu.Unlock()
+		return nil, err
+	}
+
+	b.mu.Lock()
+	if prev := b.androidAgents[serial]; prev != nil {
+		b.mu.Unlock()
+		_ = client.Close()
+		return prev, nil
+	}
+	b.androidAgents[serial] = client
+	delete(b.androidAgentFailed, serial)
+	b.mu.Unlock()
+
+	if w, h, _ := client.DisplayInfo(); w > 0 && h > 0 {
+		b.rememberDeviceSize(serial, w, h)
+	}
+	return client, nil
+}
+
+func (b *defaultMobileBackend) getLiveAndroidTouchClient(serial string) androidTouchClient {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.androidAgents[serial]
+}
+
+func (b *defaultMobileBackend) dropAndroidTouchClient(serial string, expected androidTouchClient) {
+	b.mu.Lock()
+	cur := b.androidAgents[serial]
+	if cur != nil && (expected == nil || cur == expected) {
+		delete(b.androidAgents, serial)
+		delete(b.activeTouches, serial)
+	} else {
+		cur = nil
+	}
+	b.mu.Unlock()
+	if cur != nil {
+		_ = cur.Close()
+	}
+}
+
+func (b *defaultMobileBackend) setActiveTouch(serial string, pointerID int, x, y float64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.activeTouches == nil {
+		b.activeTouches = map[string]map[int][2]float64{}
+	}
+	m := b.activeTouches[serial]
+	if m == nil {
+		m = map[int][2]float64{}
+		b.activeTouches[serial] = m
+	}
+	m[pointerID] = [2]float64{x, y}
+}
+
+func (b *defaultMobileBackend) getActiveTouch(serial string, pointerID int) (float64, float64, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m := b.activeTouches[serial]
+	if m == nil {
+		return 0, 0, false
+	}
+	pt, ok := m[pointerID]
+	return pt[0], pt[1], ok
+}
+
+func (b *defaultMobileBackend) clearActiveTouch(serial string, pointerID int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if m := b.activeTouches[serial]; m != nil {
+		delete(m, pointerID)
+		if len(m) == 0 {
+			delete(b.activeTouches, serial)
+		}
+	}
+}
+
+func (b *defaultMobileBackend) clearAllActiveTouches(serial string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.activeTouches, serial)
+}
+
+func (b *defaultMobileBackend) snapshotActiveTouches(serial string, meta *mobileShotMeta) []MobileActiveTouch {
+	b.mu.Lock()
+	m := b.activeTouches[serial]
+	if len(m) == 0 {
+		b.mu.Unlock()
+		return nil
+	}
+	ids := make([]int, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	out := make([]MobileActiveTouch, 0, len(ids))
+	for _, id := range ids {
+		pt := m[id]
+		t := MobileActiveTouch{
+			PointerID: id,
+			X:         math.Round(pt[0]*10) / 10,
+			Y:         math.Round(pt[1]*10) / 10,
+		}
+		if meta != nil && meta.ScaleX > 0 && meta.ScaleY > 0 {
+			t.ImageX = math.Round(((pt[0]-float64(meta.CropX))/meta.ScaleX)*10) / 10
+			t.ImageY = math.Round(((pt[1]-float64(meta.CropY))/meta.ScaleY)*10) / 10
+		}
+		out = append(out, t)
+	}
+	b.mu.Unlock()
+	return out
+}
 
 // ── Binary & Capability Discovery ────────────────────────────────────────────
 
@@ -527,10 +729,12 @@ func (b *defaultMobileBackend) ListDevices(ctx context.Context, req MobileListRe
 		return MobileListResult{}, wdaErr
 	}
 
+	adbPath := findADBPath()
 	caps := MobileCapabilities{
-		ADBPath:      findADBPath(),
-		EmulatorPath: findAndroidEmulatorPath(),
-		IDBAvailable: findIDBPath() != "",
+		ADBPath:           adbPath,
+		AndroidTouchAgent: adbPath != "" && len(androidTouchAgentJAR) > 0,
+		EmulatorPath:      findAndroidEmulatorPath(),
+		IDBAvailable:      findIDBPath() != "",
 	}
 	xcrun := findXcrunPath()
 	if xcrun != "" {
@@ -992,6 +1196,10 @@ func (b *defaultMobileBackend) inspectAndroid(ctx context.Context, dev MobileDev
 	if len(recordSnapshot) == 0 || recordSnapshot[0] {
 		snapID = b.storeMobileSnapshot(dev.DeviceID, dev.Platform, nodes, nil, 0)
 	}
+	hint := ""
+	if query == "" && isSparseCanvasNodes(nodes) {
+		hint = "Sparse Accessibility tree (likely an OpenGL/Unity game canvas or WebView). Prefer mobile_screenshot(grid=true, format='jpeg') and stateful mobile_act actions (touch_down, touch_move with dx/dy, touch_up, touch_path) for precise visual control."
+	}
 	return MobileInspectResult{
 		Snapshot:     snapID,
 		DeviceID:     dev.DeviceID,
@@ -999,10 +1207,34 @@ func (b *defaultMobileBackend) inspectAndroid(ctx context.Context, dev MobileDev
 		Backend:      "adb",
 		DeviceWidth:  devW,
 		DeviceHeight: devH,
+		Orientation:  mobileOrientation(devW, devH),
 		NodeCount:    len(nodes),
 		Truncated:    truncated,
+		Hint:         hint,
 		Nodes:        nodes,
 	}, nil
+}
+
+func isSparseCanvasNodes(nodes []MobileNode) bool {
+	if len(nodes) == 0 {
+		return true
+	}
+	if len(nodes) > 2 {
+		return false
+	}
+	for _, n := range nodes {
+		if strings.TrimSpace(n.Text) != "" || strings.TrimSpace(n.Description) != "" || n.Editable {
+			return false
+		}
+		role := strings.ToLower(strings.TrimSpace(n.Role))
+		switch role {
+		case "view", "viewgroup", "framelayout", "linearlayout", "surfaceview", "glsurfaceview", "textureview", "webview":
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 var androidBoundsRE = regexp.MustCompile(`\[(\d+),(\d+)\]\[(\d+),(\d+)\]`)
@@ -1187,6 +1419,18 @@ func parseAndroidUIHierarchyXML(raw []byte, query string, interactiveOnly bool, 
 }
 
 func (b *defaultMobileBackend) getAndroidScreenSize(ctx context.Context, adbPath, serial string) (int, int) {
+	if agent := b.getLiveAndroidTouchClient(serial); agent != nil {
+		qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := agent.Command(qCtx, "DISPLAY")
+		cancel()
+		if err == nil {
+			if w, h, _ := parseAgentDisplayTuple(resp); w > 0 && h > 0 {
+				b.rememberDeviceSize(serial, w, h)
+				return w, h
+			}
+		}
+	}
+
 	b.mu.Lock()
 	if sz, ok := b.deviceSizes[serial]; ok && sz[0] > 0 && sz[1] > 0 {
 		b.mu.Unlock()
@@ -1196,13 +1440,14 @@ func (b *defaultMobileBackend) getAndroidScreenSize(ctx context.Context, adbPath
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	out, _, err := b.runner.Run(cmdCtx, nil, adbPath, "-s", serial, "shell", "wm", "size")
+	out, _, err := b.runner.Run(cmdCtx, nil, adbPath, "-s", serial, "shell", "wm size; dumpsys input 2>/dev/null | grep -m 1 -E 'SurfaceOrientation|mCurrentRotation' || true")
 	if err != nil {
 		return 0, 0
 	}
+	text := string(out)
 	var w, h int
 	re := regexp.MustCompile(`(\d+)x(\d+)`)
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(text, "\n") {
 		if m := re.FindStringSubmatch(line); len(m) == 3 {
 			pw, _ := strconv.Atoi(m[1])
 			ph, _ := strconv.Atoi(m[2])
@@ -1213,6 +1458,9 @@ func (b *defaultMobileBackend) getAndroidScreenSize(ctx context.Context, adbPath
 				}
 			}
 		}
+	}
+	if rot, ok := parseAndroidRotation(text); ok && (rot == 1 || rot == 3) && w > 0 && h > 0 && w < h {
+		w, h = h, w
 	}
 	if w > 0 && h > 0 {
 		b.rememberDeviceSize(serial, w, h)
@@ -1838,6 +2086,7 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 	}
 
 	var rawPNG []byte
+	var decodedImg image.Image
 	backendName := dev.Backend
 
 	switch dev.Platform {
@@ -1845,14 +2094,31 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 		if caps.ADBPath == "" {
 			return MobileScreenshotResult{}, errors.New("adb binary not found")
 		}
-		cmdCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-		out, stderr, err := b.runner.Run(cmdCtx, nil, caps.ADBPath, "-s", dev.DeviceID, "exec-out", "screencap", "-p")
-		if err != nil || len(out) < 8 {
-			return MobileScreenshotResult{}, fmt.Errorf("adb screencap failed: %v (%s)", err, strings.TrimSpace(string(stderr)))
+		if isFastRawScreencapSerial(dev.DeviceID) && !b.isRawScreencapBad(dev.DeviceID) {
+			rawCtx, rawCancel := context.WithTimeout(ctx, 8*time.Second)
+			rawOut, _, rawErr := b.runner.Run(rawCtx, nil, caps.ADBPath, "-s", dev.DeviceID, "exec-out", "screencap")
+			rawCancel()
+			if rawErr == nil {
+				if rgba, ok := decodeAndroidRawScreencap(rawOut); ok {
+					decodedImg = rgba
+					backendName = "adb+raw"
+				} else {
+					b.markRawScreencapBad(dev.DeviceID)
+				}
+			} else {
+				b.markRawScreencapBad(dev.DeviceID)
+			}
 		}
-		rawPNG = out
-		backendName = "adb"
+		if decodedImg == nil {
+			cmdCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			out, stderr, err := b.runner.Run(cmdCtx, nil, caps.ADBPath, "-s", dev.DeviceID, "exec-out", "screencap", "-p")
+			if err != nil || len(out) < 8 {
+				return MobileScreenshotResult{}, fmt.Errorf("adb screencap failed: %v (%s)", err, strings.TrimSpace(string(stderr)))
+			}
+			rawPNG = out
+			backendName = "adb"
+		}
 
 	case "ios":
 		switch {
@@ -1923,6 +2189,7 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 					Backend:      "mirroring",
 					DeviceWidth:  devW,
 					DeviceHeight: devH,
+					Orientation:  mobileOrientation(devW, devH),
 					ImageWidth:   wShot.ImageWidth,
 					ImageHeight:  wShot.ImageHeight,
 					ScaleX:       wShot.ScaleX,
@@ -1943,7 +2210,12 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 	var overlaySnap int
 	if req.Annotate {
 		// Decode size first so inspect knows device dimensions even on first shot.
-		if cfg, derr := png.DecodeConfig(bytes.NewReader(rawPNG)); derr == nil && cfg.Width > 0 && cfg.Height > 0 {
+		if decodedImg != nil {
+			bnds := decodedImg.Bounds()
+			if bnds.Dx() > 0 && bnds.Dy() > 0 {
+				b.rememberDeviceSize(dev.DeviceID, bnds.Dx(), bnds.Dy())
+			}
+		} else if cfg, derr := png.DecodeConfig(bytes.NewReader(rawPNG)); derr == nil && cfg.Width > 0 && cfg.Height > 0 {
 			b.rememberDeviceSize(dev.DeviceID, cfg.Width, cfg.Height)
 		}
 		interactiveOnly := true
@@ -1963,13 +2235,57 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 		}
 	}
 
-	res, meta, err := processMobileScreenshotBytesWithNodes(rawPNG, dev.DeviceID, dev.Platform, backendName, maxDim, format, req.Region, req.Annotate, overlaySnap, overlayNodes)
+	if decodedImg == nil {
+		decodedImg, _, err = image.Decode(bytes.NewReader(rawPNG))
+		if err != nil {
+			return MobileScreenshotResult{}, fmt.Errorf("decode mobile screenshot: %w", err)
+		}
+	}
+
+	showTouches := true
+	if req.ShowTouches != nil {
+		showTouches = *req.ShowTouches
+	}
+	touches := b.snapshotActiveTouches(dev.DeviceID, nil)
+
+	res, meta, err := processMobileScreenshotImage(decodedImg, mobileScreenshotOpts{
+		DeviceID:      dev.DeviceID,
+		Platform:      dev.Platform,
+		Backend:       backendName,
+		MaxDim:        maxDim,
+		Format:        format,
+		Region:        req.Region,
+		Annotate:      req.Annotate,
+		SnapID:        overlaySnap,
+		Nodes:         overlayNodes,
+		Grid:          req.Grid,
+		GridStep:      req.GridStep,
+		Markers:       req.Markers,
+		Lines:         req.Lines,
+		ActiveTouches: touches,
+		ShowTouches:   showTouches,
+	})
 	if err != nil {
 		return MobileScreenshotResult{}, err
 	}
 	b.rememberDeviceSize(dev.DeviceID, meta.DeviceWidth, meta.DeviceHeight)
 	b.rememberShot(dev.DeviceID, meta)
 	return res, nil
+}
+
+func (b *defaultMobileBackend) isRawScreencapBad(serial string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rawScreencapBad[serial]
+}
+
+func (b *defaultMobileBackend) markRawScreencapBad(serial string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rawScreencapBad == nil {
+		b.rawScreencapBad = map[string]bool{}
+	}
+	b.rawScreencapBad[serial] = true
 }
 
 func (b *defaultMobileBackend) captureSimctlPNG(ctx context.Context, xcrun, udid string) ([]byte, error) {
@@ -2033,6 +2349,24 @@ func (b *defaultMobileBackend) captureWDAPNG(ctx context.Context, wdaURL string)
 	return base64.StdEncoding.DecodeString(env.Value)
 }
 
+type mobileScreenshotOpts struct {
+	DeviceID      string
+	Platform      string
+	Backend       string
+	MaxDim        int
+	Format        string
+	Region        *MobileRegion
+	Annotate      bool
+	SnapID        int
+	Nodes         []MobileNode
+	Grid          bool
+	GridStep      int
+	Markers       []MobileMarker
+	Lines         []MobileGuideLine
+	ActiveTouches []MobileActiveTouch
+	ShowTouches   bool
+}
+
 func processMobileScreenshotBytes(raw []byte, deviceID, platform, backend string, maxDim int, format string, region *MobileRegion) (MobileScreenshotResult, mobileShotMeta, error) {
 	return processMobileScreenshotBytesWithNodes(raw, deviceID, platform, backend, maxDim, format, region, false, 0, nil)
 }
@@ -2042,6 +2376,20 @@ func processMobileScreenshotBytesWithNodes(raw []byte, deviceID, platform, backe
 	if err != nil {
 		return MobileScreenshotResult{}, mobileShotMeta{}, fmt.Errorf("decode mobile screenshot: %w", err)
 	}
+	return processMobileScreenshotImage(img, mobileScreenshotOpts{
+		DeviceID: deviceID,
+		Platform: platform,
+		Backend:  backend,
+		MaxDim:   maxDim,
+		Format:   format,
+		Region:   region,
+		Annotate: annotate,
+		SnapID:   snapID,
+		Nodes:    nodes,
+	})
+}
+
+func processMobileScreenshotImage(img image.Image, opts mobileScreenshotOpts) (MobileScreenshotResult, mobileShotMeta, error) {
 	bounds := img.Bounds()
 	devW := bounds.Dx()
 	devH := bounds.Dy()
@@ -2051,11 +2399,11 @@ func processMobileScreenshotBytesWithNodes(raw []byte, deviceID, platform, backe
 
 	cropRect := bounds
 	cropX, cropY := 0, 0
-	if region != nil && region.Width > 0 && region.Height > 0 {
-		rx := clampInt(int(math.Round(region.X)), 0, devW-1)
-		ry := clampInt(int(math.Round(region.Y)), 0, devH-1)
-		rw := clampInt(int(math.Round(region.Width)), 1, devW-rx)
-		rh := clampInt(int(math.Round(region.Height)), 1, devH-ry)
+	if opts.Region != nil && opts.Region.Width > 0 && opts.Region.Height > 0 {
+		rx := clampInt(int(math.Round(opts.Region.X)), 0, devW-1)
+		ry := clampInt(int(math.Round(opts.Region.Y)), 0, devH-1)
+		rw := clampInt(int(math.Round(opts.Region.Width)), 1, devW-rx)
+		rh := clampInt(int(math.Round(opts.Region.Height)), 1, devH-ry)
 		cropRect = image.Rect(bounds.Min.X+rx, bounds.Min.Y+ry, bounds.Min.X+rx+rw, bounds.Min.Y+ry+rh)
 		cropX, cropY = rx, ry
 	}
@@ -2066,6 +2414,10 @@ func processMobileScreenshotBytesWithNodes(raw []byte, deviceID, platform, backe
 	longest := cropW
 	if cropH > longest {
 		longest = cropH
+	}
+	maxDim := opts.MaxDim
+	if maxDim <= 0 {
+		maxDim = 1280
 	}
 	if longest > maxDim {
 		ratio := float64(maxDim) / float64(longest)
@@ -2093,14 +2445,37 @@ func processMobileScreenshotBytesWithNodes(raw []byte, deviceID, platform, backe
 		ScaleY:       scaleY,
 	}
 
+	gridStep := 0
+	if opts.Grid {
+		gridStep = chooseGridStep(dstW, dstH, opts.GridStep)
+		outImg = drawMobileGrid(outImg, gridStep)
+	}
+
 	var legend []MobileAnnotatedElement
-	if annotate && len(nodes) > 0 {
-		outImg, legend = drawMobileAnnotations(outImg, nodes, meta)
+	if opts.Annotate && len(opts.Nodes) > 0 {
+		outImg, legend = drawMobileAnnotations(outImg, opts.Nodes, meta)
+	}
+
+	if len(opts.Lines) > 0 {
+		outImg = drawMobileGuideLines(outImg, opts.Lines, meta)
+	}
+
+	var activeTouches []MobileActiveTouch
+	if len(opts.ActiveTouches) > 0 {
+		activeTouches = make([]MobileActiveTouch, len(opts.ActiveTouches))
+		for i, t := range opts.ActiveTouches {
+			t.ImageX = math.Round(((t.X-float64(meta.CropX))/meta.ScaleX)*10) / 10
+			t.ImageY = math.Round(((t.Y-float64(meta.CropY))/meta.ScaleY)*10) / 10
+			activeTouches[i] = t
+		}
+	}
+	if len(opts.Markers) > 0 || (opts.ShowTouches && len(activeTouches) > 0) {
+		outImg = drawMobileMarkersAndTouches(outImg, opts.Markers, activeTouches, opts.ShowTouches, meta)
 	}
 
 	var buf bytes.Buffer
 	mimeType := "image/png"
-	if format == "jpeg" {
+	if opts.Format == "jpeg" {
 		mimeType = "image/jpeg"
 		if err := jpeg.Encode(&buf, outImg, &jpeg.Options{Quality: 84}); err != nil {
 			return MobileScreenshotResult{}, mobileShotMeta{}, err
@@ -2113,24 +2488,30 @@ func processMobileScreenshotBytesWithNodes(raw []byte, deviceID, platform, backe
 	}
 
 	res := MobileScreenshotResult{
-		DeviceID:     deviceID,
-		Platform:     platform,
-		Backend:      backend,
-		DeviceWidth:  devW,
-		DeviceHeight: devH,
-		CropX:        cropX,
-		CropY:        cropY,
-		ImageWidth:   dstW,
-		ImageHeight:  dstH,
-		ScaleX:       scaleX,
-		ScaleY:       scaleY,
-		MimeType:     mimeType,
-		Bytes:        buf.Len(),
-		ImageBase64:  base64.StdEncoding.EncodeToString(buf.Bytes()),
+		DeviceID:      opts.DeviceID,
+		Platform:      opts.Platform,
+		Backend:       opts.Backend,
+		DeviceWidth:   devW,
+		DeviceHeight:  devH,
+		Orientation:   mobileOrientation(devW, devH),
+		CropX:         cropX,
+		CropY:         cropY,
+		ImageWidth:    dstW,
+		ImageHeight:   dstH,
+		ScaleX:        scaleX,
+		ScaleY:        scaleY,
+		MimeType:      mimeType,
+		Bytes:         buf.Len(),
+		ActiveTouches: activeTouches,
+		ImageBase64:   base64.StdEncoding.EncodeToString(buf.Bytes()),
 	}
-	if annotate {
+	if opts.Grid {
+		res.Grid = true
+		res.GridStep = gridStep
+	}
+	if opts.Annotate {
 		res.Annotated = true
-		res.Snapshot = snapID
+		res.Snapshot = opts.SnapID
 		res.AnnotatedCount = len(legend)
 		res.Elements = legend
 	}
@@ -2269,7 +2650,11 @@ func (b *defaultMobileBackend) Act(ctx context.Context, req MobileActRequest) (M
 	if req.InspectAfter || req.ScreenshotAfter {
 		settleMs := req.WaitMs
 		if settleMs <= 0 {
-			settleMs = 200
+			if action == "touch_down" || action == "touch_move" {
+				settleMs = 80
+			} else {
+				settleMs = 200
+			}
 		} else if settleMs > 3000 {
 			settleMs = 3000
 		}
@@ -2293,6 +2678,9 @@ func (b *defaultMobileBackend) Act(ctx context.Context, req MobileActRequest) (M
 		if shot, serr := b.Screenshot(ctx, MobileScreenshotRequest{
 			DeviceID: dev.DeviceID,
 			Platform: dev.Platform,
+			Grid:     req.ScreenshotGrid,
+			Format:   req.ScreenshotFormat,
+			MaxDim:   req.ScreenshotMaxDim,
 			WDAURL:   req.WDAURL,
 		}); serr == nil {
 			res.Screenshot = &shot
@@ -2464,6 +2852,35 @@ func (b *defaultMobileBackend) ensureDeviceSize(ctx context.Context, dev MobileD
 	return 0, 0
 }
 
+func (b *defaultMobileBackend) resolveMobileDelta(ctx context.Context, dev MobileDevice, caps MobileCapabilities, req MobileActRequest, dx, dy float64) (float64, float64, error) {
+	space := strings.ToLower(strings.TrimSpace(req.CoordSpace))
+	if space == "" {
+		space = "device"
+	}
+	switch space {
+	case "device":
+		return dx, dy, nil
+	case "image":
+		shot, ok := b.getLastShot(dev.DeviceID)
+		if !ok {
+			return 0, 0, errors.New("coord_space='image' requires a prior mobile_screenshot call on this device")
+		}
+		return dx * shot.ScaleX, dy * shot.ScaleY, nil
+	case "percent":
+		w, h := b.ensureDeviceSize(ctx, dev, caps)
+		if w <= 0 || h <= 0 {
+			return 0, 0, errors.New("could not determine device screen dimensions for coord_space='percent'")
+		}
+		if math.Abs(dx) > 1.0 || math.Abs(dy) > 1.0 {
+			dx /= 100.0
+			dy /= 100.0
+		}
+		return dx * float64(w), dy * float64(h), nil
+	default:
+		return 0, 0, fmt.Errorf("unsupported coord_space %q (expected 'device', 'image', or 'percent')", space)
+	}
+}
+
 // ── Android Act ──────────────────────────────────────────────────────────────
 
 func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice, caps MobileCapabilities, req MobileActRequest, res *MobileActResult) error {
@@ -2481,9 +2898,39 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 			if msg == "" {
 				msg = strings.TrimSpace(string(out))
 			}
-			return "", fmt.Errorf("adb %s failed: %v (%s)", strings.Join(args, " "), err, msg)
+			return "", formatAndroidInjectError(fmt.Errorf("adb %s failed: %v (%s)", strings.Join(args, " "), err, msg))
 		}
 		return strings.TrimSpace(string(out)), nil
+	}
+
+	// runAgent executes a single line command on the persistent GbxTouchAgent when available.
+	// Returns (handled=true, err) if the agent ran the command or returned an authoritative
+	// permission/validation error; returns (handled=false, nil) to fall back to adb shell input.
+	runAgent := func(cmdLine string, timeout time.Duration) (bool, error) {
+		agent, err := b.getAndroidTouchClient(ctx, adb, dev.DeviceID)
+		if err != nil || agent == nil {
+			return false, nil
+		}
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+		_, cmdErr := agent.Command(cmdCtx, cmdLine)
+		cancel()
+		if cmdErr == nil {
+			return true, nil
+		}
+		lower := strings.ToLower(cmdErr.Error())
+		if strings.Contains(lower, "inject_events") || strings.Contains(lower, "securityexception") || strings.Contains(lower, "is not down") {
+			return true, cmdErr
+		}
+		b.dropAndroidTouchClient(dev.DeviceID, agent)
+		return false, nil
+	}
+
+	pointerID := req.PointerID
+	if pointerID < 0 || pointerID > 9 {
+		return fmt.Errorf("pointer_id must be between 0 and 9 (got %d)", pointerID)
 	}
 
 	switch res.Action {
@@ -2492,10 +2939,17 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		if err != nil {
 			return err
 		}
-		if _, err := runADB("shell", "input", "tap", fmt.Sprintf("%d", int(math.Round(x))), fmt.Sprintf("%d", int(math.Round(y)))); err != nil {
+		if handled, err := runAgent(fmt.Sprintf("TAP %.1f %.1f 25", x, y), 6*time.Second); err != nil {
 			return err
+		} else if handled {
+			b.clearAllActiveTouches(dev.DeviceID)
+			res.Method = "android_agent_tap"
+		} else {
+			if _, err := runADB("shell", "input", "tap", fmt.Sprintf("%d", int(math.Round(x))), fmt.Sprintf("%d", int(math.Round(y)))); err != nil {
+				return err
+			}
+			res.Method = "adb_input_tap"
 		}
-		res.Method = "adb_input_tap"
 		res.Detail["x"] = int(math.Round(x))
 		res.Detail["y"] = int(math.Round(y))
 		if entry != nil {
@@ -2508,10 +2962,17 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 			return err
 		}
 		ix, iy := int(math.Round(x)), int(math.Round(y))
-		if _, err := runADB("shell", fmt.Sprintf("input tap %d %d && sleep 0.08 && input tap %d %d", ix, iy, ix, iy)); err != nil {
+		if handled, err := runAgent(fmt.Sprintf("DOUBLE_TAP %.1f %.1f", x, y), 6*time.Second); err != nil {
 			return err
+		} else if handled {
+			b.clearAllActiveTouches(dev.DeviceID)
+			res.Method = "android_agent_double_tap"
+		} else {
+			if _, err := runADB("shell", fmt.Sprintf("input tap %d %d && sleep 0.08 && input tap %d %d", ix, iy, ix, iy)); err != nil {
+				return err
+			}
+			res.Method = "adb_double_tap"
 		}
-		res.Method = "adb_double_tap"
 		res.Detail["x"] = ix
 		res.Detail["y"] = iy
 
@@ -2527,10 +2988,17 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 			dur = 5000
 		}
 		ix, iy := int(math.Round(x)), int(math.Round(y))
-		if _, err := runADB("shell", "input", "swipe", strconv.Itoa(ix), strconv.Itoa(iy), strconv.Itoa(ix), strconv.Itoa(iy), strconv.Itoa(dur)); err != nil {
+		if handled, err := runAgent(fmt.Sprintf("TAP %.1f %.1f %d", x, y, dur), time.Duration(dur+4000)*time.Millisecond); err != nil {
 			return err
+		} else if handled {
+			b.clearAllActiveTouches(dev.DeviceID)
+			res.Method = "android_agent_long_press"
+		} else {
+			if _, err := runADB("shell", "input", "swipe", strconv.Itoa(ix), strconv.Itoa(iy), strconv.Itoa(ix), strconv.Itoa(iy), strconv.Itoa(dur)); err != nil {
+				return err
+			}
+			res.Method = "adb_long_press"
 		}
-		res.Method = "adb_long_press"
 		res.Detail["x"] = ix
 		res.Detail["y"] = iy
 		res.Detail["duration_ms"] = dur
@@ -2543,18 +3011,282 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		dur := req.DurationMs
 		if dur <= 0 {
 			dur = 300
-		} else if dur > 3000 {
-			dur = 3000
+		} else if dur > 5000 {
+			dur = 5000
 		}
-		if _, err := runADB("shell", "input", "swipe",
-			strconv.Itoa(int(math.Round(fx))), strconv.Itoa(int(math.Round(fy))),
-			strconv.Itoa(int(math.Round(tx))), strconv.Itoa(int(math.Round(ty))),
-			strconv.Itoa(dur)); err != nil {
+		holdStart := clampInt(req.HoldStartMs, 0, 5000)
+		holdEnd := clampInt(req.HoldEndMs, 0, 5000)
+		if handled, err := runAgent(fmt.Sprintf("SWIPE %.1f %.1f %.1f %.1f %d %d %d", fx, fy, tx, ty, dur, holdStart, holdEnd), time.Duration(dur+holdStart+holdEnd+4000)*time.Millisecond); err != nil {
 			return err
+		} else if handled {
+			b.clearAllActiveTouches(dev.DeviceID)
+			res.Method = "android_agent_swipe"
+		} else {
+			if _, err := runADB("shell", "input", "swipe",
+				strconv.Itoa(int(math.Round(fx))), strconv.Itoa(int(math.Round(fy))),
+				strconv.Itoa(int(math.Round(tx))), strconv.Itoa(int(math.Round(ty))),
+				strconv.Itoa(dur)); err != nil {
+				return err
+			}
+			res.Method = "adb_swipe"
 		}
-		res.Method = "adb_swipe"
 		res.Detail["from"] = []int{int(math.Round(fx)), int(math.Round(fy))}
 		res.Detail["to"] = []int{int(math.Round(tx)), int(math.Round(ty))}
+		res.Detail["duration_ms"] = dur
+		if holdStart > 0 {
+			res.Detail["hold_start_ms"] = holdStart
+		}
+		if holdEnd > 0 {
+			res.Detail["hold_end_ms"] = holdEnd
+		}
+
+	case "touch_down":
+		x, y, entry, err := b.resolveMobilePoint(ctx, dev, caps, req, req.X, req.Y)
+		if err != nil {
+			return err
+		}
+		if handled, err := runAgent(fmt.Sprintf("DOWN %d %.1f %.1f", pointerID, x, y), 6*time.Second); err != nil {
+			return err
+		} else if handled {
+			b.setActiveTouch(dev.DeviceID, pointerID, x, y)
+			res.Method = "android_agent_touch_down"
+		} else {
+			if _, err := runADB("shell", "input", "touchscreen", "motionevent", "DOWN", strconv.Itoa(int(math.Round(x))), strconv.Itoa(int(math.Round(y)))); err != nil {
+				return err
+			}
+			b.setActiveTouch(dev.DeviceID, pointerID, x, y)
+			res.Method = "adb_motionevent_down"
+		}
+		res.Detail["pointer_id"] = pointerID
+		res.Detail["x"] = math.Round(x*10) / 10
+		res.Detail["y"] = math.Round(y*10) / 10
+		if entry != nil {
+			res.Detail["ref"] = req.Ref
+		}
+		if touches := b.snapshotActiveTouches(dev.DeviceID, nil); len(touches) > 0 {
+			res.Detail["active_touches"] = touches
+		}
+
+	case "touch_move":
+		var tx, ty float64
+		curX, curY, hasCur := b.getActiveTouch(dev.DeviceID, pointerID)
+		if req.DX != nil || req.DY != nil {
+			if !hasCur {
+				return fmt.Errorf("touch_move with dx/dy requires pointer %d to be held down; call touch_down first", pointerID)
+			}
+			rawDX, rawDY := 0.0, 0.0
+			if req.DX != nil {
+				rawDX = *req.DX
+			}
+			if req.DY != nil {
+				rawDY = *req.DY
+			}
+			ddx, ddy, err := b.resolveMobileDelta(ctx, dev, caps, req, rawDX, rawDY)
+			if err != nil {
+				return err
+			}
+			tx = curX + ddx
+			ty = curY + ddy
+		} else {
+			var err error
+			tx, ty, _, err = b.resolveMobilePoint(ctx, dev, caps, req, req.X, req.Y)
+			if err != nil {
+				return err
+			}
+		}
+		dur := clampInt(req.DurationMs, 0, 10000)
+		if req.DurationMs == 0 && hasCur && math.Hypot(tx-curX, ty-curY) > 30 {
+			dur = 80
+		}
+		if handled, err := runAgent(fmt.Sprintf("MOVE %d %.1f %.1f %d", pointerID, tx, ty, dur), time.Duration(dur+6000)*time.Millisecond); err != nil {
+			return err
+		} else if handled {
+			b.setActiveTouch(dev.DeviceID, pointerID, tx, ty)
+			res.Method = "android_agent_touch_move"
+		} else {
+			if _, err := runADB("shell", "input", "touchscreen", "motionevent", "MOVE", strconv.Itoa(int(math.Round(tx))), strconv.Itoa(int(math.Round(ty)))); err != nil {
+				return err
+			}
+			b.setActiveTouch(dev.DeviceID, pointerID, tx, ty)
+			res.Method = "adb_motionevent_move"
+		}
+		res.Detail["pointer_id"] = pointerID
+		res.Detail["x"] = math.Round(tx*10) / 10
+		res.Detail["y"] = math.Round(ty*10) / 10
+		if dur > 0 {
+			res.Detail["duration_ms"] = dur
+		}
+		if touches := b.snapshotActiveTouches(dev.DeviceID, nil); len(touches) > 0 {
+			res.Detail["active_touches"] = touches
+		}
+
+	case "touch_up":
+		var cmdLine string
+		var ux, uy float64
+		hasExplicitPt := req.X != nil && req.Y != nil
+		if req.AllPointers {
+			cmdLine = "UP_ALL"
+		} else if hasExplicitPt {
+			var err error
+			ux, uy, _, err = b.resolveMobilePoint(ctx, dev, caps, req, req.X, req.Y)
+			if err != nil {
+				return err
+			}
+			cmdLine = fmt.Sprintf("UP %d %.1f %.1f", pointerID, ux, uy)
+		} else {
+			ux, uy, _ = b.getActiveTouch(dev.DeviceID, pointerID)
+			cmdLine = fmt.Sprintf("UP %d", pointerID)
+		}
+		if handled, err := runAgent(cmdLine, 6*time.Second); err != nil {
+			return err
+		} else if handled {
+			if req.AllPointers {
+				b.clearAllActiveTouches(dev.DeviceID)
+			} else {
+				b.clearActiveTouch(dev.DeviceID, pointerID)
+			}
+			res.Method = "android_agent_touch_up"
+		} else {
+			if _, err := runADB("shell", "input", "touchscreen", "motionevent", "UP", strconv.Itoa(int(math.Round(ux))), strconv.Itoa(int(math.Round(uy)))); err != nil {
+				return err
+			}
+			if req.AllPointers {
+				b.clearAllActiveTouches(dev.DeviceID)
+			} else {
+				b.clearActiveTouch(dev.DeviceID, pointerID)
+			}
+			res.Method = "adb_motionevent_up"
+		}
+		res.Detail["pointer_id"] = pointerID
+		if hasExplicitPt || ux != 0 || uy != 0 {
+			res.Detail["x"] = math.Round(ux*10) / 10
+			res.Detail["y"] = math.Round(uy*10) / 10
+		}
+
+	case "touch_cancel":
+		cx, cy, _ := b.getActiveTouch(dev.DeviceID, pointerID)
+		if handled, err := runAgent("CANCEL", 6*time.Second); err != nil {
+			return err
+		} else if handled {
+			b.clearAllActiveTouches(dev.DeviceID)
+			res.Method = "android_agent_touch_cancel"
+		} else {
+			if _, err := runADB("shell", "input", "touchscreen", "motionevent", "CANCEL", strconv.Itoa(int(math.Round(cx))), strconv.Itoa(int(math.Round(cy)))); err != nil {
+				return err
+			}
+			b.clearAllActiveTouches(dev.DeviceID)
+			res.Method = "adb_motionevent_cancel"
+		}
+
+	case "touch_path":
+		if len(req.Points) < 2 {
+			return errors.New("touch_path requires at least 2 points")
+		}
+		if len(req.Points) > 64 {
+			return errors.New("touch_path supports at most 64 points")
+		}
+		holdStart := clampInt(req.HoldStartMs, 0, 5000)
+		holdEnd := clampInt(req.HoldEndMs, 0, 5000)
+		type resolvedWP struct {
+			x, y      float64
+			dur, hold int
+		}
+		wps := make([]resolvedWP, len(req.Points))
+		totalMs := holdStart + holdEnd
+		for i, pt := range req.Points {
+			px, py := pt.X, pt.Y
+			rx, ry, _, err := b.resolveMobilePoint(ctx, dev, caps, req, &px, &py)
+			if err != nil {
+				return fmt.Errorf("touch_path point[%d]: %w", i, err)
+			}
+			dur := pt.DurationMs
+			if i > 0 && dur <= 0 {
+				if req.DurationMs > 0 {
+					dur = maxInt(20, req.DurationMs/(len(req.Points)-1))
+				} else {
+					dur = 120
+				}
+			}
+			dur = clampInt(dur, 0, 5000)
+			hold := clampInt(pt.HoldMs, 0, 5000)
+			wps[i] = resolvedWP{x: rx, y: ry, dur: dur, hold: hold}
+			totalMs += dur + hold
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "PATH %d %d", holdStart, holdEnd)
+		for _, wp := range wps {
+			fmt.Fprintf(&sb, " %.1f,%.1f,%d,%d", wp.x, wp.y, wp.dur, wp.hold)
+		}
+		if handled, err := runAgent(sb.String(), time.Duration(totalMs+5000)*time.Millisecond); err != nil {
+			return err
+		} else if handled {
+			b.clearAllActiveTouches(dev.DeviceID)
+			res.Method = "android_agent_touch_path"
+		} else {
+			first, last := wps[0], wps[len(wps)-1]
+			fallbackDur := maxInt(100, minInt(totalMs, 3000))
+			if _, err := runADB("shell", "input", "swipe",
+				strconv.Itoa(int(math.Round(first.x))), strconv.Itoa(int(math.Round(first.y))),
+				strconv.Itoa(int(math.Round(last.x))), strconv.Itoa(int(math.Round(last.y))),
+				strconv.Itoa(fallbackDur)); err != nil {
+				return err
+			}
+			res.Method = "adb_swipe_fallback"
+		}
+		res.Detail["points"] = len(wps)
+		res.Detail["total_ms"] = totalMs
+		res.Detail["from"] = []int{int(math.Round(wps[0].x)), int(math.Round(wps[0].y))}
+		res.Detail["to"] = []int{int(math.Round(wps[len(wps)-1].x)), int(math.Round(wps[len(wps)-1].y))}
+
+	case "pinch":
+		w, h := b.ensureDeviceSize(ctx, dev, caps)
+		if w <= 0 || h <= 0 {
+			return errors.New("could not determine device screen dimensions for pinch")
+		}
+		cx, cy := float64(w)*0.5, float64(h)*0.5
+		if req.X != nil && req.Y != nil || strings.TrimSpace(req.Ref) != "" {
+			var err error
+			cx, cy, _, err = b.resolveMobilePoint(ctx, dev, caps, req, req.X, req.Y)
+			if err != nil {
+				return err
+			}
+		}
+		scale := req.Scale
+		if scale <= 0 {
+			scale = 1.6
+		}
+		if math.Abs(scale-1.0) < 0.05 {
+			return errors.New("pinch scale must be meaningfully different from 1.0 (e.g. 1.6 to zoom in, 0.5 to zoom out)")
+		}
+		minDim := float64(minInt(w, h))
+		var r0, r1 float64
+		if scale > 1.0 {
+			r0 = minDim * 0.10
+			r1 = math.Min(minDim*0.42, math.Max(r0+24, r0*scale))
+		} else {
+			r0 = minDim * 0.35
+			r1 = math.Max(20, math.Min(r0-24, r0*scale))
+		}
+		const cos30, sin30 = 0.8660254, 0.5
+		x1a, y1a := cx-r0*cos30, cy-r0*sin30
+		x1b, y1b := cx-r1*cos30, cy-r1*sin30
+		x2a, y2a := cx+r0*cos30, cy+r0*sin30
+		x2b, y2b := cx+r1*cos30, cy+r1*sin30
+		dur := req.DurationMs
+		if dur <= 0 {
+			dur = 350
+		}
+		dur = clampInt(dur, 50, 5000)
+		cmdLine := fmt.Sprintf("PINCH %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %d", x1a, y1a, x1b, y1b, x2a, y2a, x2b, y2b, dur)
+		if handled, err := runAgent(cmdLine, time.Duration(dur+4000)*time.Millisecond); err != nil {
+			return err
+		} else if !handled {
+			return errors.New("multi-touch pinch requires the persistent Android touch agent, which could not start on this device")
+		}
+		b.clearAllActiveTouches(dev.DeviceID)
+		res.Method = "android_agent_pinch"
+		res.Detail["center"] = []int{int(math.Round(cx)), int(math.Round(cy))}
+		res.Detail["scale"] = scale
 		res.Detail["duration_ms"] = dur
 
 	case "type":
@@ -2566,8 +3298,12 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 			if entry != nil && entry.Secure {
 				return fmt.Errorf("refusing to type into password field %s", req.Ref)
 			}
-			if _, err := runADB("shell", "input", "tap", strconv.Itoa(int(math.Round(x))), strconv.Itoa(int(math.Round(y)))); err != nil {
+			if handled, err := runAgent(fmt.Sprintf("TAP %.1f %.1f 25", x, y), 6*time.Second); err != nil {
 				return err
+			} else if !handled {
+				if _, err := runADB("shell", "input", "tap", strconv.Itoa(int(math.Round(x))), strconv.Itoa(int(math.Round(y)))); err != nil {
+					return err
+				}
 			}
 			time.Sleep(120 * time.Millisecond)
 		}
@@ -2584,8 +3320,12 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 			res.Method = method
 		}
 		if req.PressEnter {
-			if _, err := runADB("shell", "input", "keyevent", "66"); err != nil {
+			if handled, err := runAgent("KEY 66", 4*time.Second); err != nil {
 				return err
+			} else if !handled {
+				if _, err := runADB("shell", "input", "keyevent", "66"); err != nil {
+					return err
+				}
 			}
 		}
 		res.Detail["length"] = len(req.Text)
@@ -2595,10 +3335,16 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		if !ok {
 			return fmt.Errorf("unsupported mobile key %q", req.Key)
 		}
-		if _, err := runADB("shell", "input", "keyevent", strconv.Itoa(keycode)); err != nil {
+		if handled, err := runAgent(fmt.Sprintf("KEY %d", keycode), 4*time.Second); err != nil {
 			return err
+		} else if handled {
+			res.Method = "android_agent_key"
+		} else {
+			if _, err := runADB("shell", "input", "keyevent", strconv.Itoa(keycode)); err != nil {
+				return err
+			}
+			res.Method = "adb_keyevent"
 		}
-		res.Method = "adb_keyevent"
 		res.Detail["key"] = strings.ToLower(strings.TrimSpace(req.Key))
 		res.Detail["keycode"] = keycode
 

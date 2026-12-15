@@ -1,10 +1,13 @@
 package mcpserver
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
 	"io"
@@ -14,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func makeTestPNGBytes(t *testing.T, w, h int) []byte {
@@ -690,5 +694,327 @@ func TestMobileSecurityGuardrailsAndRegressionFixes(t *testing.T) {
 	entry, ok := wb.lookupMobileRef(dev.DeviceID, "e1")
 	if !ok || entry.CenterX != 60 || entry.CenterY != 50 {
 		t.Fatalf("wait_for_query clobbered prior latestRefs e1: ok=%v entry=%+v", ok, entry)
+	}
+}
+
+type fakeAndroidTouchAgent struct {
+	mu       sync.Mutex
+	cmds     []string
+	w, h     int
+	rot      int
+	closed   bool
+	cmdError error
+}
+
+func (f *fakeAndroidTouchAgent) Command(_ context.Context, line string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cmds = append(f.cmds, line)
+	if f.cmdError != nil {
+		return "", formatAndroidInjectError(f.cmdError)
+	}
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(line)), "DISPLAY") {
+		return strings.Join([]string{itoa(f.w), itoa(f.h), itoa(f.rot)}, " "), nil
+	}
+	return "OK", nil
+}
+
+func itoa(n int) string {
+	return string(bytes.TrimSpace([]byte(json.Number(strings.TrimSpace(string(mustJSON(n)))).String())))
+}
+
+func mustJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func (f *fakeAndroidTouchAgent) DisplayInfo() (int, int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.w, f.h, f.rot
+}
+
+func (f *fakeAndroidTouchAgent) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+func makeRawAndroidScreencap(w, h int, pixFmt uint32, header16 bool) []byte {
+	hdrLen := 12
+	if header16 {
+		hdrLen = 16
+	}
+	buf := make([]byte, hdrLen+w*h*4)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(w))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(h))
+	binary.LittleEndian.PutUint32(buf[8:12], pixFmt)
+	for i := 0; i < w*h; i++ {
+		off := hdrLen + i*4
+		buf[off+0] = 20
+		buf[off+1] = 110
+		buf[off+2] = 60
+		buf[off+3] = 0 // intentionally 0 to verify RGBX forces alpha=255
+		if pixFmt == 1 {
+			buf[off+3] = 255
+		}
+	}
+	return buf
+}
+
+func TestEmbeddedAndroidTouchAgentJARValid(t *testing.T) {
+	if len(androidTouchAgentJAR) < 512 {
+		t.Fatalf("embedded androidTouchAgentJAR unexpectedly small: %d bytes", len(androidTouchAgentJAR))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(androidTouchAgentJAR), int64(len(androidTouchAgentJAR)))
+	if err != nil {
+		t.Fatalf("embedded JAR is not a valid zip: %v", err)
+	}
+	foundDex := false
+	for _, f := range zr.File {
+		if f.Name == "classes.dex" {
+			foundDex = true
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatalf("open classes.dex: %v", err)
+			}
+			hdr := make([]byte, 8)
+			_, err = io.ReadFull(rc, hdr)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatalf("read classes.dex header: %v", err)
+			}
+			if !bytes.HasPrefix(hdr, []byte("dex\n")) {
+				t.Fatalf("invalid DEX magic: %q", hdr)
+			}
+		}
+	}
+	if !foundDex {
+		t.Fatal("embedded gbx_touch_agent.jar missing classes.dex")
+	}
+}
+
+func TestAndroidRawScreencapAndLandscapeRotation(t *testing.T) {
+	// 1. 12-byte RGBA_8888, 16-byte RGBX_8888, and 16-byte BGRA_8888 decoding.
+	raw12 := makeRawAndroidScreencap(64, 32, 1, false)
+	img12, ok := decodeAndroidRawScreencap(raw12)
+	if !ok || img12.Bounds().Dx() != 64 || img12.Bounds().Dy() != 32 {
+		t.Fatalf("decode 12-byte raw screencap failed: ok=%v img=%v", ok, img12)
+	}
+	raw16RGBX := makeRawAndroidScreencap(48, 24, 2, true)
+	img16, ok := decodeAndroidRawScreencap(raw16RGBX)
+	if !ok || img16.Pix[3] != 255 {
+		t.Fatalf("decode 16-byte RGBX failed or did not set alpha=255: ok=%v alpha=%d", ok, img16.Pix[3])
+	}
+	raw16BGRA := makeRawAndroidScreencap(16, 16, 5, true)
+	imgBGRA, ok := decodeAndroidRawScreencap(raw16BGRA)
+	if !ok || imgBGRA.Pix[0] != 60 || imgBGRA.Pix[2] != 20 {
+		t.Fatalf("decode 16-byte BGRA did not swap R/B: ok=%v r=%d b=%d", ok, imgBGRA.Pix[0], imgBGRA.Pix[2])
+	}
+	if _, ok := decodeAndroidRawScreencap(makeTestPNGBytes(t, 16, 16)); ok {
+		t.Fatal("PNG payload must not decode as raw screencap")
+	}
+
+	// 2. USB vs Wi-Fi serial classification.
+	if !isFastRawScreencapSerial("R58M123456A") || !isFastRawScreencapSerial("emulator-5554") {
+		t.Fatal("USB and emulator serials should enable raw screencap")
+	}
+	if isFastRawScreencapSerial("192.168.1.25:5555") || isFastRawScreencapSerial("adb-R58M-abc._adb-tls-connect._tcp") {
+		t.Fatal("network/TLS adb serials should stay on compressed PNG screencap")
+	}
+
+	// 3. Landscape rotation parsing swaps portrait wm size into landscape dimensions.
+	runner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, _ string, args ...string) ([]byte, []byte, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "wm size"):
+				return []byte("Physical size: 1080x2400\n    SurfaceOrientation: 1\n"), nil, nil
+			case strings.Contains(joined, "uiautomator dump"):
+				return []byte(`<hierarchy><node class="android.webkit.WebView" bounds="[0,0][2400,1080]" clickable="false" enabled="true"/></hierarchy>`), nil, nil
+			default:
+				return nil, nil, nil
+			}
+		},
+	}
+	b := newDefaultMobileBackend(nil, nil)
+	b.runner = runner
+	w, h := b.getAndroidScreenSize(context.Background(), "/fake/adb", "R58M123")
+	if w != 2400 || h != 1080 {
+		t.Fatalf("expected landscape 2400x1080 after SurfaceOrientation: 1, got %dx%d", w, h)
+	}
+
+	// Sparse WebView/game canvas inspect reports landscape orientation + actionable visual-control hint.
+	dev := MobileDevice{DeviceID: "R58M123", Platform: "android", Kind: "physical", Name: "Phone", State: "connected", Backend: "adb"}
+	insp, err := b.inspectAndroid(context.Background(), dev, "/fake/adb", "", false, 150)
+	if err != nil {
+		t.Fatalf("inspectAndroid sparse canvas failed: %v", err)
+	}
+	if insp.Orientation != "landscape" || !strings.Contains(insp.Hint, "grid=true") {
+		t.Fatalf("expected landscape orientation and grid=true canvas hint, got orientation=%q hint=%q", insp.Orientation, insp.Hint)
+	}
+}
+
+func TestAndroidPersistentTouchAgentStatefulPrecisionWorkflow(t *testing.T) {
+	rawLandscape := makeRawAndroidScreencap(640, 320, 1, true)
+	fakeAgent := &fakeAndroidTouchAgent{w: 640, h: 320, rot: 1}
+	var adbCalls []string
+	runner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, _ string, args ...string) ([]byte, []byte, error) {
+			joined := strings.Join(args, " ")
+			adbCalls = append(adbCalls, joined)
+			if strings.HasSuffix(joined, "exec-out screencap") {
+				return rawLandscape, nil, nil
+			}
+			return []byte("ok\n"), nil, nil
+		},
+	}
+
+	b := newDefaultMobileBackend(nil, nil)
+	b.runner = runner
+	b.androidAgentFactory = func(_ context.Context, _, _ string) (androidTouchClient, error) {
+		return fakeAgent, nil
+	}
+	dev := MobileDevice{DeviceID: "USBPHONE1", Platform: "android", Kind: "physical", Name: "Phone", State: "connected", Backend: "adb"}
+	caps := MobileCapabilities{ADBPath: "/fake/adb", AndroidTouchAgent: true}
+	b.mu.Lock()
+	b.cachedList = MobileListResult{Capabilities: caps, Devices: []MobileDevice{dev}}
+	b.cachedListAt = time.Now()
+	b.mu.Unlock()
+
+	// 1. Capture raw USB landscape screenshot with grid + markers + guide line.
+	shot, err := b.Screenshot(context.Background(), MobileScreenshotRequest{
+		DeviceID: dev.DeviceID,
+		Platform: "android",
+		MaxDim:   320,
+		Format:   "jpeg",
+		Grid:     true,
+		GridStep: 80,
+		Markers:  []MobileMarker{{X: 120, Y: 80, Label: "CUE", Color: "yellow"}},
+		Lines:    []MobileGuideLine{{FromX: 120, FromY: 80, ToX: 280, ToY: 40, Color: "cyan"}},
+	})
+	if err != nil {
+		t.Fatalf("Screenshot with raw+grid+markers failed: %v", err)
+	}
+	if shot.Backend != "adb+raw" || shot.Orientation != "landscape" || !shot.Grid || shot.GridStep != 80 || shot.ScaleX != 2.0 || shot.MimeType != "image/jpeg" {
+		t.Fatalf("unexpected raw landscape grid screenshot metadata: %+v", shot)
+	}
+
+	// 2. Stateful touch_down -> relative touch_move(dx, dy) in coord_space='image' -> screenshot_after shows active_touches!
+	ix, iy := 100.0, 80.0
+	downRes, err := b.Act(context.Background(), MobileActRequest{
+		Action:     "touch_down",
+		DeviceID:   dev.DeviceID,
+		CoordSpace: "image",
+		X:          &ix,
+		Y:          &iy,
+	})
+	if err != nil || downRes.Method != "android_agent_touch_down" {
+		t.Fatalf("touch_down failed: method=%q err=%v", downRes.Method, err)
+	}
+
+	dx, dy := 5.0, -3.0
+	moveRes, err := b.Act(context.Background(), MobileActRequest{
+		Action:           "touch_move",
+		DeviceID:         dev.DeviceID,
+		CoordSpace:       "image",
+		DX:               &dx,
+		DY:               &dy,
+		WaitMs:           1,
+		ScreenshotAfter:  true,
+		ScreenshotGrid:   true,
+		ScreenshotFormat: "jpeg",
+		ScreenshotMaxDim: 320,
+	})
+	if err != nil || moveRes.Method != "android_agent_touch_move" {
+		t.Fatalf("touch_move failed: method=%q err=%v", moveRes.Method, err)
+	}
+	// Image (100,80) * scale 2 = (200,160); + (5,-3)*2 = (210,154) device px.
+	if moveRes.Detail["x"] != 210.0 || moveRes.Detail["y"] != 154.0 {
+		t.Fatalf("expected moved coords (210, 154), got %+v", moveRes.Detail)
+	}
+	if moveRes.Screenshot == nil || len(moveRes.Screenshot.ActiveTouches) != 1 || moveRes.Screenshot.ActiveTouches[0].ImageX != 105.0 || moveRes.Screenshot.ActiveTouches[0].ImageY != 77.0 {
+		t.Fatalf("expected active_touches on screenshot_after at image (105,77), got %+v", moveRes.Screenshot)
+	}
+
+	// 3. touch_up lifts pointer and clears active_touches.
+	upRes, err := b.Act(context.Background(), MobileActRequest{Action: "touch_up", DeviceID: dev.DeviceID})
+	if err != nil || upRes.Method != "android_agent_touch_up" {
+		t.Fatalf("touch_up failed: method=%q err=%v", upRes.Method, err)
+	}
+	if len(b.snapshotActiveTouches(dev.DeviceID, nil)) != 0 {
+		t.Fatal("active_touches must be empty after touch_up")
+	}
+
+	// 4. Multi-waypoint touch_path with hold_start_ms & hold_end_ms (pool power slider).
+	pathRes, err := b.Act(context.Background(), MobileActRequest{
+		Action:      "touch_path",
+		DeviceID:    dev.DeviceID,
+		CoordSpace:  "image",
+		HoldStartMs: 40,
+		HoldEndMs:   150,
+		Points: []MobilePathPoint{
+			{X: 30, Y: 40},
+			{X: 30, Y: 90, DurationMs: 250},
+			{X: 30, Y: 130, DurationMs: 200, HoldMs: 50},
+		},
+	})
+	if err != nil || pathRes.Method != "android_agent_touch_path" {
+		t.Fatalf("touch_path failed: method=%q err=%v", pathRes.Method, err)
+	}
+
+	// 5. Two-finger pinch + touch_cancel + swipe with hold_end_ms.
+	pinchRes, err := b.Act(context.Background(), MobileActRequest{Action: "pinch", DeviceID: dev.DeviceID, Scale: 1.8, DurationMs: 200})
+	if err != nil || pinchRes.Method != "android_agent_pinch" {
+		t.Fatalf("pinch failed: method=%q err=%v", pinchRes.Method, err)
+	}
+	swipeRes, err := b.Act(context.Background(), MobileActRequest{Action: "swipe", DeviceID: dev.DeviceID, Direction: "down", DurationMs: 250, HoldEndMs: 120})
+	if err != nil || swipeRes.Method != "android_agent_swipe" {
+		t.Fatalf("swipe via agent failed: method=%q err=%v", swipeRes.Method, err)
+	}
+	cancelRes, err := b.Act(context.Background(), MobileActRequest{Action: "touch_cancel", DeviceID: dev.DeviceID})
+	if err != nil || cancelRes.Method != "android_agent_touch_cancel" {
+		t.Fatalf("touch_cancel failed: method=%q err=%v", cancelRes.Method, err)
+	}
+
+	// Verify agent received exact protocol commands.
+	joinedCmds := strings.Join(fakeAgent.cmds, "\n")
+	for _, want := range []string{
+		"DOWN 0 200.0 160.0",
+		"MOVE 0 210.0 154.0 0",
+		"UP 0",
+		"PATH 40 150 60.0,80.0,0,0 60.0,180.0,250,0 60.0,260.0,200,50",
+		"PINCH ",
+		"SWIPE ",
+		"CANCEL",
+	} {
+		if !strings.Contains(joinedCmds, want) {
+			t.Fatalf("expected agent command %q in:\n%s", want, joinedCmds)
+		}
+	}
+
+	// 6. SecurityException / INJECT_EVENTS produces OEM developer-options tip.
+	fakeAgent.cmdError = errors.New("SecurityException: Injecting to another application requires INJECT_EVENTS permission")
+	if _, err := b.Act(context.Background(), MobileActRequest{Action: "tap", DeviceID: dev.DeviceID, CoordSpace: "image", X: &ix, Y: &iy}); err == nil || !strings.Contains(err.Error(), "USB debugging (Security settings)") {
+		t.Fatalf("expected OEM SecurityException hint, got err=%v", err)
+	}
+	fakeAgent.cmdError = nil
+
+	// 7. Close shuts down the persistent agent cleanly.
+	if err := b.Close(); err != nil || !fakeAgent.closed {
+		t.Fatalf("Close did not shut down fakeAgent: err=%v closed=%v", err, fakeAgent.closed)
+	}
+
+	// 8. When persistent agent cannot start, touch_down/move/up fall back cleanly to adb input motionevent.
+	fb := newDefaultMobileBackend(nil, nil)
+	fb.runner = runner
+	fb.androidAgentFactory = func(_ context.Context, _, _ string) (androidTouchClient, error) {
+		return nil, errors.New("app_process unavailable")
+	}
+	fb.rememberShot(dev.DeviceID, mobileShotMeta{DeviceWidth: 640, DeviceHeight: 320, ImageWidth: 320, ImageHeight: 160, ScaleX: 2, ScaleY: 2})
+	fbRes := MobileActResult{Action: "touch_down", Detail: map[string]any{}}
+	if err := fb.actAndroid(context.Background(), dev, caps, MobileActRequest{Action: "touch_down", CoordSpace: "image", X: &ix, Y: &iy}, &fbRes); err != nil || fbRes.Method != "adb_motionevent_down" {
+		t.Fatalf("expected adb_motionevent_down fallback, got method=%q err=%v", fbRes.Method, err)
 	}
 }

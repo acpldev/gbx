@@ -5,7 +5,9 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // MobileAnnotatedElement is one entry in the compact legend returned alongside
@@ -17,7 +19,37 @@ type MobileAnnotatedElement struct {
 	Box   [4]float64 `json:"box"`
 }
 
-// 5x7 crisp bitmap font glyphs for Set-of-Marks pill labels (e1, e2, ..., e999).
+// MobileMarker renders a crosshair + optional label on mobile_screenshot for
+// visual verification of target coordinates.
+type MobileMarker struct {
+	X          float64 `json:"x"`
+	Y          float64 `json:"y"`
+	Label      string  `json:"label,omitempty"`
+	Color      string  `json:"color,omitempty"`
+	CoordSpace string  `json:"coord_space,omitempty"` // "image" (default) | "device" | "percent"
+}
+
+// MobileGuideLine renders a straight reference segment on mobile_screenshot
+// (for verifying geometry, alignment, or swipe trajectories).
+type MobileGuideLine struct {
+	FromX      float64 `json:"from_x"`
+	FromY      float64 `json:"from_y"`
+	ToX        float64 `json:"to_x"`
+	ToY        float64 `json:"to_y"`
+	Color      string  `json:"color,omitempty"`
+	CoordSpace string  `json:"coord_space,omitempty"` // "image" (default) | "device" | "percent"
+}
+
+// MobileActiveTouch describes a finger pointer currently held down on the device.
+type MobileActiveTouch struct {
+	PointerID int     `json:"pointer_id"`
+	X         float64 `json:"x"`
+	Y         float64 `json:"y"`
+	ImageX    float64 `json:"image_x,omitempty"`
+	ImageY    float64 `json:"image_y,omitempty"`
+}
+
+// 5x7 crisp bitmap font glyphs for Set-of-Marks badges, coordinate ticks, and markers.
 var miniFont5x7 = map[rune][7]uint8{
 	'0': {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
 	'1': {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
@@ -29,11 +61,41 @@ var miniFont5x7 = map[rune][7]uint8{
 	'7': {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
 	'8': {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
 	'9': {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x1C},
-	'e': {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E},
+	'A': {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+	'B': {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},
+	'C': {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},
+	'D': {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C},
 	'E': {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},
+	'F': {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10},
+	'G': {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F},
+	'H': {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+	'I': {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E},
+	'J': {0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C},
+	'K': {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},
+	'L': {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},
+	'M': {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},
+	'N': {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},
+	'O': {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+	'P': {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},
+	'Q': {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D},
+	'R': {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11},
+	'S': {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},
+	'T': {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},
+	'U': {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+	'V': {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},
+	'W': {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11},
+	'X': {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},
+	'Y': {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},
+	'Z': {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F},
+	'e': {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E},
 	's': {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E},
 	':': {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00},
 	'-': {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00},
+	'+': {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00},
+	'.': {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C},
+	',': {0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08},
+	'/': {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10},
+	' ': {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
 }
 
 func mobileBadgeColor(n MobileNode) color.RGBA {
@@ -207,6 +269,9 @@ func drawBitmapText(dst *image.RGBA, startX, startY int, runes []rune, scale int
 	for _, r := range runes {
 		glyph, ok := miniFont5x7[r]
 		if !ok {
+			glyph, ok = miniFont5x7[unicode.ToUpper(r)]
+		}
+		if !ok {
 			curX += 5*scale + scale
 			continue
 		}
@@ -229,4 +294,261 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func chooseGridStep(w, h, requested int) int {
+	if requested > 0 {
+		if requested < 20 {
+			return 20
+		}
+		if requested > 500 {
+			return 500
+		}
+		return requested
+	}
+	longest := w
+	if h > longest {
+		longest = h
+	}
+	switch {
+	case longest <= 450:
+		return 50
+	case longest <= 1350:
+		return 100
+	case longest <= 1850:
+		return 150
+	default:
+		return 200
+	}
+}
+
+func parseOverlayColor(name string, fallback color.RGBA) color.RGBA {
+	s := strings.ToLower(strings.TrimSpace(name))
+	switch s {
+	case "":
+		return fallback
+	case "red":
+		return color.RGBA{R: 255, G: 59, B: 48, A: 255}
+	case "green":
+		return color.RGBA{R: 48, G: 209, B: 88, A: 255}
+	case "blue":
+		return color.RGBA{R: 10, G: 132, B: 255, A: 255}
+	case "yellow":
+		return color.RGBA{R: 255, G: 214, B: 10, A: 255}
+	case "cyan":
+		return color.RGBA{R: 0, G: 230, B: 255, A: 255}
+	case "magenta", "pink":
+		return color.RGBA{R: 255, G: 45, B: 170, A: 255}
+	case "orange":
+		return color.RGBA{R: 255, G: 149, B: 0, A: 255}
+	case "white":
+		return color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	}
+	if strings.HasPrefix(s, "#") && len(s) == 7 {
+		if v, err := strconv.ParseUint(s[1:], 16, 32); err == nil {
+			return color.RGBA{
+				R: uint8((v >> 16) & 0xFF),
+				G: uint8((v >> 8) & 0xFF),
+				B: uint8(v & 0xFF),
+				A: 255,
+			}
+		}
+	}
+	return fallback
+}
+
+func resolveOverlayPoint(x, y float64, space string, meta mobileShotMeta) (int, int) {
+	switch strings.ToLower(strings.TrimSpace(space)) {
+	case "device":
+		if meta.ScaleX > 0 && meta.ScaleY > 0 {
+			return int(math.Round((x - float64(meta.CropX)) / meta.ScaleX)),
+				int(math.Round((y - float64(meta.CropY)) / meta.ScaleY))
+		}
+		return int(math.Round(x)), int(math.Round(y))
+	case "percent":
+		px, py := x, y
+		if px > 1.0 || py > 1.0 {
+			px /= 100.0
+			py /= 100.0
+		}
+		return int(math.Round(px * float64(meta.ImageWidth))),
+			int(math.Round(py * float64(meta.ImageHeight)))
+	default: // "image"
+		return int(math.Round(x)), int(math.Round(y))
+	}
+}
+
+// drawMobileGrid renders a semi-transparent coordinate grid and edge tick labels
+// in image pixel coordinates (matching coord_space='image').
+func drawMobileGrid(img image.Image, step int) *image.RGBA {
+	dst := ensureMutableRGBA(img)
+	w := dst.Bounds().Dx()
+	h := dst.Bounds().Dy()
+	if w <= 0 || h <= 0 || step <= 0 {
+		return dst
+	}
+
+	majorLine := color.RGBA{R: 0, G: 235, B: 255, A: 255}
+	minorTick := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	pillBG := color.RGBA{R: 12, G: 16, B: 24, A: 255}
+	pillFG := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+
+	half := step / 2
+	if half >= 25 {
+		for x := half; x < w; x += step {
+			blendFillRect(dst, image.Rect(x, 0, x+1, minInt(h, 8)), minorTick, 160)
+			blendFillRect(dst, image.Rect(x, 0, x+1, h), minorTick, 32)
+		}
+		for y := half; y < h; y += step {
+			blendFillRect(dst, image.Rect(0, y, minInt(w, 8), y+1), minorTick, 160)
+			blendFillRect(dst, image.Rect(0, y, w, y+1), minorTick, 32)
+		}
+	}
+
+	scale := 1
+	if w >= 900 || h >= 900 {
+		scale = 2
+	}
+	charW := 5 * scale
+	charH := 7 * scale
+	charGap := scale
+	padX := 2 * scale
+	padY := scale
+
+	for x := step; x < w; x += step {
+		blendFillRect(dst, image.Rect(x, 0, x+1, h), majorLine, 96)
+		runes := []rune(strconv.Itoa(x))
+		tw := len(runes)*charW + maxInt(0, len(runes)-1)*charGap
+		pw := tw + padX*2
+		ph := charH + padY*2
+		px := clampInt(x-pw/2, 1, maxInt(1, w-pw-1))
+		r := image.Rect(px, 1, minInt(w-1, px+pw), minInt(h-1, 1+ph))
+		blendFillRect(dst, r, pillBG, 200)
+		drawBitmapText(dst, r.Min.X+padX, r.Min.Y+padY, runes, scale, pillFG)
+	}
+
+	for y := step; y < h; y += step {
+		blendFillRect(dst, image.Rect(0, y, w, y+1), majorLine, 96)
+		runes := []rune(strconv.Itoa(y))
+		tw := len(runes)*charW + maxInt(0, len(runes)-1)*charGap
+		pw := tw + padX*2
+		ph := charH + padY*2
+		py := clampInt(y-ph/2, 1, maxInt(1, h-ph-1))
+		r := image.Rect(1, py, minInt(w-1, 1+pw), minInt(h-1, py+ph))
+		blendFillRect(dst, r, pillBG, 200)
+		drawBitmapText(dst, r.Min.X+padX, r.Min.Y+padY, runes, scale, pillFG)
+	}
+	return dst
+}
+
+func drawThickLine(dst *image.RGBA, x0, y0, x1, y1 int, c color.RGBA, radius int) {
+	dx := x1 - x0
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := y1 - y0
+	if dy < 0 {
+		dy = -dy
+	}
+	sx := -1
+	if x0 < x1 {
+		sx = 1
+	}
+	sy := -1
+	if y0 < y1 {
+		sy = 1
+	}
+	err := dx - dy
+	for {
+		fillSolidRect(dst, image.Rect(x0-radius, y0-radius, x0+radius+1, y0+radius+1), c)
+		if x0 == x1 && y0 == y1 {
+			break
+		}
+		e2 := 2 * err
+		if e2 > -dy {
+			err -= dy
+			x0 += sx
+		}
+		if e2 < dx {
+			err += dx
+			y0 += sy
+		}
+	}
+}
+
+func drawMobileGuideLines(img image.Image, lines []MobileGuideLine, meta mobileShotMeta) *image.RGBA {
+	dst := ensureMutableRGBA(img)
+	if len(lines) == 0 {
+		return dst
+	}
+	halo := color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	defColor := color.RGBA{R: 255, G: 214, B: 10, A: 255}
+	for _, ln := range lines {
+		x0, y0 := resolveOverlayPoint(ln.FromX, ln.FromY, ln.CoordSpace, meta)
+		x1, y1 := resolveOverlayPoint(ln.ToX, ln.ToY, ln.CoordSpace, meta)
+		c := parseOverlayColor(ln.Color, defColor)
+		drawThickLine(dst, x0, y0, x1, y1, halo, 2)
+		drawThickLine(dst, x0, y0, x1, y1, c, 1)
+	}
+	return dst
+}
+
+func drawCrosshair(dst *image.RGBA, cx, cy int, c color.RGBA, label string) {
+	w := dst.Bounds().Dx()
+	h := dst.Bounds().Dy()
+	if cx < -20 || cy < -20 || cx > w+20 || cy > h+20 {
+		return
+	}
+	halo := color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	arm := 12
+	// Dark halo behind crosshair arms for contrast on any surface.
+	fillSolidRect(dst, image.Rect(cx-arm-1, cy-2, cx+arm+2, cy+3), halo)
+	fillSolidRect(dst, image.Rect(cx-2, cy-arm-1, cx+3, cy+arm+2), halo)
+	// Crisp colored crosshair arms + small center square.
+	fillSolidRect(dst, image.Rect(cx-arm, cy-1, cx+arm+1, cy+2), c)
+	fillSolidRect(dst, image.Rect(cx-1, cy-arm, cx+2, cy+arm+1), c)
+	strokeRect(dst, image.Rect(cx-5, cy-5, cx+6, cy+6), c, 1)
+
+	lbl := strings.TrimSpace(label)
+	if lbl == "" {
+		return
+	}
+	if len([]rune(lbl)) > 16 {
+		lbl = string([]rune(lbl)[:16])
+	}
+	scale := 1
+	if w >= 800 || h >= 800 {
+		scale = 2
+	}
+	runes := []rune(lbl)
+	charW := 5 * scale
+	charH := 7 * scale
+	charGap := scale
+	padX := 2 * scale
+	padY := scale
+	tw := len(runes)*charW + maxInt(0, len(runes)-1)*charGap
+	pw := tw + padX*2
+	ph := charH + padY*2
+	px := clampInt(cx+8, 1, maxInt(1, w-pw-1))
+	py := clampInt(cy-ph-4, 1, maxInt(1, h-ph-1))
+	pillRect := image.Rect(px, py, minInt(w-1, px+pw), minInt(h-1, py+ph))
+	fillSolidRect(dst, pillRect, c)
+	drawBitmapText(dst, pillRect.Min.X+padX, pillRect.Min.Y+padY, runes, scale, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+}
+
+func drawMobileMarkersAndTouches(img image.Image, markers []MobileMarker, touches []MobileActiveTouch, showTouches bool, meta mobileShotMeta) *image.RGBA {
+	dst := ensureMutableRGBA(img)
+	defMarker := color.RGBA{R: 255, G: 59, B: 48, A: 255}
+	for _, m := range markers {
+		cx, cy := resolveOverlayPoint(m.X, m.Y, m.CoordSpace, meta)
+		drawCrosshair(dst, cx, cy, parseOverlayColor(m.Color, defMarker), m.Label)
+	}
+	if showTouches {
+		touchColor := color.RGBA{R: 255, G: 45, B: 170, A: 255}
+		for _, t := range touches {
+			cx, cy := resolveOverlayPoint(t.X, t.Y, "device", meta)
+			drawCrosshair(dst, cx, cy, touchColor, "T"+strconv.Itoa(t.PointerID))
+		}
+	}
+	return dst
 }

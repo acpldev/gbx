@@ -753,7 +753,7 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 			if s.cfg.ComputerUseDisabled {
 				instructions = "GBX computer-use server is disabled for this session (GBX_NO_COMPUTER_USE)."
 			} else {
-				instructions = "GBX computer-use server (macOS desktop + Android/iOS mobile). For macOS desktop: start with 'ui_list_windows' and 'ui_inspect' (Accessibility handles e1/e2...) before 'ui_screenshot' + 'ui_act'. 'ui_act' is background-first by default (never steals focus or moves the physical cursor; prefers AX press/set_value/menu/hit-test and PID-targeted events; pass activate=true only if an app ignores background input, and previous focus is restored automatically). For Android/iOS devices & simulators: start with 'mobile_list_devices', then 'mobile_inspect' / 'mobile_screenshot' / 'mobile_act'. Group multi-step reads with 'read_batch' and actions with 'run_batch'."
+				instructions = "GBX computer-use server (macOS desktop + Android/iOS mobile). For macOS desktop: start with 'ui_list_windows' and 'ui_inspect' (Accessibility handles e1/e2...) before 'ui_screenshot' + 'ui_act'. 'ui_act' is background-first by default (never steals focus or moves the physical cursor; prefers AX press/set_value/menu/hit-test and PID-targeted events; pass activate=true only if an app ignores background input, and previous focus is restored automatically). For Android/iOS devices & simulators: start with 'mobile_list_devices', then 'mobile_inspect' / 'mobile_screenshot' / 'mobile_act' (for games/WebViews/canvases use mobile_screenshot(grid=true, format='jpeg') and Android stateful touch_down -> touch_move(dx/dy) -> touch_up or 100Hz touch_path with hold_end_ms). Group multi-step reads with 'read_batch' and actions with 'run_batch'."
 				if s.backgroundOnly {
 					instructions += " Strict --background-only mode is active: foreground activation, physical cursor drag/move, and global clipboard paste are disabled to avoid interrupting the user."
 				}
@@ -763,7 +763,7 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 				instructions = "GBX local coding server (file write tools disabled). Edit and create files with your host's native file tools. Use GBX 'read_batch' for multi-step read-only inspection (workspace_list, list_dir, search_code, read_file, git_status, git_diff, git_log) and 'run_batch' to group host toolchain commands, Git commits, and worktree operations (run_command, git_commit, worktree_create/merge/remove) into ONE call. Pass each step's arguments as a JSON string in 'args_json'."
 			}
 			if s.cfg.EnableComputerUse {
-				instructions += " Desktop & mobile computer use is enabled: use 'ui_list_windows'/'ui_inspect'/'ui_screenshot'/'ui_act' for macOS apps (background-first by default without stealing focus; prefer AX handles e1/e2...) and 'mobile_list_devices'/'mobile_inspect'/'mobile_screenshot'/'mobile_act' for Android (adb) and iOS (simctl/devicectl/WDA/Simulator)."
+				instructions += " Desktop & mobile computer use is enabled: use 'ui_list_windows'/'ui_inspect'/'ui_screenshot'/'ui_act' for macOS apps (background-first by default without stealing focus; prefer AX handles e1/e2...) and 'mobile_list_devices'/'mobile_inspect'/'mobile_screenshot'/'mobile_act' for Android (adb + persistent low-latency touch agent, grid/marker overlays) and iOS (simctl/devicectl/WDA/Simulator)."
 				if s.backgroundOnly {
 					instructions += " Strict --background-only mode is active: foreground activation and physical mouse/clipboard actions are disabled."
 				}
