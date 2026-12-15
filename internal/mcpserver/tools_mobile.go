@@ -129,6 +129,34 @@ func (s *Server) registerMobileTools() {
 				Type:        "boolean",
 				Description: "Draw crosshair indicators (T0/T1) for any currently held touch_down pointers (default true).",
 			},
+			"find_colors": {
+				Type:        "array",
+				Description: "Optional pure-Go color-region queries to locate connected color blobs (badges, indicators, sliders, icons, canvas objects) and return exact device & image centroids without external CV dependencies.",
+				Items: &JSONSchema{
+					Type: "object",
+					Properties: map[string]JSONSchema{
+						"name":        {Type: "string"},
+						"hex":         {Type: "string", Description: "Target RGB hex color (e.g. '#FF3B30')."},
+						"tolerance":   {Type: "integer", Description: "Euclidean RGB tolerance (default 28, range 1-200)."},
+						"min_area":    {Type: "integer", Description: "Minimum connected device-pixel area (default 12)."},
+						"max_results": {Type: "integer", Description: "Maximum matching regions to return (default 5, max 20)."},
+						"region": {
+							Type: "object",
+							Properties: map[string]JSONSchema{
+								"x":      {Type: "number"},
+								"y":      {Type: "number"},
+								"width":  {Type: "number"},
+								"height": {Type: "number"},
+							},
+						},
+					},
+					Required: []string{"hex"},
+				},
+			},
+			"save_temp": {
+				Type:        "boolean",
+				Description: "Atomically save the clean, unannotated full-resolution lossless PNG frame under GBX's cache directory (~/.gbx/cache/mobile-frames/<device>-latest.png) and return saved_path for local scripts or vision tools.",
+			},
 			"max_dim": {
 				Type:        "integer",
 				Description: "Maximum pixel width or height after downscaling (default 1280, range 320-2048).",
@@ -158,7 +186,7 @@ func (s *Server) registerMobileTools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "mobile_act",
-		Description: "Perform a mobile UI action on Android or iOS. On Android, a zero-install persistent on-device touch daemon provides <5ms injection with exact preserved downTime across stateful touch_down -> touch_move (absolute or relative dx/dy) -> screenshot_after -> touch_up/touch_cancel, plus 100Hz smooth multi-waypoint touch_path (with hold_start_ms/hold_end_ms for zero-flick power sliders) and two-finger pinch. Also supports tap, double_tap, long_press, swipe, type (UTF-8/CJK), key, launch_app, terminate_app, open_url, and wait.",
+		Description: "Perform a mobile UI action on Android or iOS. On Android, a zero-install persistent on-device touch daemon provides <5ms injection with exact preserved downTime across stateful touch_down -> touch_move (absolute or relative dx/dy) -> screenshot_after -> touch_up/touch_cancel, 100Hz smooth multi-waypoint touch_path (with hold_start_ms/hold_end_ms), two-finger pinch, and universal Android 7-16 CJK/Emoji text paste without ADBKeyboard. action='wait' supports fixed sleep, UI query polling (wait_for_query), or visual frame-diff waiting (wait_for='stable'|'change') across all native/WebView/canvas apps.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
@@ -212,7 +240,7 @@ func (s *Server) registerMobileTools() {
 			"scale":         {Type: "number", Description: "Zoom scale for action='pinch' (>1 zooms in / spreads fingers, <1 zooms out / pinches inward; default 1.6)."},
 			"duration_ms":   {Type: "integer", Description: "Duration in ms for long_press (default 800), swipe (default 300), touch_move glide, touch_path total, or pinch (default 350)."},
 			"hold_start_ms": {Type: "integer", Description: "Optional hold pause in ms after initial touch-down before moving (for swipe / touch_path)."},
-			"hold_end_ms":   {Type: "integer", Description: "Optional hold pause in ms at the final point before releasing so zero fling velocity is emitted (ideal for power sliders / drag-and-drop)."},
+			"hold_end_ms":   {Type: "integer", Description: "Optional hold pause in ms at the final point before releasing so zero fling velocity is emitted (ideal for sliders / drag-and-drop)."},
 			"text":          {Type: "string", Description: "UTF-8/CJK text for action='type'."},
 			"clear":         {Type: "boolean", Description: "Clear existing field text before typing."},
 			"press_enter":   {Type: "boolean", Description: "Press Enter/Return after typing."},
@@ -221,14 +249,32 @@ func (s *Server) registerMobileTools() {
 				Description: "Hardware/navigation key for action='key'.",
 				Enum:        []string{"home", "back", "enter", "delete", "escape", "tab", "recents", "volume_up", "volume_down", "power", "lock"},
 			},
-			"app":                {Type: "string", Description: "Android package (or package/activity) or iOS bundle ID for launch_app / terminate_app."},
-			"url":                {Type: "string", Description: "URL or deep link for open_url."},
-			"wait_ms":            {Type: "integer", Description: "Wait duration in ms (action='wait', max 10000; or post-action settle delay)."},
-			"wait_for_query":     {Type: "string", Description: "For action='wait', poll mobile_inspect until a node matching this substring appears (or disappears)."},
-			"wait_until":         {Type: "string", Description: "Condition for wait_for_query: 'present' (default) or 'gone'.", Enum: []string{"present", "gone"}},
-			"timeout_ms":         {Type: "integer", Description: "Timeout in ms for wait_for_query (default 5000, max 20000)."},
+			"app":     {Type: "string", Description: "Android package (or package/activity) or iOS bundle ID for launch_app / terminate_app."},
+			"url":     {Type: "string", Description: "URL or deep link for open_url."},
+			"wait_ms": {Type: "integer", Description: "Wait duration in ms (action='wait', max 10000; or post-action settle delay)."},
+			"wait_for": {
+				Type:        "string",
+				Description: "For action='wait', visual frame-diff wait mode: 'stable' (wait until screen/region stops animating for stable_ms) or 'change' (wait until visual change exceeds threshold). Works across all apps, WebViews, and games.",
+				Enum:        []string{"stable", "change"},
+			},
+			"wait_for_query": {Type: "string", Description: "For action='wait', poll mobile_inspect until a node matching this substring appears (or disappears)."},
+			"wait_until":     {Type: "string", Description: "Condition for wait_for_query: 'present' (default) or 'gone'.", Enum: []string{"present", "gone"}},
+			"region": {
+				Type:        "object",
+				Description: "Optional crop rectangle in device pixels to monitor for wait_for='stable'|'change'.",
+				Properties: map[string]JSONSchema{
+					"x":      {Type: "number"},
+					"y":      {Type: "number"},
+					"width":  {Type: "number"},
+					"height": {Type: "number"},
+				},
+			},
+			"threshold":          {Type: "number", Description: "Normalized RGB frame-diff threshold (0.0005..0.5, default 0.008) for wait_for='stable'|'change'."},
+			"stable_ms":          {Type: "integer", Description: "Continuous quiet window in ms required for wait_for='stable' (default 600, range 100-5000)."},
+			"poll_ms":            {Type: "integer", Description: "Frame polling interval in ms for visual wait (default 200, range 50-1000)."},
+			"timeout_ms":         {Type: "integer", Description: "Timeout in ms for wait_for / wait_for_query (default 5000-8000, max 30000)."},
 			"inspect_after":      {Type: "boolean", Description: "Return updated mobile_inspect nodes after the action."},
-			"screenshot_after":   {Type: "boolean", Description: "Capture and return updated mobile screenshot after the action (keeps held pointers down for touch_down/touch_move)."},
+			"screenshot_after":   {Type: "boolean", Description: "Capture and return updated mobile screenshot after the action (keeps held pointers down for touch_down/touch_move; reuses final frame after wait_for='stable'|'change')."},
 			"screenshot_grid":    {Type: "boolean", Description: "When screenshot_after=true, overlay the coordinate grid onto the returned screenshot."},
 			"screenshot_format":  {Type: "string", Description: "When screenshot_after=true, image format: 'png' or 'jpeg'.", Enum: []string{"png", "jpeg"}},
 			"screenshot_max_dim": {Type: "integer", Description: "When screenshot_after=true, max image dimension (320..2048)."},

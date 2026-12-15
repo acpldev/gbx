@@ -105,6 +105,7 @@ type MobileInspectResult struct {
 	DeviceID     string       `json:"device_id"`
 	Platform     string       `json:"platform"`
 	Backend      string       `json:"backend"`
+	CurrentApp   string       `json:"current_app,omitempty"`
 	DeviceWidth  int          `json:"device_width,omitempty"`
 	DeviceHeight int          `json:"device_height,omitempty"`
 	Orientation  string       `json:"orientation,omitempty"`
@@ -122,20 +123,22 @@ type MobileRegion struct {
 }
 
 type MobileScreenshotRequest struct {
-	DeviceID        string            `json:"device_id,omitempty"`
-	Platform        string            `json:"platform,omitempty"`
-	MaxDim          int               `json:"max_dim,omitempty"`
-	Format          string            `json:"format,omitempty"` // "png" | "jpeg"
-	Region          *MobileRegion     `json:"region,omitempty"`
-	Annotate        bool              `json:"annotate,omitempty"`
-	InteractiveOnly *bool             `json:"interactive_only,omitempty"`
-	Query           string            `json:"query,omitempty"`
-	Grid            bool              `json:"grid,omitempty"`
-	GridStep        int               `json:"grid_step,omitempty"`
-	Markers         []MobileMarker    `json:"markers,omitempty"`
-	Lines           []MobileGuideLine `json:"lines,omitempty"`
-	ShowTouches     *bool             `json:"show_touches,omitempty"`
-	WDAURL          string            `json:"wda_url,omitempty"`
+	DeviceID        string             `json:"device_id,omitempty"`
+	Platform        string             `json:"platform,omitempty"`
+	MaxDim          int                `json:"max_dim,omitempty"`
+	Format          string             `json:"format,omitempty"` // "png" | "jpeg"
+	Region          *MobileRegion      `json:"region,omitempty"`
+	Annotate        bool               `json:"annotate,omitempty"`
+	InteractiveOnly *bool              `json:"interactive_only,omitempty"`
+	Query           string             `json:"query,omitempty"`
+	Grid            bool               `json:"grid,omitempty"`
+	GridStep        int                `json:"grid_step,omitempty"`
+	Markers         []MobileMarker     `json:"markers,omitempty"`
+	Lines           []MobileGuideLine  `json:"lines,omitempty"`
+	FindColors      []MobileColorQuery `json:"find_colors,omitempty"`
+	SaveTemp        bool               `json:"save_temp,omitempty"`
+	ShowTouches     *bool              `json:"show_touches,omitempty"`
+	WDAURL          string             `json:"wda_url,omitempty"`
 }
 
 type MobileScreenshotResult struct {
@@ -156,6 +159,8 @@ type MobileScreenshotResult struct {
 	Grid           bool                     `json:"grid,omitempty"`
 	GridStep       int                      `json:"grid_step,omitempty"`
 	ActiveTouches  []MobileActiveTouch      `json:"active_touches,omitempty"`
+	ColorMatches   []MobileColorMatch       `json:"color_matches,omitempty"`
+	SavedPath      string                   `json:"saved_path,omitempty"`
 	Annotated      bool                     `json:"annotated,omitempty"`
 	Snapshot       int                      `json:"snapshot,omitempty"`
 	AnnotatedCount int                      `json:"annotated_count,omitempty"`
@@ -200,8 +205,13 @@ type MobileActRequest struct {
 	App              string            `json:"app,omitempty"`
 	URL              string            `json:"url,omitempty"`
 	WaitMs           int               `json:"wait_ms,omitempty"`
+	WaitFor          string            `json:"wait_for,omitempty"` // "stable" | "change"
 	WaitForQuery     string            `json:"wait_for_query,omitempty"`
 	WaitUntil        string            `json:"wait_until,omitempty"` // "present" | "gone"
+	Region           *MobileRegion     `json:"region,omitempty"`     // optional crop for wait_for="stable"|"change"
+	Threshold        float64           `json:"threshold,omitempty"`  // normalized RGB diff threshold (default 0.008)
+	StableMs         int               `json:"stable_ms,omitempty"`  // required continuous stability window for wait_for="stable"
+	PollMs           int               `json:"poll_ms,omitempty"`    // polling interval for visual wait (default 200)
 	TimeoutMs        int               `json:"timeout_ms,omitempty"`
 	InspectAfter     bool              `json:"inspect_after,omitempty"`
 	ScreenshotAfter  bool              `json:"screenshot_after,omitempty"`
@@ -295,6 +305,7 @@ type defaultMobileBackend struct {
 	androidAgentFailed map[string]time.Time                         // serial -> last startup failure time
 	activeTouches      map[string]map[int][2]float64                // serial -> pointerID -> [x, y] in device px
 	rawScreencapBad    map[string]bool                              // serial -> raw screencap unsupported
+	gzipScreencapBad   map[string]bool                              // serial -> raw+gzip screencap unsupported
 	simHostOnce        sync.Once
 	simHostApp         string
 	cachedListAt       time.Time
@@ -327,6 +338,7 @@ func newDefaultMobileBackend(cua CUABackend, allowMacApp func(appName, bundleNam
 		androidAgentFailed: map[string]time.Time{},
 		activeTouches:      map[string]map[int][2]float64{},
 		rawScreencapBad:    map[string]bool{},
+		gzipScreencapBad:   map[string]bool{},
 	}
 }
 
@@ -1200,11 +1212,18 @@ func (b *defaultMobileBackend) inspectAndroid(ctx context.Context, dev MobileDev
 	if query == "" && isSparseCanvasNodes(nodes) {
 		hint = "Sparse Accessibility tree (likely an OpenGL/Unity game canvas or WebView). Prefer mobile_screenshot(grid=true, format='jpeg') and stateful mobile_act actions (touch_down, touch_move with dx/dy, touch_up, touch_path) for precise visual control."
 	}
+	currentApp := ""
+	focusCtx, focusCancel := context.WithTimeout(ctx, 2*time.Second)
+	if focusOut, _, ferr := b.runner.Run(focusCtx, nil, adbPath, "-s", dev.DeviceID, "shell", "dumpsys window displays 2>/dev/null | grep -m 2 -E 'mCurrentFocus|mFocusedApp' || true"); ferr == nil {
+		currentApp = parseAndroidCurrentApp(string(focusOut))
+	}
+	focusCancel()
 	return MobileInspectResult{
 		Snapshot:     snapID,
 		DeviceID:     dev.DeviceID,
 		Platform:     "android",
 		Backend:      "adb",
+		CurrentApp:   currentApp,
 		DeviceWidth:  devW,
 		DeviceHeight: devH,
 		Orientation:  mobileOrientation(devW, devH),
@@ -2091,33 +2110,9 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 
 	switch dev.Platform {
 	case "android":
-		if caps.ADBPath == "" {
-			return MobileScreenshotResult{}, errors.New("adb binary not found")
-		}
-		if isFastRawScreencapSerial(dev.DeviceID) && !b.isRawScreencapBad(dev.DeviceID) {
-			rawCtx, rawCancel := context.WithTimeout(ctx, 8*time.Second)
-			rawOut, _, rawErr := b.runner.Run(rawCtx, nil, caps.ADBPath, "-s", dev.DeviceID, "exec-out", "screencap")
-			rawCancel()
-			if rawErr == nil {
-				if rgba, ok := decodeAndroidRawScreencap(rawOut); ok {
-					decodedImg = rgba
-					backendName = "adb+raw"
-				} else {
-					b.markRawScreencapBad(dev.DeviceID)
-				}
-			} else {
-				b.markRawScreencapBad(dev.DeviceID)
-			}
-		}
-		if decodedImg == nil {
-			cmdCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			defer cancel()
-			out, stderr, err := b.runner.Run(cmdCtx, nil, caps.ADBPath, "-s", dev.DeviceID, "exec-out", "screencap", "-p")
-			if err != nil || len(out) < 8 {
-				return MobileScreenshotResult{}, fmt.Errorf("adb screencap failed: %v (%s)", err, strings.TrimSpace(string(stderr)))
-			}
-			rawPNG = out
-			backendName = "adb"
+		decodedImg, rawPNG, backendName, err = b.captureAndroidFrame(ctx, caps.ADBPath, dev.DeviceID)
+		if err != nil {
+			return MobileScreenshotResult{}, err
 		}
 
 	case "ios":
@@ -2242,6 +2237,17 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 		}
 	}
 
+	return b.finalizeScreenshotImage(dev, backendName, decodedImg, req, maxDim, format, overlaySnap, overlayNodes)
+}
+
+func (b *defaultMobileBackend) finalizeScreenshotImage(dev MobileDevice, backendName string, decodedImg image.Image, req MobileScreenshotRequest, maxDim int, format string, overlaySnap int, overlayNodes []MobileNode) (MobileScreenshotResult, error) {
+	savedPath := ""
+	if req.SaveTemp {
+		if p, serr := saveMobileFrameTemp(dev.DeviceID, decodedImg); serr == nil {
+			savedPath = p
+		}
+	}
+
 	showTouches := true
 	if req.ShowTouches != nil {
 		showTouches = *req.ShowTouches
@@ -2262,15 +2268,102 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 		GridStep:      req.GridStep,
 		Markers:       req.Markers,
 		Lines:         req.Lines,
+		FindColors:    req.FindColors,
 		ActiveTouches: touches,
 		ShowTouches:   showTouches,
 	})
 	if err != nil {
 		return MobileScreenshotResult{}, err
 	}
+	res.SavedPath = savedPath
 	b.rememberDeviceSize(dev.DeviceID, meta.DeviceWidth, meta.DeviceHeight)
 	b.rememberShot(dev.DeviceID, meta)
 	return res, nil
+}
+
+// captureAndroidFrame captures an Android frame using the fastest lossless channel:
+// 1. USB / emulator: raw `adb exec-out screencap` (zero phone CPU compression)
+// 2. Wi-Fi (or raw fallback): `adb exec-out "screencap | gzip -1"` (fast level-1 lossless stream)
+// 3. Universal fallback: `adb exec-out screencap -p` (PNG)
+func (b *defaultMobileBackend) captureAndroidFrame(ctx context.Context, adbPath, serial string) (image.Image, []byte, string, error) {
+	if adbPath == "" {
+		return nil, nil, "", errors.New("adb binary not found")
+	}
+	if isFastRawScreencapSerial(serial) && !b.isRawScreencapBad(serial) {
+		rawCtx, rawCancel := context.WithTimeout(ctx, 8*time.Second)
+		rawOut, _, rawErr := b.runner.Run(rawCtx, nil, adbPath, "-s", serial, "exec-out", "screencap")
+		rawCancel()
+		if rawErr == nil {
+			if rgba, ok := decodeAndroidRawScreencap(rawOut); ok {
+				return rgba, nil, "adb+raw", nil
+			}
+		}
+		b.markRawScreencapBad(serial)
+	}
+	if !b.isGzipScreencapBad(serial) {
+		gzCtx, gzCancel := context.WithTimeout(ctx, 10*time.Second)
+		gzOut, _, gzErr := b.runner.Run(gzCtx, nil, adbPath, "-s", serial, "exec-out", "screencap | gzip -1")
+		gzCancel()
+		if gzErr == nil {
+			if rgba, ok := decodeAndroidRawGzipScreencap(gzOut); ok {
+				return rgba, nil, "adb+raw-gzip", nil
+			}
+		}
+		b.markGzipScreencapBad(serial)
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	out, stderr, err := b.runner.Run(cmdCtx, nil, adbPath, "-s", serial, "exec-out", "screencap", "-p")
+	if err != nil || len(out) < 8 {
+		return nil, nil, "", fmt.Errorf("adb screencap failed: %v (%s)", err, strings.TrimSpace(string(stderr)))
+	}
+	return nil, out, "adb", nil
+}
+
+// captureMobileImage captures a decoded full-resolution frame for visual waiting / analysis.
+func (b *defaultMobileBackend) captureMobileImage(ctx context.Context, dev MobileDevice, caps MobileCapabilities) (image.Image, string, error) {
+	switch dev.Platform {
+	case "android":
+		img, rawPNG, backendName, err := b.captureAndroidFrame(ctx, caps.ADBPath, dev.DeviceID)
+		if err != nil {
+			return nil, "", err
+		}
+		if img != nil {
+			return img, backendName, nil
+		}
+		dec, _, err := image.Decode(bytes.NewReader(rawPNG))
+		if err != nil {
+			return nil, "", err
+		}
+		return dec, backendName, nil
+	case "ios":
+		var (
+			rawPNG      []byte
+			backendName string
+			err         error
+		)
+		switch {
+		case caps.WDAURL != "":
+			rawPNG, err = b.captureWDAPNG(ctx, caps.WDAURL)
+			backendName = "wda"
+		case dev.Kind == "simulator":
+			rawPNG, err = b.captureSimctlPNG(ctx, findXcrunPath(), dev.DeviceID)
+			backendName = "simctl"
+		default:
+			rawPNG, err = b.captureDevicectlPNG(ctx, findXcrunPath(), dev.DeviceID)
+			backendName = "devicectl"
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		dec, _, err := image.Decode(bytes.NewReader(rawPNG))
+		if err != nil {
+			return nil, "", err
+		}
+		return dec, backendName, nil
+	default:
+		return nil, "", fmt.Errorf("unsupported mobile platform %q", dev.Platform)
+	}
 }
 
 func (b *defaultMobileBackend) isRawScreencapBad(serial string) bool {
@@ -2286,6 +2379,21 @@ func (b *defaultMobileBackend) markRawScreencapBad(serial string) {
 		b.rawScreencapBad = map[string]bool{}
 	}
 	b.rawScreencapBad[serial] = true
+}
+
+func (b *defaultMobileBackend) isGzipScreencapBad(serial string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gzipScreencapBad[serial]
+}
+
+func (b *defaultMobileBackend) markGzipScreencapBad(serial string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.gzipScreencapBad == nil {
+		b.gzipScreencapBad = map[string]bool{}
+	}
+	b.gzipScreencapBad[serial] = true
 }
 
 func (b *defaultMobileBackend) captureSimctlPNG(ctx context.Context, xcrun, udid string) ([]byte, error) {
@@ -2363,6 +2471,7 @@ type mobileScreenshotOpts struct {
 	GridStep      int
 	Markers       []MobileMarker
 	Lines         []MobileGuideLine
+	FindColors    []MobileColorQuery
 	ActiveTouches []MobileActiveTouch
 	ShowTouches   bool
 }
@@ -2445,6 +2554,22 @@ func processMobileScreenshotImage(img image.Image, opts mobileScreenshotOpts) (M
 		ScaleY:       scaleY,
 	}
 
+	// Run color-region probing against the clean, unannotated full-res frame so overlays never distort matches.
+	var colorMatches []MobileColorMatch
+	if len(opts.FindColors) > 0 {
+		queries := opts.FindColors
+		if opts.Region != nil && opts.Region.Width > 0 && opts.Region.Height > 0 {
+			queries = make([]MobileColorQuery, len(opts.FindColors))
+			copy(queries, opts.FindColors)
+			for i := range queries {
+				if queries[i].Region == nil {
+					queries[i].Region = opts.Region
+				}
+			}
+		}
+		colorMatches = findColorBlobs(img, queries, meta)
+	}
+
 	gridStep := 0
 	if opts.Grid {
 		gridStep = chooseGridStep(dstW, dstH, opts.GridStep)
@@ -2503,6 +2628,7 @@ func processMobileScreenshotImage(img image.Image, opts mobileScreenshotOpts) (M
 		MimeType:      mimeType,
 		Bytes:         buf.Len(),
 		ActiveTouches: activeTouches,
+		ColorMatches:  colorMatches,
 		ImageBase64:   base64.StdEncoding.EncodeToString(buf.Bytes()),
 	}
 	if opts.Grid {
@@ -2627,10 +2753,15 @@ func (b *defaultMobileBackend) Act(ctx context.Context, req MobileActRequest) (M
 		Detail:   map[string]any{},
 	}
 
+	var settledFrame image.Image
+	var settledBackend string
 	if action == "wait" {
-		if err := b.handleMobileWait(ctx, dev, req, &res); err != nil {
+		img, backendName, err := b.handleMobileWait(ctx, dev, caps, req, &res)
+		if err != nil {
 			return MobileActResult{}, err
 		}
+		settledFrame = img
+		settledBackend = backendName
 	} else {
 		switch dev.Platform {
 		case "android":
@@ -2646,8 +2777,8 @@ func (b *defaultMobileBackend) Act(ctx context.Context, req MobileActRequest) (M
 		}
 	}
 
-	// Settle briefly before optional post-action verification.
-	if req.InspectAfter || req.ScreenshotAfter {
+	// Settle briefly before optional post-action verification (skip redundant sleep if visual wait already settled).
+	if (req.InspectAfter || req.ScreenshotAfter) && settledFrame == nil {
 		settleMs := req.WaitMs
 		if settleMs <= 0 {
 			if action == "touch_down" || action == "touch_move" {
@@ -2675,21 +2806,43 @@ func (b *defaultMobileBackend) Act(ctx context.Context, req MobileActRequest) (M
 		}
 	}
 	if req.ScreenshotAfter {
-		if shot, serr := b.Screenshot(ctx, MobileScreenshotRequest{
+		shotReq := MobileScreenshotRequest{
 			DeviceID: dev.DeviceID,
 			Platform: dev.Platform,
 			Grid:     req.ScreenshotGrid,
 			Format:   req.ScreenshotFormat,
 			MaxDim:   req.ScreenshotMaxDim,
 			WDAURL:   req.WDAURL,
-		}); serr == nil {
+		}
+		if settledFrame != nil {
+			maxDim := shotReq.MaxDim
+			if maxDim <= 0 {
+				maxDim = 1280
+			}
+			maxDim = clampInt(maxDim, 320, 2048)
+			format := strings.ToLower(strings.TrimSpace(shotReq.Format))
+			if format != "jpeg" {
+				format = "png"
+			}
+			if shot, serr := b.finalizeScreenshotImage(dev, settledBackend, settledFrame, shotReq, maxDim, format, 0, nil); serr == nil {
+				res.Screenshot = &shot
+			}
+		} else if shot, serr := b.Screenshot(ctx, shotReq); serr == nil {
 			res.Screenshot = &shot
 		}
 	}
 	return res, nil
 }
 
-func (b *defaultMobileBackend) handleMobileWait(ctx context.Context, dev MobileDevice, req MobileActRequest, res *MobileActResult) error {
+func (b *defaultMobileBackend) handleMobileWait(ctx context.Context, dev MobileDevice, caps MobileCapabilities, req MobileActRequest, res *MobileActResult) (image.Image, string, error) {
+	waitFor := strings.ToLower(strings.TrimSpace(req.WaitFor))
+	if waitFor == "stable" || waitFor == "change" {
+		return b.handleMobileVisualWait(ctx, dev, caps, waitFor, req, res)
+	}
+	if waitFor != "" {
+		return nil, "", fmt.Errorf("unsupported wait_for %q (expected 'stable' or 'change')", req.WaitFor)
+	}
+
 	query := strings.TrimSpace(req.WaitForQuery)
 	if query == "" {
 		ms := req.WaitMs
@@ -2700,12 +2853,12 @@ func (b *defaultMobileBackend) handleMobileWait(ctx context.Context, dev MobileD
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, "", ctx.Err()
 		case <-time.After(time.Duration(ms) * time.Millisecond):
 		}
 		res.Method = "sleep"
 		res.Detail["waited_ms"] = ms
-		return nil
+		return nil, "", nil
 	}
 	until := strings.ToLower(strings.TrimSpace(req.WaitUntil))
 	if until != "gone" {
@@ -2732,17 +2885,110 @@ func (b *defaultMobileBackend) handleMobileWait(ctx context.Context, dev MobileD
 				res.Method = "poll_inspect"
 				res.Detail["matched"] = true
 				res.Detail["elapsed_ms"] = time.Since(started).Milliseconds()
-				return nil
+				return nil, "", nil
 			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for %q to be %s after %dms", query, until, timeoutMs)
+			return nil, "", fmt.Errorf("timed out waiting for %q to be %s after %dms", query, until, timeoutMs)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, "", ctx.Err()
 		case <-time.After(300 * time.Millisecond):
 		}
+	}
+}
+
+func (b *defaultMobileBackend) handleMobileVisualWait(ctx context.Context, dev MobileDevice, caps MobileCapabilities, mode string, req MobileActRequest, res *MobileActResult) (image.Image, string, error) {
+	threshold := req.Threshold
+	if threshold <= 0 {
+		threshold = 0.008
+	}
+	if threshold < 0.0005 {
+		threshold = 0.0005
+	} else if threshold > 0.5 {
+		threshold = 0.5
+	}
+	timeoutMs := req.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 8000
+	}
+	timeoutMs = clampInt(timeoutMs, 200, 30000)
+
+	pollMs := req.PollMs
+	if pollMs <= 0 {
+		pollMs = 200
+	}
+	pollMs = clampInt(pollMs, 50, 1000)
+
+	stableMs := req.StableMs
+	if stableMs <= 0 {
+		stableMs = 600
+	}
+	stableMs = clampInt(stableMs, 100, 5000)
+
+	started := time.Now()
+	deadline := started.Add(time.Duration(timeoutMs) * time.Millisecond)
+
+	baseImg, backendName, err := b.captureMobileImage(ctx, dev, caps)
+	if err != nil {
+		return nil, "", fmt.Errorf("visual wait initial capture failed: %w", err)
+	}
+	prevImg := baseImg
+	prevCapturedAt := time.Now()
+	stableSince := time.Time{}
+	frames := 1
+	var lastDiff float64
+
+	for {
+		if time.Now().After(deadline) {
+			return nil, "", fmt.Errorf("timed out waiting for screen to become %s after %dms (frames=%d last_diff=%.4f)", mode, timeoutMs, frames, lastDiff)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		case <-time.After(time.Duration(pollMs) * time.Millisecond):
+		}
+
+		curImg, curBackend, err := b.captureMobileImage(ctx, dev, caps)
+		if err != nil {
+			continue
+		}
+		capturedAt := time.Now()
+		frames++
+		backendName = curBackend
+
+		if mode == "change" {
+			lastDiff = computeNormalizedFrameDiff(baseImg, curImg, req.Region)
+			if lastDiff >= threshold {
+				res.Method = "wait_visual_change"
+				res.Detail["matched"] = true
+				res.Detail["frames"] = frames
+				res.Detail["diff"] = math.Round(lastDiff*10000) / 10000
+				res.Detail["elapsed_ms"] = time.Since(started).Milliseconds()
+				return curImg, backendName, nil
+			}
+		} else {
+			lastDiff = computeNormalizedFrameDiff(prevImg, curImg, req.Region)
+			if lastDiff <= threshold {
+				if stableSince.IsZero() {
+					stableSince = prevCapturedAt
+				}
+				if capturedAt.Sub(stableSince) >= time.Duration(stableMs)*time.Millisecond {
+					res.Method = "wait_visual_stable"
+					res.Detail["matched"] = true
+					res.Detail["frames"] = frames
+					res.Detail["diff"] = math.Round(lastDiff*10000) / 10000
+					res.Detail["stable_ms"] = capturedAt.Sub(stableSince).Milliseconds()
+					res.Detail["elapsed_ms"] = time.Since(started).Milliseconds()
+					return curImg, backendName, nil
+				}
+			} else {
+				stableSince = time.Time{}
+			}
+		}
+		prevImg = curImg
+		prevCapturedAt = capturedAt
 	}
 }
 
@@ -3308,16 +3554,45 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 			time.Sleep(120 * time.Millisecond)
 		}
 		if req.Clear {
-			_, _ = runADB("shell", "input", "keyevent", "123")
-			_, _ = runADB("shell", "input", "keycombination", "113", "29")
-			_, _ = runADB("shell", "input", "keyevent", "67")
+			cleared := false
+			if handled, err := runAgent("KEY 123", 4*time.Second); err == nil && handled {
+				// META_CTRL_ON (4096) | META_CTRL_LEFT_ON (8192) = 12288, KEYCODE_A = 29, KEYCODE_DEL = 67
+				if h2, e2 := runAgent("KEY_COMBO 12288 29", 4*time.Second); e2 == nil && h2 {
+					if h3, e3 := runAgent("KEY 67", 4*time.Second); e3 == nil && h3 {
+						cleared = true
+						if req.Text == "" {
+							res.Method = "android_agent_clear"
+						}
+					}
+				}
+			}
+			if !cleared {
+				_, _ = runADB("shell", "input", "keyevent", "123")
+				_, _ = runADB("shell", "input", "keycombination", "113", "29")
+				_, _ = runADB("shell", "input", "keyevent", "67")
+			}
 		}
 		if req.Text != "" {
-			method, err := sendAndroidText(runADB, req.Text)
-			if err != nil {
-				return err
+			typedViaAgent := false
+			b64 := base64.StdEncoding.EncodeToString([]byte(req.Text))
+			if canUseADBInputTextSegments(req.Text) && len(req.Text) <= 48 && !strings.ContainsAny(req.Text, "\r\n\t") {
+				if handled, err := runAgent("TYPE_B64 "+b64, 6*time.Second); err == nil && handled {
+					res.Method = "android_agent_type"
+					typedViaAgent = true
+				}
+			} else {
+				if handled, err := runAgent("PASTE_B64 "+b64, 6*time.Second); err == nil && handled {
+					res.Method = "android_agent_paste"
+					typedViaAgent = true
+				}
 			}
-			res.Method = method
+			if !typedViaAgent {
+				method, err := sendAndroidText(runADB, req.Text)
+				if err != nil {
+					return err
+				}
+				res.Method = method
+			}
 		}
 		if req.PressEnter {
 			if handled, err := runAgent("KEY 66", 4*time.Second); err != nil {

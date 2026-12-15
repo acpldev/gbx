@@ -3,17 +3,21 @@ package mcpserver
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"image"
+	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -684,7 +688,7 @@ func TestMobileSecurityGuardrailsAndRegressionFixes(t *testing.T) {
 	}
 	wb.cachedListAt = wb.cachedListAt.Add(0) // force fresh via Act -> resolveDevice -> ListDevices
 	waitRes := MobileActResult{Action: "wait", Detail: map[string]any{}}
-	if err := wb.handleMobileWait(context.Background(), dev, MobileActRequest{
+	if _, _, err := wb.handleMobileWait(context.Background(), dev, MobileCapabilities{ADBPath: "/fake/adb"}, MobileActRequest{
 		Action:       "wait",
 		WaitForQuery: "LoadedToast",
 		TimeoutMs:    1000,
@@ -1016,5 +1020,329 @@ func TestAndroidPersistentTouchAgentStatefulPrecisionWorkflow(t *testing.T) {
 	fbRes := MobileActResult{Action: "touch_down", Detail: map[string]any{}}
 	if err := fb.actAndroid(context.Background(), dev, caps, MobileActRequest{Action: "touch_down", CoordSpace: "image", X: &ix, Y: &iy}, &fbRes); err != nil || fbRes.Method != "adb_motionevent_down" {
 		t.Fatalf("expected adb_motionevent_down fallback, got method=%q err=%v", fbRes.Method, err)
+	}
+}
+
+func makeRawAndroidScreencapFromRGBA(img *image.RGBA) []byte {
+	w, h := img.Bounds().Dx(), img.Bounds().Dy()
+	buf := make([]byte, 16+w*h*4)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(w))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(h))
+	binary.LittleEndian.PutUint32(buf[8:12], 1) // RGBA_8888
+	copy(buf[16:], img.Pix)
+	return buf
+}
+
+func gzipBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeColorBlobFrame(w, h int, redX, redY, blueX, blueY int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	bg := color.RGBA{R: 30, G: 35, B: 45, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, bg)
+		}
+	}
+	fillRect := func(cx, cy, half int, c color.RGBA) {
+		for y := cy - half; y <= cy+half; y++ {
+			for x := cx - half; x <= cx+half; x++ {
+				if x >= 0 && x < w && y >= 0 && y < h {
+					img.SetRGBA(x, y, c)
+				}
+			}
+		}
+	}
+	if redX >= 0 {
+		fillRect(redX, redY, 10, color.RGBA{R: 255, G: 32, B: 32, A: 255})
+	}
+	if blueX >= 0 {
+		fillRect(blueX, blueY, 8, color.RGBA{R: 32, G: 64, B: 255, A: 255})
+	}
+	return img
+}
+
+func TestMobileUniversalVisionGzipWaitAndAgentCJKType(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	// 1. parseAndroidCurrentApp across common dumpsys formats.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{`  mCurrentFocus=Window{12345 u0 com.example.app/com.example.app.MainActivity}`, `com.example.app/com.example.app.MainActivity`},
+		{`  mFocusedApp=ActivityRecord{abc u0 com.foo.bar/.DetailActivity t42}`, `com.foo.bar/.DetailActivity`},
+		{`  topResumedActivity=ActivityRecord{def u0 org.demo.web/org.demo.web.WebActivity t9}`, `org.demo.web/org.demo.web.WebActivity`},
+		{`  mCurrentFocus=null`, ``},
+	} {
+		if got := parseAndroidCurrentApp(tc.in); got != tc.want {
+			t.Fatalf("parseAndroidCurrentApp(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2. Wi-Fi Android device uses adb+raw-gzip (RawWithGzip), inspects current_app,
+	// probes find_colors accurately, and exports lossless full-res frame via save_temp.
+	frameA := makeColorBlobFrame(640, 320, 120, 80, 480, 220)
+	frameAGzip := gzipBytes(t, makeRawAndroidScreencapFromRGBA(frameA))
+	wifiDev := MobileDevice{DeviceID: "192.168.1.25:5555", Platform: "android", Kind: "physical", Name: "WiFiPhone", State: "connected", Backend: "adb"}
+	wifiCaps := MobileCapabilities{ADBPath: "/fake/adb", AndroidTouchAgent: true}
+
+	var wifiCalls []string
+	gzipBroken := false
+	wifiRunner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, _ string, args ...string) ([]byte, []byte, error) {
+			joined := strings.Join(args, " ")
+			wifiCalls = append(wifiCalls, joined)
+			switch {
+			case strings.Contains(joined, "screencap | gzip -1"):
+				if gzipBroken {
+					return nil, []byte("gzip: not found"), errors.New("exit 127")
+				}
+				return frameAGzip, nil, nil
+			case strings.HasSuffix(joined, "exec-out screencap -p"):
+				return makeTestPNGBytes(t, 640, 320), nil, nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return []byte("mCurrentFocus=Window{abc u0 com.demo.reader/com.demo.reader.ArticleActivity}\n"), nil, nil
+			case strings.Contains(joined, "wm size"):
+				return []byte("Physical size: 320x640\nSurfaceOrientation: 1\n"), nil, nil
+			case strings.Contains(joined, "uiautomator dump"):
+				return []byte(`<hierarchy><node class="android.widget.Button" text="Next" clickable="true" enabled="true" bounds="[10,10][120,60]"/></hierarchy>`), nil, nil
+			default:
+				return []byte("ok\n"), nil, nil
+			}
+		},
+	}
+
+	b := newDefaultMobileBackend(nil, nil)
+	b.runner = wifiRunner
+	b.mu.Lock()
+	b.cachedList = MobileListResult{Capabilities: wifiCaps, Devices: []MobileDevice{wifiDev}}
+	b.cachedListAt = time.Now()
+	b.mu.Unlock()
+
+	insp, err := b.inspectAndroid(context.Background(), wifiDev, "/fake/adb", "", false, 150)
+	if err != nil {
+		t.Fatalf("inspectAndroid failed: %v", err)
+	}
+	if insp.CurrentApp != "com.demo.reader/com.demo.reader.ArticleActivity" {
+		t.Fatalf("expected current_app populated, got %q", insp.CurrentApp)
+	}
+
+	shot, err := b.Screenshot(context.Background(), MobileScreenshotRequest{
+		DeviceID: wifiDev.DeviceID,
+		Platform: "android",
+		MaxDim:   320,
+		Format:   "jpeg",
+		Grid:     true,
+		SaveTemp: true,
+		FindColors: []MobileColorQuery{
+			{Name: "red_badge", Hex: "#FF2020", Tolerance: 20, MinArea: 20},
+			{Name: "blue_dot", Hex: "#2040FF", Tolerance: 20, MinArea: 20},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Wi-Fi RawWithGzip screenshot failed: %v", err)
+	}
+	if shot.Backend != "adb+raw-gzip" {
+		t.Fatalf("expected Wi-Fi backend adb+raw-gzip, got %q", shot.Backend)
+	}
+	if len(shot.ColorMatches) != 2 {
+		t.Fatalf("expected 2 color matches, got %+v", shot.ColorMatches)
+	}
+	if math.Abs(shot.ColorMatches[0].X-120) > 1.5 || math.Abs(shot.ColorMatches[0].Y-80) > 1.5 ||
+		math.Abs(shot.ColorMatches[0].ImageX-60) > 1.0 || math.Abs(shot.ColorMatches[0].ImageY-40) > 1.0 {
+		t.Fatalf("unexpected red_badge match: %+v", shot.ColorMatches[0])
+	}
+	if math.Abs(shot.ColorMatches[1].X-480) > 1.5 || math.Abs(shot.ColorMatches[1].Y-220) > 1.5 {
+		t.Fatalf("unexpected blue_dot match: %+v", shot.ColorMatches[1])
+	}
+	if shot.SavedPath == "" || !strings.HasPrefix(shot.SavedPath, filepath.Join(tmpHome, ".gbx", "cache", "mobile-frames")) {
+		t.Fatalf("unexpected saved_path: %q", shot.SavedPath)
+	}
+	savedBytes, err := os.ReadFile(shot.SavedPath)
+	if err != nil {
+		t.Fatalf("read saved_path failed: %v", err)
+	}
+	savedImg, err := png.Decode(bytes.NewReader(savedBytes))
+	if err != nil {
+		t.Fatalf("decode saved lossless PNG failed: %v", err)
+	}
+	if savedImg.Bounds().Dx() != 640 || savedImg.Bounds().Dy() != 320 {
+		t.Fatalf("saved_path must be full-resolution 640x320, got %v", savedImg.Bounds())
+	}
+	// Verify saved_path was captured cleanly BEFORE grid overlay (background pixel at (5,5) untouched).
+	sr, sg, sb, _ := savedImg.At(5, 5).RGBA()
+	if uint8(sr>>8) != 30 || uint8(sg>>8) != 35 || uint8(sb>>8) != 45 {
+		t.Fatalf("saved_path appears modified by overlay at (5,5): rgb=(%d,%d,%d)", sr>>8, sg>>8, sb>>8)
+	}
+
+	// Verify cropped screenshot scopes default find_colors region to the crop.
+	croppedShot, err := b.Screenshot(context.Background(), MobileScreenshotRequest{
+		DeviceID: wifiDev.DeviceID,
+		Platform: "android",
+		Region:   &MobileRegion{X: 0, Y: 0, Width: 240, Height: 160},
+		FindColors: []MobileColorQuery{
+			{Name: "red_badge", Hex: "#FF2020"},
+			{Name: "blue_dot", Hex: "#2040FF"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("cropped find_colors screenshot failed: %v", err)
+	}
+	if len(croppedShot.ColorMatches) != 1 || croppedShot.ColorMatches[0].Name != "red_badge" {
+		t.Fatalf("expected only red_badge inside crop region, got %+v", croppedShot.ColorMatches)
+	}
+
+	// Verify gzip failure falls back cleanly to adb PNG and remembers gzipScreencapBad.
+	gzipBroken = true
+	pngShot, err := b.Screenshot(context.Background(), MobileScreenshotRequest{DeviceID: wifiDev.DeviceID, Platform: "android"})
+	if err != nil || pngShot.Backend != "adb" {
+		t.Fatalf("expected fallback to adb PNG when gzip fails, got backend=%q err=%v", pngShot.Backend, err)
+	}
+	if !b.isGzipScreencapBad(wifiDev.DeviceID) {
+		t.Fatal("expected gzipScreencapBad to be cached after gzip failure")
+	}
+
+	// 3. Visual frame-diff waiting: wait_for="change" and wait_for="stable" with screenshot_after reuse.
+	frameSeq := 0
+	frameSeqMu := sync.Mutex{}
+	frameStatic1 := makeRawAndroidScreencapFromRGBA(makeColorBlobFrame(320, 160, 40, 40, -1, -1))
+	frameStatic2 := makeRawAndroidScreencapFromRGBA(makeColorBlobFrame(320, 160, 200, 100, -1, -1))
+	frameStatic3 := makeRawAndroidScreencapFromRGBA(makeColorBlobFrame(320, 160, 260, 120, -1, -1))
+	waitFrames := [][]byte{
+		// change test: base=1, poll1=1 (no change), poll2=2 (changed!)
+		frameStatic1, frameStatic1, frameStatic2,
+		// stable test: base=2, poll1=3 (changed), poll2=3, poll3=3, poll4=3 (stable!)
+		frameStatic2, frameStatic3, frameStatic3, frameStatic3, frameStatic3,
+	}
+	usbDev := MobileDevice{DeviceID: "USBWAIT1", Platform: "android", Kind: "physical", Name: "USBPhone", State: "connected", Backend: "adb"}
+	usbCaps := MobileCapabilities{ADBPath: "/fake/adb", AndroidTouchAgent: true}
+	waitRunner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, _ string, args ...string) ([]byte, []byte, error) {
+			joined := strings.Join(args, " ")
+			if strings.HasSuffix(joined, "exec-out screencap") {
+				frameSeqMu.Lock()
+				idx := frameSeq
+				frameSeq++
+				frameSeqMu.Unlock()
+				if idx >= len(waitFrames) {
+					idx = len(waitFrames) - 1
+				}
+				return waitFrames[idx], nil, nil
+			}
+			return []byte("ok\n"), nil, nil
+		},
+	}
+	wb := newDefaultMobileBackend(nil, nil)
+	wb.runner = waitRunner
+	wb.mu.Lock()
+	wb.cachedList = MobileListResult{Capabilities: usbCaps, Devices: []MobileDevice{usbDev}}
+	wb.cachedListAt = time.Now()
+	wb.mu.Unlock()
+
+	changeRes, err := wb.Act(context.Background(), MobileActRequest{
+		Action:    "wait",
+		DeviceID:  usbDev.DeviceID,
+		WaitFor:   "change",
+		Threshold: 0.005,
+		PollMs:    50,
+		TimeoutMs: 2000,
+	})
+	if err != nil || changeRes.Method != "wait_visual_change" {
+		t.Fatalf("wait_for=change failed: method=%q err=%v", changeRes.Method, err)
+	}
+
+	beforeStableCaptures := frameSeq
+	stableRes, err := wb.Act(context.Background(), MobileActRequest{
+		Action:           "wait",
+		DeviceID:         usbDev.DeviceID,
+		WaitFor:          "stable",
+		Threshold:        0.005,
+		StableMs:         100,
+		PollMs:           50,
+		TimeoutMs:        2000,
+		ScreenshotAfter:  true,
+		ScreenshotFormat: "jpeg",
+		ScreenshotMaxDim: 320,
+	})
+	if err != nil || stableRes.Method != "wait_visual_stable" {
+		t.Fatalf("wait_for=stable failed: method=%q err=%v", stableRes.Method, err)
+	}
+	if stableRes.Screenshot == nil || stableRes.Screenshot.Backend != "adb+raw" || stableRes.Screenshot.ImageBase64 == "" {
+		t.Fatalf("expected screenshot_after reused from settled frame, got %+v", stableRes.Screenshot)
+	}
+	// Confirm screenshot_after reused the final wait frame with ZERO extra screencap calls.
+	reportedFrames, _ := stableRes.Detail["frames"].(int)
+	if frameSeq-beforeStableCaptures != reportedFrames {
+		t.Fatalf("expected zero extra screencap for screenshot_after: actual=%d wait_frames=%d", frameSeq-beforeStableCaptures, reportedFrames)
+	}
+
+	// 4. GbxTouchAgent fast Clear (KEY_COMBO), ASCII TYPE_B64, and CJK/Emoji PASTE_B64.
+	fakeAgent := &fakeAndroidTouchAgent{w: 1080, h: 2400, rot: 0}
+	tb := newDefaultMobileBackend(nil, nil)
+	tb.runner = waitRunner
+	tb.androidAgentFactory = func(_ context.Context, _, _ string) (androidTouchClient, error) {
+		return fakeAgent, nil
+	}
+	tb.mu.Lock()
+	tb.cachedList = MobileListResult{Capabilities: usbCaps, Devices: []MobileDevice{usbDev}}
+	tb.cachedListAt = time.Now()
+	tb.mu.Unlock()
+
+	asciiRes, err := tb.Act(context.Background(), MobileActRequest{
+		Action:   "type",
+		DeviceID: usbDev.DeviceID,
+		Clear:    true,
+		Text:     "hello world",
+	})
+	if err != nil || asciiRes.Method != "android_agent_type" {
+		t.Fatalf("expected android_agent_type, got method=%q err=%v", asciiRes.Method, err)
+	}
+
+	cjkText := "\u4f60\u597d\u4e16\u754c \U0001f3af"
+	cjkRes, err := tb.Act(context.Background(), MobileActRequest{
+		Action:   "type",
+		DeviceID: usbDev.DeviceID,
+		Text:     cjkText,
+	})
+	if err != nil || cjkRes.Method != "android_agent_paste" {
+		t.Fatalf("expected android_agent_paste for CJK/Emoji, got method=%q err=%v", cjkRes.Method, err)
+	}
+
+	clearOnlyRes, err := tb.Act(context.Background(), MobileActRequest{
+		Action:   "type",
+		DeviceID: usbDev.DeviceID,
+		Clear:    true,
+	})
+	if err != nil || clearOnlyRes.Method != "android_agent_clear" {
+		t.Fatalf("expected android_agent_clear, got method=%q err=%v", clearOnlyRes.Method, err)
+	}
+
+	joinedAgentCmds := strings.Join(fakeAgent.cmds, "\n")
+	for _, want := range []string{
+		"KEY 123",
+		"KEY_COMBO 12288 29",
+		"KEY 67",
+		"TYPE_B64 " + base64.StdEncoding.EncodeToString([]byte("hello world")),
+		"PASTE_B64 " + base64.StdEncoding.EncodeToString([]byte(cjkText)),
+	} {
+		if !strings.Contains(joinedAgentCmds, want) {
+			t.Fatalf("expected agent command %q in:\n%s", want, joinedAgentCmds)
+		}
 	}
 }

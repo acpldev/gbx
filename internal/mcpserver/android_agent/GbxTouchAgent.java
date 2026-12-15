@@ -1,8 +1,12 @@
 package com.acpldev.gbx;
 
+import android.content.ClipData;
+import android.os.IBinder;
 import android.os.SystemClock;
+import android.util.Base64;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
@@ -372,14 +376,96 @@ public final class GbxTouchAgent {
     }
 
     private void sendKey(int keyCode) throws Exception {
+        sendKeyCombo(0, keyCode);
+    }
+
+    private void sendKeyCombo(int metaState, int keyCode) throws Exception {
         long now = SystemClock.uptimeMillis();
-        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
-                -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        KeyEvent up = new KeyEvent(now, now + 10, KeyEvent.ACTION_UP, keyCode, 0, 0,
-                -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent up = new KeyEvent(now, now + 10, KeyEvent.ACTION_UP, keyCode, 0, metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         injectEvent(down);
         SystemClock.sleep(15);
         injectEvent(up);
+    }
+
+    private void typeTextB64(String b64) throws Exception {
+        byte[] raw = Base64.decode(b64, Base64.DEFAULT);
+        String text = new String(raw, "UTF-8");
+        KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        KeyEvent[] events = kcm.getEvents(text.toCharArray());
+        if (events == null) {
+            throw new IllegalArgumentException("KeyCharacterMap cannot map non-ASCII text; use PASTE_B64");
+        }
+        for (KeyEvent ev : events) {
+            long now = SystemClock.uptimeMillis();
+            KeyEvent stamped = new KeyEvent(now, now, ev.getAction(), ev.getKeyCode(),
+                    ev.getRepeatCount(), ev.getMetaState(), ev.getDeviceId(), ev.getScanCode(),
+                    ev.getFlags(), InputDevice.SOURCE_KEYBOARD);
+            injectEvent(stamped);
+            SystemClock.sleep(4);
+        }
+    }
+
+    private static void setSystemClipboard(String text) throws Exception {
+        Class<?> smClass = Class.forName("android.os.ServiceManager");
+        Method getService = smClass.getMethod("getService", String.class);
+        IBinder binder = (IBinder) getService.invoke(null, "clipboard");
+        if (binder == null) {
+            throw new IllegalStateException("clipboard binder unavailable");
+        }
+        Class<?> stubClass = Class.forName("android.content.IClipboard$Stub");
+        Object clipboard = stubClass.getMethod("asInterface", IBinder.class).invoke(null, binder);
+        if (clipboard == null) {
+            throw new IllegalStateException("IClipboard interface unavailable");
+        }
+        ClipData clip = ClipData.newPlainText("gbx", text);
+        Method target = null;
+        for (Method m : clipboard.getClass().getMethods()) {
+            if (!"setPrimaryClip".equals(m.getName())) {
+                continue;
+            }
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length >= 2 && pt[0] == ClipData.class && pt[1] == String.class) {
+                target = m;
+                break;
+            }
+        }
+        if (target == null) {
+            throw new IllegalStateException("IClipboard.setPrimaryClip method not found");
+        }
+        Class<?>[] pt = target.getParameterTypes();
+        Object[] args = new Object[pt.length];
+        args[0] = clip;
+        args[1] = "com.android.shell";
+        for (int i = 2; i < pt.length; i++) {
+            if (pt[i] == int.class || pt[i] == Integer.class) {
+                args[i] = Integer.valueOf(0);
+            } else if (pt[i] == boolean.class || pt[i] == Boolean.class) {
+                args[i] = Boolean.FALSE;
+            } else {
+                args[i] = null;
+            }
+        }
+        try {
+            target.invoke(clipboard, args);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            throw new RuntimeException(cause != null ? cause : ite);
+        }
+    }
+
+    private void pasteTextB64(String b64) throws Exception {
+        byte[] raw = Base64.decode(b64, Base64.DEFAULT);
+        String text = new String(raw, "UTF-8");
+        setSystemClipboard(text);
+        SystemClock.sleep(30);
+        // KEYCODE_PASTE = 279 works across Android 7-16 without touching modifier keys.
+        sendKey(279);
     }
 
     private String handleLine(String line) throws Exception {
@@ -484,6 +570,26 @@ public final class GbxTouchAgent {
             case "KEY": {
                 int code = Integer.parseInt(parts[1]);
                 sendKey(code);
+                return "OK";
+            }
+            case "KEY_COMBO": {
+                int meta = Integer.parseInt(parts[1]);
+                int code = Integer.parseInt(parts[2]);
+                sendKeyCombo(meta, code);
+                return "OK";
+            }
+            case "TYPE_B64": {
+                if (parts.length < 2) {
+                    throw new IllegalArgumentException("TYPE_B64 requires base64 payload");
+                }
+                typeTextB64(parts[1]);
+                return "OK";
+            }
+            case "PASTE_B64": {
+                if (parts.length < 2) {
+                    throw new IllegalArgumentException("PASTE_B64 requires base64 payload");
+                }
+                pasteTextB64(parts[1]);
                 return "OK";
             }
             case "QUIT":
