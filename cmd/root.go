@@ -31,6 +31,7 @@ Common commands:
   gbx serve -p <name>         Use Grok Build in a local browser
   gbx acp [--mode yolo]       Run Grok Build as an ACP stdio proxy with Session Mode
   gbx mcp-server [-w <dir>]   Expose local workspace coding tools over MCP stdio
+  gbx skills [install|list]   Install and manage bundled platform Agent Skills
   gbx doctor                  Check environment and provider connectivity
   gbx cloud login|push|pull   Manage encrypted configuration sync
   gbx log on|off              Configure per-session logs
@@ -49,12 +50,13 @@ Grok arguments pass through. Use gbx grok to bypass gbx command names
 
 func Execute() {
 	isMCPServer := len(os.Args) >= 2 && os.Args[1] == "mcp-server"
+	isSkillsCmd := len(os.Args) >= 2 && (os.Args[1] == "skills" || os.Args[1] == "skill")
 	if !isMCPServer {
 		configureLogging()
 	}
 	// gbx codex start/stop recover under their own lifecycle lock; mcp-server
-	// runs provider-free over stdio without touching ~/.gbx or proxy state.
-	if len(os.Args) < 2 || (os.Args[1] != "codex" && !isMCPServer) {
+	// and skills run provider-free without touching proxy state.
+	if len(os.Args) < 2 || (os.Args[1] != "codex" && !isMCPServer && !isSkillsCmd) {
 		recoverStaleProxy()
 	}
 
