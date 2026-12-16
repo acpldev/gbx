@@ -752,3 +752,46 @@ func TestCUABackgroundFirstAndStrictBackgroundOnlyMode(t *testing.T) {
 		t.Fatalf("expected explicit BackgroundOnlySet=true to override persisted mcp.json, got err=%v out=%s", errFlag, out)
 	}
 }
+
+func TestCUAWindowsSensitiveAppGuardrailsAndAllowApp(t *testing.T) {
+	cua := &fakeCUABackend{
+		windows: []map[string]any{
+			{"window_id": 2001, "pid": 4100, "app": "notepad", "bundle_name": "notepad.exe", "bundle_id": "notepad.exe", "title": "notes.txt - Notepad", "frontmost": true, "is_on_screen": true, "display_scale": 1.25},
+			{"window_id": 2002, "pid": 4101, "app": "consent", "bundle_name": "consent.exe", "bundle_id": "consent.exe", "title": "User Account Control", "frontmost": false, "is_on_screen": true, "display_scale": 1.0},
+			{"window_id": 2003, "pid": 4102, "app": "CredentialUIBroker", "bundle_name": "CredentialUIBroker.exe", "bundle_id": "credentialuibroker.exe", "title": "Windows Security", "frontmost": false, "is_on_screen": true, "display_scale": 1.0},
+			{"window_id": 2004, "pid": 4103, "app": "calc", "bundle_name": "calc.exe", "bundle_id": "calc.exe", "title": "Calculator", "frontmost": false, "is_on_screen": true, "display_scale": 1.0},
+		},
+	}
+
+	host := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		AllowedApps:     []string{"notepad.exe"},
+		CUABackend:      cua,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+
+	// Only notepad.exe survives allowlist + Windows sensitive-app blocklist.
+	listOut, errFlag := host.callTool("ui_list_windows", map[string]any{})
+	if errFlag {
+		t.Fatalf("ui_list_windows failed: %s", listOut)
+	}
+	if !strings.Contains(listOut, `"notepad.exe"`) || strings.Contains(listOut, `"consent.exe"`) || strings.Contains(listOut, `"credentialuibroker.exe"`) || strings.Contains(listOut, `"calc.exe"`) {
+		t.Fatalf("unexpected Windows filtered window list:\n%s", listOut)
+	}
+
+	// Explicitly targeting Windows UAC / Credential UI / LogonUI is always blocked.
+	for _, blocked := range []string{"consent.exe", "CredentialUIBroker", "LogonUI.exe"} {
+		if out, errFlag := host.callTool("ui_act", map[string]any{"action": "open_app", "app": blocked}); !errFlag || !strings.Contains(out, "blocked") {
+			t.Fatalf("expected sensitive Windows app %q blocked, got err=%v out=%s", blocked, errFlag, out)
+		}
+	}
+
+	// Non-allowed Windows app is blocked while allowed notepad.exe succeeds.
+	if out, errFlag := host.callTool("ui_inspect", map[string]any{"window_id": 2004}); !errFlag || !strings.Contains(out, "not permitted") {
+		t.Fatalf("expected calc.exe blocked by --allow-app, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_inspect", map[string]any{"window_id": 2001}); errFlag {
+		t.Fatalf("expected allowed notepad.exe inspect to succeed, got %s", out)
+	}
+}

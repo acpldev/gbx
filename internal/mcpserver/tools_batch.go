@@ -24,7 +24,7 @@ func (s *Server) registerBatchTool() {
 	// tools/list instantaneously without combinatorial state explosion.
 	var desc string
 	if s.cfg.ComputerUseOnly {
-		desc = `Execute an ordered pipeline of macOS desktop and Android/iOS mobile Computer Use steps in ONE call (up to 25 steps), halting automatically on failure unless continue_on_error=true.
+		desc = `Execute an ordered pipeline of macOS/Windows desktop and Android/iOS mobile Computer Use steps in ONE call (up to 25 steps), halting automatically on failure unless continue_on_error=true.
 Available step tools and their args_json fields:
 • ui_list_windows: {"app":"Safari","include_offscreen":false}
 • ui_inspect: {"scope":"window|menubar|dock","window_id":123,"app":"Safari","query":"Save","interactive_only":false,"max_depth":14}
@@ -32,8 +32,8 @@ Available step tools and their args_json fields:
 • ui_act: {"action":"press|set_value|move_window|resize_window|minimize_window|unminimize_window|close_window|open_app|quit_app|click|double_click|right_click|drag|scroll|type|hotkey|menu|focus|activate|wait","ref":"e1","window_id":123,"x":100,"y":200,"width":900,"height":700,"coord_space":"window|image|screen","text":"...","keys":["cmd","l"],"background":true,"activate":false,"restore_focus":true,"inspect_after":false,"screenshot_after":false}
 • mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
 • mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false}
-• mobile_screenshot: {"device_id":"...","platform":"android|ios","annotate":false,"grid":false,"grid_step":100,"save_temp":false,"find_colors":[{"name":"badge","hex":"#FF3B30"}],"max_dim":1280,"format":"png|jpeg"}
-• mobile_act: {"action":"tap|double_tap|long_press|swipe|touch_down|touch_move|touch_up|touch_cancel|touch_path|pinch|type|key|launch_app|terminate_app|open_url|wait","device_id":"...","ref":"e1","x":100,"y":200,"dx":5,"dy":-3,"pointer_id":0,"points":[{"x":100,"y":200,"duration_ms":200}],"hold_end_ms":120,"wait_for":"stable|change","coord_space":"device|image|percent","direction":"up|down|left|right","text":"...","key":"home|back|enter","app":"...","url":"...","inspect_after":false,"screenshot_after":false,"screenshot_grid":false,"screenshot_format":"jpeg"}`
+• mobile_screenshot: {"device_id":"...","platform":"android|ios","annotate":false,"detect_visual":false,"min_round":0.7,"grid":false,"grid_step":100,"save_temp":false,"find_colors":[{"name":"badge","hex":"#FF3B30"}],"max_dim":1280,"format":"png|jpeg"}
+• mobile_act: {"action":"tap|double_tap|long_press|swipe|touch_down|touch_move|touch_up|touch_cancel|touch_path|pinch|type|key|launch_app|terminate_app|open_url|wait","device_id":"...","ref":"e1|v1","selector":"text=Submit","until_selector":"text=Settings","x":100,"y":200,"dx":5,"dy":-3,"pointer_id":0,"points":[{"x":100,"y":200,"duration_ms":200}],"hold_end_ms":120,"wait_for":"stable|change","coord_space":"device|image|percent","direction":"up|down|left|right","text":"...","key":"home|back|enter","app":"...","url":"...","inspect_after":false,"screenshot_after":false,"screenshot_grid":false,"screenshot_format":"jpeg"}`
 	} else {
 		desc = `Execute an ordered pipeline of GBX coding operations in ONE call (up to 25 steps), halting automatically on failure or non-zero command exit unless continue_on_error=true.
 Available step tools and their args_json fields (all tools accept optional "workspace" and "worktree"):
@@ -60,8 +60,8 @@ Available step tools and their args_json fields (all tools accept optional "work
 • ui_act: {"action":"press|set_value|move_window|resize_window|minimize_window|unminimize_window|close_window|open_app|quit_app|click|double_click|right_click|drag|scroll|type|hotkey|menu|focus|activate|wait","ref":"e1","window_id":123,"x":100,"y":200,"width":900,"height":700,"coord_space":"window|image|screen","text":"...","keys":["cmd","l"],"background":true,"activate":false,"restore_focus":true,"inspect_after":false,"screenshot_after":false}
 • mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
 • mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false}
-• mobile_screenshot: {"device_id":"...","platform":"android|ios","annotate":false,"grid":false,"grid_step":100,"save_temp":false,"find_colors":[{"name":"badge","hex":"#FF3B30"}],"max_dim":1280,"format":"png|jpeg"}
-• mobile_act: {"action":"tap|double_tap|long_press|swipe|touch_down|touch_move|touch_up|touch_cancel|touch_path|pinch|type|key|launch_app|terminate_app|open_url|wait","device_id":"...","ref":"e1","x":100,"y":200,"dx":5,"dy":-3,"pointer_id":0,"points":[{"x":100,"y":200,"duration_ms":200}],"hold_end_ms":120,"wait_for":"stable|change","coord_space":"device|image|percent","direction":"up|down|left|right","text":"...","key":"home|back|enter","app":"...","url":"...","inspect_after":false,"screenshot_after":false,"screenshot_grid":false,"screenshot_format":"jpeg"}`
+• mobile_screenshot: {"device_id":"...","platform":"android|ios","annotate":false,"detect_visual":false,"min_round":0.7,"grid":false,"grid_step":100,"save_temp":false,"find_colors":[{"name":"badge","hex":"#FF3B30"}],"max_dim":1280,"format":"png|jpeg"}
+• mobile_act: {"action":"tap|double_tap|long_press|swipe|touch_down|touch_move|touch_up|touch_cancel|touch_path|pinch|type|key|launch_app|terminate_app|open_url|wait","device_id":"...","ref":"e1|v1","selector":"text=Submit","until_selector":"text=Settings","x":100,"y":200,"dx":5,"dy":-3,"pointer_id":0,"points":[{"x":100,"y":200,"duration_ms":200}],"hold_end_ms":120,"wait_for":"stable|change","coord_space":"device|image|percent","direction":"up|down|left|right","text":"...","key":"home|back|enter","app":"...","url":"...","inspect_after":false,"screenshot_after":false,"screenshot_grid":false,"screenshot_format":"jpeg"}`
 		}
 	}
 
@@ -110,14 +110,14 @@ Available step tools and their args_json fields (all tools accept optional "work
 
 	var readDesc string
 	if s.cfg.ComputerUseOnly {
-		readDesc = `Run several read-only macOS desktop or Android/iOS mobile inspection steps in ONE call (up to 25) without modifying anything. Only read-only UI/mobile tools are accepted; use run_batch for ui_act or mobile_act actions.
+		readDesc = `Run several read-only macOS/Windows desktop or Android/iOS mobile inspection steps in ONE call (up to 25) without modifying anything. Only read-only UI/mobile tools are accepted; use run_batch for ui_act or mobile_act actions.
 Step tools and their args_json fields:
 • ui_list_windows: {"app":"Safari","include_offscreen":false}
 • ui_inspect: {"scope":"window|menubar|dock","window_id":123,"app":"Safari","query":"Save","interactive_only":false}
 • ui_screenshot: {"window_id":123,"app":"Safari","annotate":false,"max_dim":1280,"format":"png"}
 • mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
 • mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false}
-• mobile_screenshot: {"device_id":"...","platform":"android|ios","annotate":false,"grid":false,"grid_step":100,"max_dim":1280,"format":"png|jpeg"}`
+• mobile_screenshot: {"device_id":"...","platform":"android|ios","annotate":false,"detect_visual":false,"grid":false,"grid_step":100,"max_dim":1280,"format":"png|jpeg"}`
 	} else {
 		readDesc = `Run several read-only inspection steps in ONE call (up to 25) without modifying anything. Only read-only tools are accepted; use run_batch for edits, commits, worktree changes, or commands.
 Step tools and their args_json fields (all accept optional "workspace" and "worktree"):

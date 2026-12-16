@@ -84,7 +84,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Test portable filesystem, protocol and provider contracts
-        run: go test -race ./internal/fsutil ./internal/provider ./internal/protocol ./internal/modelrouting ./internal/modelsdev ./internal/proxymanager ./internal/codex ./internal/webui
+        run: go test -race ./internal/fsutil ./internal/provider ./internal/protocol ./internal/modelrouting ./internal/modelsdev ./internal/proxymanager ./internal/codex ./internal/skills ./internal/webui
       - name: Build native CLI
         run: go build -o gbx-verify${{ runner.os == 'Windows' && '.exe' || '' }} .
       - name: Test standalone proxy process lifecycle
@@ -102,6 +102,9 @@ jobs:
       - name: Test MCP server and compile macOS Computer Use helper
         if: runner.os == 'macOS'
         run: go test -race ./internal/mcpserver
+      - name: Test MCP server and compile Windows Computer Use helper
+        if: runner.os == 'Windows'
+        run: go test -race -v ./internal/mcpserver -run 'TestWindowsCUA|TestCUA|TestMobile|TestAndroidCLI'
       - uses: actions/setup-node@v7
         with:
           node-version: '24'

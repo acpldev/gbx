@@ -15,8 +15,8 @@ type CUABackend interface {
 	Close() error
 }
 
-// Sensitive macOS system authentication & credential prompts are always blocked
-// so computer-use automation cannot tamper with OS permission or password dialogs.
+// Sensitive macOS & Windows system authentication, UAC, and credential prompts are always
+// blocked so computer-use automation cannot tamper with OS permission or password dialogs.
 var blockedCUABundleIDs = map[string]bool{
 	"com.apple.securityagent":                    true,
 	"com.apple.localauthentication.uiagent":      true,
@@ -27,14 +27,29 @@ var blockedCUABundleIDs = map[string]bool{
 	"com.apple.loginwindow":                      true,
 	"com.apple.screensaver.engine":               true,
 	"com.apple.keychainaccess":                   true,
+	"consent.exe":                                true,
+	"credentialuibroker.exe":                     true,
+	"logonui.exe":                                true,
+	"lockapp.exe":                                true,
+	"sechealthui.exe":                            true,
+	"lsass.exe":                                  true,
+	"winlogon.exe":                               true,
 }
 
 var blockedCUAAppNames = map[string]bool{
-	"securityagent":     true,
-	"keychain access":   true,
-	"coreautha":         true,
-	"loginwindow":       true,
-	"authorizationhost": true,
+	"securityagent":      true,
+	"keychain access":    true,
+	"coreautha":          true,
+	"loginwindow":        true,
+	"authorizationhost":  true,
+	"consent":            true,
+	"consent.exe":        true,
+	"credentialuibroker": true,
+	"logonui":            true,
+	"lockapp":            true,
+	"sechealthui":        true,
+	"lsass":              true,
+	"winlogon":           true,
 }
 
 func cleanAllowedApps(in []string) []string {
@@ -105,7 +120,7 @@ type cuaWindowInfo struct {
 func (s *Server) registerCUATools() {
 	s.addTool(ToolDef{
 		Name:        "ui_list_windows",
-		Description: "List visible macOS desktop windows (with window_id, app, bundle_id, title, logical bounds, display_scale) and check Accessibility / Screen Recording permission status. Always start desktop automation here.",
+		Description: "List visible macOS / Windows desktop windows (with window_id, app, bundle_id, title, bounds, display_scale) and check Accessibility / UI Automation permission status. Always start desktop automation here.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"app": {
 				Type:        "string",
@@ -121,11 +136,11 @@ func (s *Server) registerCUATools() {
 
 	s.addTool(ToolDef{
 		Name:        "ui_inspect",
-		Description: "Inspect a macOS window's pruned Accessibility semantic UI tree (or scope='menubar' / scope='dock' for system status items and Dock icons) and assign short handles (e1, e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields.",
+		Description: "Inspect a macOS / Windows window's pruned Accessibility / UI Automation semantic tree (or scope='menubar' / scope='dock' for menu bar / system tray and Dock / Taskbar items) and assign short handles (e1, e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"scope": {
 				Type:        "string",
-				Description: "Inspection target: 'window' (default), 'menubar' (macOS status bar extras), or 'dock' (macOS Dock icons).",
+				Description: "Inspection target: 'window' (default), 'menubar' (macOS status bar extras / Windows system tray), or 'dock' (macOS Dock / Windows Taskbar).",
 				Enum:        []string{"window", "menubar", "dock"},
 			},
 			"window_id": {
@@ -166,7 +181,7 @@ func (s *Server) registerCUATools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_screenshot",
-		Description: "Silently capture a fast background macOS window screenshot via ScreenCaptureKit (with screencapture fallback) without stealing focus, returning an image content block plus exact logical bounds and scale_x/scale_y (supports coord_space='image' in ui_act). Set annotate=true to overlay Set-of-Marks numbered bounding boxes (e1, e2, ...) directly onto the image with live clickable handles.",
+		Description: "Silently capture a fast background macOS (ScreenCaptureKit) or Windows (PrintWindow) window screenshot without stealing focus, returning an image content block plus exact bounds and scale_x/scale_y (supports coord_space='image' in ui_act). Set annotate=true to overlay Set-of-Marks numbered bounding boxes (e1, e2, ...) directly onto the image with live clickable handles.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"window_id": {
 				Type:        "integer",

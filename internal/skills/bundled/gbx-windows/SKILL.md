@@ -1,75 +1,42 @@
 ---
 name: gbx-windows
-description: Automate Windows desktop applications, windows, and system workflows using PowerShell, .NET Windows UI Automation (System.Windows.Automation), winget, and optional pywinauto/FlaUI without requiring macOS-specific tools.
+description: Automate Windows desktop applications, windows, and system workflows in the background using GBX's native Windows UI Automation Computer Use backend (ui_list_windows, ui_inspect, ui_screenshot, ui_act) alongside native PowerShell and winget CLIs.
 ---
 
-# GBX Windows Desktop Automation
+# GBX Windows Background-First Desktop Automation
 
-Drive Windows desktop applications cleanly via **PowerShell + Windows UI Automation (UIA)** first (structured control patterns that avoid stealing the mouse whenever possible), falling back to Win32 / visual capture only for custom-rendered canvases.
+Automate Windows desktop applications cleanly using **GBX's built-in Windows UI Automation (`ui_*`) backend** (zero-dependency persistent .NET UIA helper compiled once with Windows' built-in `csc.exe`, background-first by default) paired with PowerShell / `winget` for non-GUI system tasks.
 
 ## 1. Tool Routing Decision Tree
 
-### A. Process, Window & Package Lifecycle (PowerShell)
+### A. App UI Inspection & Background Interaction (Use Unified GBX `ui_*` MCP Tools)
+1. **Discover windows & apps**: Call `ui_list_windows()` first to get exact `window_id` (HWND), `app` (process name), `bundle_id` (`<app>.exe`), `title`, DPI `display_scale`, and screen bounds.
+2. **Inspect UI Automation tree**:
+   - Target window: `ui_inspect(app="<AppName>", window_id=<id>)` (traverses Windows `TreeWalker.ControlViewWalker`, redacts `IsPassword` fields, and issues short refs `e1..eN`).
+   - Taskbar / System Tray: `ui_inspect(scope="dock")` (Windows Taskbar `Shell_TrayWnd`) or `ui_inspect(scope="menubar")` (System Tray `TrayNotifyWnd`).
+3. **Act in the background (default)**:
+   - `ui_act` defaults to `background: true, activate: false`:
+     - `press` / `click` invoke Windows UIA `InvokePattern` → `TogglePattern` → `SelectionItemPattern` → `ExpandCollapsePattern` (and `AutomationElement.FromPoint` hit-testing for coordinates) without stealing focus or moving the physical mouse, falling back to client-targeted `PostMessage`.
+     - `set_value` / `type` use UIA `ValuePattern.SetValue` (full UTF-8/CJK without touching the clipboard) or window-targeted `WM_CHAR`.
+     - `menu` traverses UIA `MenuItem` hierarchies cleanly in the background.
+     - `scroll` uses UIA `ScrollPattern` or window-targeted `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`.
+     - `move_window`, `resize_window`, `minimize_window`, `unminimize_window` (`SW_SHOWNOACTIVATE`), and `close_window` (`WindowPattern.Close` / `WM_CLOSE`) stay in the background.
+4. **Silent background screenshots**: Call `ui_screenshot(window_id=<id>, annotate=true)` — captures via `PrintWindow(PW_RENDERFULLCONTENT)` even when the window is occluded behind other windows, with Set-of-Marks numbered `e1..eN` overlays and exact `scale_x`/`scale_y` for `coord_space="image"`.
+
+### B. Foreground Fallback Etiquette
+- Pass `activate: true` / `background: false` or use `drag` only when a custom DirectX/OpenGL canvas ignores background UIA and `PostMessage`.
+- Keep `restore_focus: true` and `restore_cursor: true` (both default true) so GBX automatically restores the user's previous foreground window and mouse cursor afterward.
+- When `--background-only` (`GBX_CUA_BACKGROUND_ONLY=1`) is active, foreground activation, `drag`/`move`, clipboard `paste`, and multi-key foreground hotkeys are strictly blocked.
+
+### C. System, Process & Package Tasks (Native PowerShell / `winget`)
+Use PowerShell (`-NoProfile`) directly for non-GUI operations:
 ```powershell
-# List visible top-level windows with PID and process name
-Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } |
-  Select-Object Id, ProcessName, MainWindowTitle | Format-Table -AutoSize
-
-# Launch app / URL / file without blocking
-Start-Process "notepad.exe" -ArgumentList "C:\path\to\notes.txt"
-Start-Process "https://example.com"
-
-# Package and system queries
+# Inspect processes, services, or packages
+Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object Id, ProcessName, MainWindowTitle
 winget list --name "Chrome"
 ```
-
-### B. Inspect & Operate Native Controls via Windows UI Automation (No Mouse Hijack)
-Use built-in `.NET` `UIAutomationClient` directly from PowerShell (no third-party install required on Windows PowerShell 5.1; on PowerShell 7+, use `powershell.exe -NoProfile -Command ...` or `pywinauto`/`FlaUI`):
-```powershell
-# Dump interactive controls of a window matching a title substring
-powershell.exe -NoProfile -Command '
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$root = [System.Windows.Automation.AutomationElement]::RootElement
-$win = $root.FindAll("Children", [System.Windows.Automation.Condition]::TrueCondition) |
-  Where-Object { $_.Current.Name -like "*Notepad*" } | Select-Object -First 1
-if (-not $win) { throw "Window not found" }
-$cond = New-Object System.Windows.Automation.PropertyCondition(
-  [System.Windows.Automation.AutomationElement]::IsControlElementProperty, $true)
-$win.FindAll("Descendants", $cond) | Select-Object -First 60 | ForEach-Object {
-  $c = $_.Current
-  [PSCustomObject]@{
-    Name=$c.Name; Type=$c.ControlType.ProgrammaticName; Id=$c.AutomationId;
-    Rect="$($c.BoundingRectangle.X),$($c.BoundingRectangle.Y),$($c.BoundingRectangle.Width),$($c.BoundingRectangle.Height)"
-  }
-} | ConvertTo-Json -Depth 3
-'
-```
-- **Background pattern invocation (preferred over mouse clicks)**:
-  - Buttons / menu items: `InvokePattern` (`$el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()`).
-  - Text boxes: `ValuePattern` (`SetValue("...")` — sets UTF-8/CJK text cleanly without touching the clipboard!).
-  - Checkboxes / toggles: `TogglePattern` (`Toggle()`).
-  - List / tab items: `SelectionItemPattern` (`Select()`).
-  - Window minimize / maximize / close: `WindowPattern` (`SetWindowVisualState(...)`, `Close()`).
-
-### C. Rich Python Automation & Visual Fallback
-- For complex multi-step Win32 / WPF / WinUI / Qt flows, check if `pywinauto` (`backend="uia"`) is installed:
-  ```powershell
-  python -c "import pywinauto; print(pywinauto.__version__)"
-  ```
-- For visual verification screenshots (saves a clean PNG via `.NET System.Drawing`):
-  ```powershell
-  powershell.exe -NoProfile -Command '
-  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-  $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-  $bmp.Save("$env:TEMP\win-screen.png", [System.Drawing.Imaging.ImageFormat]::Png)
-  '
-  ```
-- For browser tabs or Electron apps with remote debugging enabled, switch to the **`gbx-chrome`** skill (CDP / Playwright) instead of UIA or pixel clicks.
+- For browser tabs or Electron apps with DevTools enabled, prefer the **`gbx-chrome`** skill (CDP / Playwright) over GUI automation.
 
 ## 2. Guardrails
-- Never attempt to bypass UAC prompts (`consent.exe`), Windows Security / Credential Manager dialogs, BitLocker, or password inputs.
-- Prefer `ValuePattern.SetValue` over `Set-Clipboard` + `Ctrl+V` so the user's clipboard is preserved.
-- Always pass `-NoProfile` when spawning `powershell.exe` / `pwsh` for deterministic, fast execution.
+- Sensitive Windows authentication/security prompts (`consent.exe` UAC, `CredentialUIBroker.exe`, `LogonUI.exe`, `LockApp.exe`, `SecHealthUI.exe`, `lsass.exe`, `winlogon.exe`) are permanently blocked in both GBX and the helper.
+- Never attempt to bypass UAC, Windows Hello, BitLocker, or password prompts; pause and ask the user.

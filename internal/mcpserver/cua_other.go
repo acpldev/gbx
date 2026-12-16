@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !windows
 
 package mcpserver
 
@@ -15,7 +15,7 @@ func newDefaultCUABackend() CUABackend {
 }
 
 func (unsupportedCUABackend) Call(context.Context, string, map[string]any) (json.RawMessage, error) {
-	return nil, errors.New("desktop computer use (--enable-computer-use) is currently supported on macOS only")
+	return nil, errors.New("desktop computer use (--enable-computer-use) is currently supported on macOS and Windows")
 }
 
 func (unsupportedCUABackend) Close() error {
