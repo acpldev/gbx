@@ -46,6 +46,7 @@ type MobileListRequest struct {
 
 type MobileCapabilities struct {
 	ADBPath               string `json:"adb_path,omitempty"`
+	AndroidCLIPath        string `json:"android_cli_path,omitempty"`
 	AndroidTouchAgent     bool   `json:"android_touch_agent,omitempty"`
 	EmulatorPath          string `json:"emulator_path,omitempty"`
 	SimctlAvailable       bool   `json:"simctl_available"`
@@ -59,12 +60,12 @@ type MobileCapabilities struct {
 type MobileDevice struct {
 	DeviceID  string `json:"device_id"`
 	Platform  string `json:"platform"` // "android" | "ios"
-	Kind      string `json:"kind"`     // "physical" | "emulator" | "simulator" | "avd"
+	Kind      string `json:"kind"`     // "physical" | "emulator" | "apksim" | "simulator" | "avd"
 	Name      string `json:"name"`
 	Model     string `json:"model,omitempty"`
 	OSVersion string `json:"os_version,omitempty"`
 	State     string `json:"state"`   // "connected" | "booted" | "offline" | "shutdown" | "unauthorized"
-	Backend   string `json:"backend"` // "adb" | "simctl+devicehub" | "simctl+simulator" | "simctl+idb" | "wda" | "devicectl" | "devicectl+mirroring"
+	Backend   string `json:"backend"` // "adb" | "adb+apksim" | "android-cli" | "simctl+devicehub" | "simctl+simulator" | "simctl+idb" | "wda" | "devicectl" | "devicectl+mirroring"
 }
 
 type MobileListResult struct {
@@ -129,6 +130,8 @@ type MobileScreenshotRequest struct {
 	Format          string             `json:"format,omitempty"` // "png" | "jpeg"
 	Region          *MobileRegion      `json:"region,omitempty"`
 	Annotate        bool               `json:"annotate,omitempty"`
+	DetectVisual    bool               `json:"detect_visual,omitempty"`
+	MinRound        float64            `json:"min_round,omitempty"`
 	InteractiveOnly *bool              `json:"interactive_only,omitempty"`
 	Query           string             `json:"query,omitempty"`
 	Grid            bool               `json:"grid,omitempty"`
@@ -160,6 +163,7 @@ type MobileScreenshotResult struct {
 	GridStep       int                      `json:"grid_step,omitempty"`
 	ActiveTouches  []MobileActiveTouch      `json:"active_touches,omitempty"`
 	ColorMatches   []MobileColorMatch       `json:"color_matches,omitempty"`
+	VisualElements []MobileVisualElement    `json:"visual_elements,omitempty"`
 	SavedPath      string                   `json:"saved_path,omitempty"`
 	Annotated      bool                     `json:"annotated,omitempty"`
 	Snapshot       int                      `json:"snapshot,omitempty"`
@@ -180,7 +184,10 @@ type MobileActRequest struct {
 	DeviceID         string            `json:"device_id,omitempty"`
 	Platform         string            `json:"platform,omitempty"`
 	Ref              string            `json:"ref,omitempty"`
-	CoordSpace       string            `json:"coord_space,omitempty"` // "device" | "image" | "percent"
+	Selector         string            `json:"selector,omitempty"`       // Android CLI selector e.g. "text=Submit" or "id=btn,clickable=true"
+	UntilSelector    string            `json:"until_selector,omitempty"` // Android CLI scroll-until target selector for action="swipe"
+	Match            string            `json:"match,omitempty"`          // "single" (default) | "first" for Android CLI selectors
+	CoordSpace       string            `json:"coord_space,omitempty"`    // "device" | "image" | "percent"
 	X                *float64          `json:"x,omitempty"`
 	Y                *float64          `json:"y,omitempty"`
 	DX               *float64          `json:"dx,omitempty"`
@@ -294,22 +301,26 @@ type defaultMobileBackend struct {
 	httpClient          *http.Client
 	androidAgentFactory func(ctx context.Context, adbPath, serial string) (androidTouchClient, error)
 
-	mu                 sync.Mutex
-	snapshotSeq        int
-	snapshots          map[string]map[int]map[string]mobileRefEntry // deviceID -> snapID -> ref -> entry
-	latestRefs         map[string]map[string]mobileRefEntry         // deviceID -> ref -> entry
-	lastShots          map[string]mobileShotMeta                    // deviceID -> last screenshot meta
-	deviceSizes        map[string][2]int                            // deviceID -> [w, h]
-	wdaSessionID       map[string]string                            // baseURL -> cached WDA session ID
-	androidAgents      map[string]androidTouchClient                // serial -> live GbxTouchAgent
-	androidAgentFailed map[string]time.Time                         // serial -> last startup failure time
-	activeTouches      map[string]map[int][2]float64                // serial -> pointerID -> [x, y] in device px
-	rawScreencapBad    map[string]bool                              // serial -> raw screencap unsupported
-	gzipScreencapBad   map[string]bool                              // serial -> raw+gzip screencap unsupported
-	simHostOnce        sync.Once
-	simHostApp         string
-	cachedListAt       time.Time
-	cachedList         MobileListResult
+	mu                   sync.Mutex
+	snapshotSeq          int
+	snapshots            map[string]map[int]map[string]mobileRefEntry // deviceID -> snapID -> ref -> entry
+	latestRefs           map[string]map[string]mobileRefEntry         // deviceID -> ref -> entry
+	lastShots            map[string]mobileShotMeta                    // deviceID -> last screenshot meta
+	deviceSizes          map[string][2]int                            // deviceID -> [w, h]
+	wdaSessionID         map[string]string                            // baseURL -> cached WDA session ID
+	androidAgents        map[string]androidTouchClient                // serial -> live GbxTouchAgent
+	androidAgentFailed   map[string]time.Time                         // serial -> last startup failure time
+	activeTouches        map[string]map[int][2]float64                // serial -> pointerID -> [x, y] in device px
+	rawScreencapBad      map[string]bool                              // serial -> raw screencap unsupported
+	gzipScreencapBad     map[string]bool                              // serial -> raw+gzip screencap unsupported
+	droidsimSerials      map[string]bool                              // serial -> getprop ro.droidsim == 1
+	androidCLISDKChecked bool
+	androidCLISDKFor     string
+	androidCLISDK        string
+	simHostOnce          sync.Once
+	simHostApp           string
+	cachedListAt         time.Time
+	cachedList           MobileListResult
 }
 
 func newDefaultMobileBackend(cua CUABackend, allowMacApp func(appName, bundleName, bundleID string) bool) *defaultMobileBackend {
@@ -339,6 +350,7 @@ func newDefaultMobileBackend(cua CUABackend, allowMacApp func(appName, bundleNam
 		activeTouches:      map[string]map[int][2]float64{},
 		rawScreencapBad:    map[string]bool{},
 		gzipScreencapBad:   map[string]bool{},
+		droidsimSerials:    map[string]bool{},
 	}
 }
 
@@ -741,9 +753,12 @@ func (b *defaultMobileBackend) ListDevices(ctx context.Context, req MobileListRe
 		return MobileListResult{}, wdaErr
 	}
 
-	adbPath := findADBPath()
+	androidCLIPath := findAndroidCLIPath()
+	preferredSDK := b.resolveAndroidCLISDK(ctx, androidCLIPath)
+	adbPath := findADBPathWithPreferredSDK(preferredSDK)
 	caps := MobileCapabilities{
 		ADBPath:           adbPath,
+		AndroidCLIPath:    androidCLIPath,
 		AndroidTouchAgent: adbPath != "" && len(androidTouchAgentJAR) > 0,
 		EmulatorPath:      findAndroidEmulatorPath(),
 		IDBAvailable:      findIDBPath() != "",
@@ -807,6 +822,12 @@ func (b *defaultMobileBackend) listAndroidDevices(ctx context.Context, adbPath, 
 	var devs []MobileDevice
 	if err == nil {
 		devs = parseADBDevicesOutput(string(out), includeOffline)
+		for i := range devs {
+			if devs[i].State == "connected" && b.isDroidsimDevice(ctx, adbPath, devs[i].DeviceID) {
+				devs[i].Kind = "apksim"
+				devs[i].Backend = "adb+apksim"
+			}
+		}
 	}
 	if includeOffline && emuPath != "" {
 		emuCtx, emuCancel := context.WithTimeout(ctx, 4*time.Second)
@@ -1166,6 +1187,11 @@ func (b *defaultMobileBackend) inspectWithOptions(ctx context.Context, req Mobil
 
 	switch dev.Platform {
 	case "android":
+		if caps.AndroidCLIPath != "" && dev.Kind != "apksim" && !b.isDroidsimDevice(ctx, caps.ADBPath, dev.DeviceID) {
+			if cliRes, cliErr := b.inspectAndroidWithCLI(ctx, dev, caps.AndroidCLIPath, caps.ADBPath, query, req.InteractiveOnly, maxNodes, recordSnapshot); cliErr == nil {
+				return cliRes, nil
+			}
+		}
 		return b.inspectAndroid(ctx, dev, caps.ADBPath, query, req.InteractiveOnly, maxNodes, recordSnapshot)
 	case "ios":
 		return b.inspectIOS(ctx, dev, caps, query, req.InteractiveOnly, maxNodes, recordSnapshot)
@@ -1210,14 +1236,16 @@ func (b *defaultMobileBackend) inspectAndroid(ctx context.Context, dev MobileDev
 	}
 	hint := ""
 	if query == "" && isSparseCanvasNodes(nodes) {
-		hint = "Sparse Accessibility tree (likely an OpenGL/Unity game canvas or WebView). Prefer mobile_screenshot(grid=true, format='jpeg') and stateful mobile_act actions (touch_down, touch_move with dx/dy, touch_up, touch_path) for precise visual control."
+		hint = "Sparse Accessibility tree (likely an OpenGL/Unity game canvas or WebView). Prefer mobile_screenshot(detect_visual=true) to auto-label clickable visual refs (v1, v2...) or mobile_screenshot(grid=true, format='jpeg') with stateful mobile_act actions (touch_down, touch_move with dx/dy, touch_up, touch_path) for precise visual control."
 	}
 	currentApp := ""
-	focusCtx, focusCancel := context.WithTimeout(ctx, 2*time.Second)
-	if focusOut, _, ferr := b.runner.Run(focusCtx, nil, adbPath, "-s", dev.DeviceID, "shell", "dumpsys window displays 2>/dev/null | grep -m 2 -E 'mCurrentFocus|mFocusedApp' || true"); ferr == nil {
-		currentApp = parseAndroidCurrentApp(string(focusOut))
+	if dev.Kind != "apksim" && !b.isDroidsimDevice(ctx, adbPath, dev.DeviceID) {
+		focusCtx, focusCancel := context.WithTimeout(ctx, 2*time.Second)
+		if focusOut, _, ferr := b.runner.Run(focusCtx, nil, adbPath, "-s", dev.DeviceID, "shell", "dumpsys window displays 2>/dev/null | grep -m 2 -E 'mCurrentFocus|mFocusedApp' || true"); ferr == nil {
+			currentApp = parseAndroidCurrentApp(string(focusOut))
+		}
+		focusCancel()
 	}
-	focusCancel()
 	return MobileInspectResult{
 		Snapshot:     snapID,
 		DeviceID:     dev.DeviceID,
@@ -1459,7 +1487,15 @@ func (b *defaultMobileBackend) getAndroidScreenSize(ctx context.Context, adbPath
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	out, _, err := b.runner.Run(cmdCtx, nil, adbPath, "-s", serial, "shell", "wm size; dumpsys input 2>/dev/null | grep -m 1 -E 'SurfaceOrientation|mCurrentRotation' || true")
+	var (
+		out []byte
+		err error
+	)
+	if b.isDroidsimDevice(ctx, adbPath, serial) {
+		out, _, err = b.runner.Run(cmdCtx, nil, adbPath, "-s", serial, "shell", "wm", "size")
+	} else {
+		out, _, err = b.runner.Run(cmdCtx, nil, adbPath, "-s", serial, "shell", "wm size; dumpsys input 2>/dev/null | grep -m 1 -E 'SurfaceOrientation|mCurrentRotation' || true")
+	}
 	if err != nil {
 		return 0, 0
 	}
@@ -2106,13 +2142,35 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 
 	var rawPNG []byte
 	var decodedImg image.Image
+	var preVisualElems []MobileVisualElement
+	var cleanSaveImg image.Image
 	backendName := dev.Backend
 
 	switch dev.Platform {
 	case "android":
-		decodedImg, rawPNG, backendName, err = b.captureAndroidFrame(ctx, caps.ADBPath, dev.DeviceID)
-		if err != nil {
-			return MobileScreenshotResult{}, err
+		usedCLICV := false
+		if req.DetectVisual && caps.AndroidCLIPath != "" && req.Region == nil && dev.Kind != "apksim" && !b.isDroidsimDevice(ctx, caps.ADBPath, dev.DeviceID) {
+			if req.SaveTemp {
+				if cImg, cRaw, _, cerr := b.captureAndroidFrame(ctx, caps.ADBPath, dev.DeviceID); cerr == nil {
+					if cImg != nil {
+						cleanSaveImg = cImg
+					} else if dec, _, derr := image.Decode(bytes.NewReader(cRaw)); derr == nil {
+						cleanSaveImg = dec
+					}
+				}
+			}
+			if cvImg, cvElems, cvErr := b.captureAndroidCLIVisualAnnotated(ctx, dev, caps.AndroidCLIPath, req.MinRound); cvErr == nil {
+				decodedImg = cvImg
+				preVisualElems = cvElems
+				backendName = "android-cli+cv"
+				usedCLICV = true
+			}
+		}
+		if !usedCLICV {
+			decodedImg, rawPNG, backendName, err = b.captureAndroidFrame(ctx, caps.ADBPath, dev.DeviceID)
+			if err != nil {
+				return MobileScreenshotResult{}, err
+			}
 		}
 
 	case "ios":
@@ -2237,13 +2295,17 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 		}
 	}
 
-	return b.finalizeScreenshotImage(dev, backendName, decodedImg, req, maxDim, format, overlaySnap, overlayNodes)
+	return b.finalizeScreenshotImage(dev, backendName, decodedImg, cleanSaveImg, req, maxDim, format, overlaySnap, overlayNodes, preVisualElems)
 }
 
-func (b *defaultMobileBackend) finalizeScreenshotImage(dev MobileDevice, backendName string, decodedImg image.Image, req MobileScreenshotRequest, maxDim int, format string, overlaySnap int, overlayNodes []MobileNode) (MobileScreenshotResult, error) {
+func (b *defaultMobileBackend) finalizeScreenshotImage(dev MobileDevice, backendName string, decodedImg image.Image, cleanSaveImg image.Image, req MobileScreenshotRequest, maxDim int, format string, overlaySnap int, overlayNodes []MobileNode, preVisualElems []MobileVisualElement) (MobileScreenshotResult, error) {
 	savedPath := ""
 	if req.SaveTemp {
-		if p, serr := saveMobileFrameTemp(dev.DeviceID, decodedImg); serr == nil {
+		saveSrc := decodedImg
+		if cleanSaveImg != nil {
+			saveSrc = cleanSaveImg
+		}
+		if p, serr := saveMobileFrameTemp(dev.DeviceID, saveSrc); serr == nil {
 			savedPath = p
 		}
 	}
@@ -2255,22 +2317,25 @@ func (b *defaultMobileBackend) finalizeScreenshotImage(dev MobileDevice, backend
 	touches := b.snapshotActiveTouches(dev.DeviceID, nil)
 
 	res, meta, err := processMobileScreenshotImage(decodedImg, mobileScreenshotOpts{
-		DeviceID:      dev.DeviceID,
-		Platform:      dev.Platform,
-		Backend:       backendName,
-		MaxDim:        maxDim,
-		Format:        format,
-		Region:        req.Region,
-		Annotate:      req.Annotate,
-		SnapID:        overlaySnap,
-		Nodes:         overlayNodes,
-		Grid:          req.Grid,
-		GridStep:      req.GridStep,
-		Markers:       req.Markers,
-		Lines:         req.Lines,
-		FindColors:    req.FindColors,
-		ActiveTouches: touches,
-		ShowTouches:   showTouches,
+		DeviceID:       dev.DeviceID,
+		Platform:       dev.Platform,
+		Backend:        backendName,
+		MaxDim:         maxDim,
+		Format:         format,
+		Region:         req.Region,
+		Annotate:       req.Annotate,
+		DetectVisual:   req.DetectVisual,
+		MinRound:       req.MinRound,
+		PreVisualElems: preVisualElems,
+		SnapID:         overlaySnap,
+		Nodes:          overlayNodes,
+		Grid:           req.Grid,
+		GridStep:       req.GridStep,
+		Markers:        req.Markers,
+		Lines:          req.Lines,
+		FindColors:     req.FindColors,
+		ActiveTouches:  touches,
+		ShowTouches:    showTouches,
 	})
 	if err != nil {
 		return MobileScreenshotResult{}, err
@@ -2278,6 +2343,9 @@ func (b *defaultMobileBackend) finalizeScreenshotImage(dev MobileDevice, backend
 	res.SavedPath = savedPath
 	b.rememberDeviceSize(dev.DeviceID, meta.DeviceWidth, meta.DeviceHeight)
 	b.rememberShot(dev.DeviceID, meta)
+	if len(res.VisualElements) > 0 {
+		b.mergeVisualRefs(dev.DeviceID, dev.Platform, res.VisualElements)
+	}
 	return res, nil
 }
 
@@ -2289,6 +2357,7 @@ func (b *defaultMobileBackend) captureAndroidFrame(ctx context.Context, adbPath,
 	if adbPath == "" {
 		return nil, nil, "", errors.New("adb binary not found")
 	}
+	isDroidsim := b.isDroidsimDevice(ctx, adbPath, serial)
 	if isFastRawScreencapSerial(serial) && !b.isRawScreencapBad(serial) {
 		rawCtx, rawCancel := context.WithTimeout(ctx, 8*time.Second)
 		rawOut, _, rawErr := b.runner.Run(rawCtx, nil, adbPath, "-s", serial, "exec-out", "screencap")
@@ -2300,7 +2369,7 @@ func (b *defaultMobileBackend) captureAndroidFrame(ctx context.Context, adbPath,
 		}
 		b.markRawScreencapBad(serial)
 	}
-	if !b.isGzipScreencapBad(serial) {
+	if !isDroidsim && !b.isGzipScreencapBad(serial) {
 		gzCtx, gzCancel := context.WithTimeout(ctx, 10*time.Second)
 		gzOut, _, gzErr := b.runner.Run(gzCtx, nil, adbPath, "-s", serial, "exec-out", "screencap | gzip -1")
 		gzCancel()
@@ -2458,22 +2527,25 @@ func (b *defaultMobileBackend) captureWDAPNG(ctx context.Context, wdaURL string)
 }
 
 type mobileScreenshotOpts struct {
-	DeviceID      string
-	Platform      string
-	Backend       string
-	MaxDim        int
-	Format        string
-	Region        *MobileRegion
-	Annotate      bool
-	SnapID        int
-	Nodes         []MobileNode
-	Grid          bool
-	GridStep      int
-	Markers       []MobileMarker
-	Lines         []MobileGuideLine
-	FindColors    []MobileColorQuery
-	ActiveTouches []MobileActiveTouch
-	ShowTouches   bool
+	DeviceID       string
+	Platform       string
+	Backend        string
+	MaxDim         int
+	Format         string
+	Region         *MobileRegion
+	Annotate       bool
+	DetectVisual   bool
+	MinRound       float64
+	PreVisualElems []MobileVisualElement
+	SnapID         int
+	Nodes          []MobileNode
+	Grid           bool
+	GridStep       int
+	Markers        []MobileMarker
+	Lines          []MobileGuideLine
+	FindColors     []MobileColorQuery
+	ActiveTouches  []MobileActiveTouch
+	ShowTouches    bool
 }
 
 func processMobileScreenshotBytes(raw []byte, deviceID, platform, backend string, maxDim int, format string, region *MobileRegion) (MobileScreenshotResult, mobileShotMeta, error) {
@@ -2570,6 +2642,24 @@ func processMobileScreenshotImage(img image.Image, opts mobileScreenshotOpts) (M
 		colorMatches = findColorBlobs(img, queries, meta)
 	}
 
+	// Resolve visual UI elements: use Android CLI's pre-annotated CV elements if supplied,
+	// otherwise run the pure-Go visual box detector on the clean full-res frame.
+	var visualElems []MobileVisualElement
+	drawGoVisualBoxes := false
+	if len(opts.PreVisualElems) > 0 {
+		visualElems = make([]MobileVisualElement, len(opts.PreVisualElems))
+		for i, el := range opts.PreVisualElems {
+			if meta.ScaleX > 0 && meta.ScaleY > 0 {
+				el.ImageX = math.Round(((el.X-float64(meta.CropX))/meta.ScaleX)*10) / 10
+				el.ImageY = math.Round(((el.Y-float64(meta.CropY))/meta.ScaleY)*10) / 10
+			}
+			visualElems[i] = el
+		}
+	} else if opts.DetectVisual {
+		visualElems = detectVisualBoxes(img, opts.Region, opts.MinRound, 40, meta)
+		drawGoVisualBoxes = len(visualElems) > 0
+	}
+
 	gridStep := 0
 	if opts.Grid {
 		gridStep = chooseGridStep(dstW, dstH, opts.GridStep)
@@ -2579,6 +2669,9 @@ func processMobileScreenshotImage(img image.Image, opts mobileScreenshotOpts) (M
 	var legend []MobileAnnotatedElement
 	if opts.Annotate && len(opts.Nodes) > 0 {
 		outImg, legend = drawMobileAnnotations(outImg, opts.Nodes, meta)
+	}
+	if drawGoVisualBoxes {
+		outImg = drawMobileVisualElements(outImg, visualElems, meta)
 	}
 
 	if len(opts.Lines) > 0 {
@@ -2613,23 +2706,24 @@ func processMobileScreenshotImage(img image.Image, opts mobileScreenshotOpts) (M
 	}
 
 	res := MobileScreenshotResult{
-		DeviceID:      opts.DeviceID,
-		Platform:      opts.Platform,
-		Backend:       opts.Backend,
-		DeviceWidth:   devW,
-		DeviceHeight:  devH,
-		Orientation:   mobileOrientation(devW, devH),
-		CropX:         cropX,
-		CropY:         cropY,
-		ImageWidth:    dstW,
-		ImageHeight:   dstH,
-		ScaleX:        scaleX,
-		ScaleY:        scaleY,
-		MimeType:      mimeType,
-		Bytes:         buf.Len(),
-		ActiveTouches: activeTouches,
-		ColorMatches:  colorMatches,
-		ImageBase64:   base64.StdEncoding.EncodeToString(buf.Bytes()),
+		DeviceID:       opts.DeviceID,
+		Platform:       opts.Platform,
+		Backend:        opts.Backend,
+		DeviceWidth:    devW,
+		DeviceHeight:   devH,
+		Orientation:    mobileOrientation(devW, devH),
+		CropX:          cropX,
+		CropY:          cropY,
+		ImageWidth:     dstW,
+		ImageHeight:    dstH,
+		ScaleX:         scaleX,
+		ScaleY:         scaleY,
+		MimeType:       mimeType,
+		Bytes:          buf.Len(),
+		ActiveTouches:  activeTouches,
+		ColorMatches:   colorMatches,
+		VisualElements: visualElems,
+		ImageBase64:    base64.StdEncoding.EncodeToString(buf.Bytes()),
 	}
 	if opts.Grid {
 		res.Grid = true
@@ -2824,7 +2918,7 @@ func (b *defaultMobileBackend) Act(ctx context.Context, req MobileActRequest) (M
 			if format != "jpeg" {
 				format = "png"
 			}
-			if shot, serr := b.finalizeScreenshotImage(dev, settledBackend, settledFrame, shotReq, maxDim, format, 0, nil); serr == nil {
+			if shot, serr := b.finalizeScreenshotImage(dev, settledBackend, settledFrame, nil, shotReq, maxDim, format, 0, nil, nil); serr == nil {
 				res.Screenshot = &shot
 			}
 		} else if shot, serr := b.Screenshot(ctx, shotReq); serr == nil {
@@ -3149,10 +3243,15 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		return strings.TrimSpace(string(out)), nil
 	}
 
+	isDroidsim := dev.Kind == "apksim" || b.isDroidsimDevice(ctx, adb, dev.DeviceID)
+
 	// runAgent executes a single line command on the persistent GbxTouchAgent when available.
 	// Returns (handled=true, err) if the agent ran the command or returned an authoritative
 	// permission/validation error; returns (handled=false, nil) to fall back to adb shell input.
 	runAgent := func(cmdLine string, timeout time.Duration) (bool, error) {
+		if isDroidsim {
+			return false, nil
+		}
 		agent, err := b.getAndroidTouchClient(ctx, adb, dev.DeviceID)
 		if err != nil || agent == nil {
 			return false, nil
@@ -3172,6 +3271,12 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		}
 		b.dropAndroidTouchClient(dev.DeviceID, agent)
 		return false, nil
+	}
+
+	if handled, err := b.actAndroidWithCLI(ctx, dev, caps, req, res, runAgent); err != nil {
+		return err
+	} else if handled {
+		return nil
 	}
 
 	pointerID := req.PointerID
@@ -3536,7 +3641,7 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		res.Detail["duration_ms"] = dur
 
 	case "type":
-		if strings.TrimSpace(req.Ref) != "" {
+		if strings.TrimSpace(req.Ref) != "" && strings.TrimSpace(req.Selector) == "" {
 			x, y, entry, err := b.resolveMobilePoint(ctx, dev, caps, req, nil, nil)
 			if err != nil {
 				return err

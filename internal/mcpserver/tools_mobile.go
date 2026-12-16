@@ -63,7 +63,7 @@ func (s *Server) registerMobileTools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "mobile_screenshot",
-		Description: "Silently capture a background screenshot from an Android (fast raw USB adb screencap / PNG fallback) or iOS (simctl / devicectl / WDA / iPhone Mirroring) device without stealing macOS focus. Returns an image content block plus exact device_width/device_height, orientation, and scale_x/scale_y for zero-drift coord_space='image' actions in mobile_act. Set annotate=true for Set-of-Marks UI badges, or grid=true (plus optional markers/lines and region zoom) for pixel-accurate targeting on games/WebViews/canvases. Held touch pointers are automatically marked as T0/T1.",
+		Description: "Silently capture a background screenshot from an Android (fast raw USB / Wi-Fi gzip / Android CLI CV) or iOS (simctl / devicectl / WDA / iPhone Mirroring) device without stealing macOS focus. Returns an image content block plus exact device_width/device_height, orientation, and scale_x/scale_y for zero-drift coord_space='image' actions in mobile_act. Set annotate=true for Accessibility Set-of-Marks badges (e1, e2...), detect_visual=true for computer-vision UI/object boxes with clickable refs (v1, v2... via Google Android CLI CV when installed or pure-Go CV fallback on Android/iOS), find_colors for color-blob centroids, or grid=true for coordinate grids. Held touch pointers are marked as T0/T1.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"device_id": {
 				Type:        "string",
@@ -76,7 +76,15 @@ func (s *Server) registerMobileTools() {
 			},
 			"annotate": {
 				Type:        "boolean",
-				Description: "Overlay color-coded Set-of-Marks bounding boxes and ref badges (e1, e2, ...) onto the mobile screenshot and return a compact element legend.",
+				Description: "Overlay color-coded Set-of-Marks bounding boxes and ref badges (e1, e2, ...) from Accessibility inspection onto the mobile screenshot and return a compact element legend.",
+			},
+			"detect_visual": {
+				Type:        "boolean",
+				Description: "Run computer-vision element detection (Google Android CLI `android screen capture --annotate` when installed, or built-in pure-Go edge/shape detector on iOS/Android) to detect UI icons/buttons/objects on sparse canvases (WebViews, Flutter, Unity, games) and register clickable refs (v1, v2...) usable directly in mobile_act(ref='v1').",
+			},
+			"min_round": {
+				Type:        "number",
+				Description: "Optional circularity filter (0..1, e.g. 0.7 for circular icons/targets) when detect_visual=true.",
 			},
 			"interactive_only": {
 				Type:        "boolean",
@@ -186,7 +194,7 @@ func (s *Server) registerMobileTools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "mobile_act",
-		Description: "Perform a mobile UI action on Android or iOS. On Android, a zero-install persistent on-device touch daemon provides <5ms injection with exact preserved downTime across stateful touch_down -> touch_move (absolute or relative dx/dy) -> screenshot_after -> touch_up/touch_cancel, 100Hz smooth multi-waypoint touch_path (with hold_start_ms/hold_end_ms), two-finger pinch, and universal Android 7-16 CJK/Emoji text paste without ADBKeyboard. action='wait' supports fixed sleep, UI query polling (wait_for_query), or visual frame-diff waiting (wait_for='stable'|'change') across all native/WebView/canvas apps.",
+		Description: "Perform a mobile UI action on Android or iOS. On Android, integrates Google's official Android CLI (semantic selector tap/type/swipe and scroll --until when installed) with GBX's zero-install persistent on-device touch daemon (<5ms stateful touch_down -> touch_move(dx/dy) -> screenshot_after -> touch_up/touch_cancel, 100Hz smooth touch_path with hold_start_ms/hold_end_ms, two-finger pinch, and universal Android 7-16 CJK/Emoji text paste without ADBKeyboard). Supports both Accessibility refs (e1..) and visual refs (v1..) from detect_visual=true. action='wait' supports fixed sleep, UI query polling (wait_for_query), or visual frame-diff waiting (wait_for='stable'|'change').",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
@@ -204,7 +212,20 @@ func (s *Server) registerMobileTools() {
 			},
 			"ref": {
 				Type:        "string",
-				Description: "Element handle from mobile_inspect (e.g. 'e3') for tap, double_tap, long_press, touch_down, or type.",
+				Description: "Element handle from mobile_inspect (e.g. 'e3') or mobile_screenshot(detect_visual=true) (e.g. 'v2') for tap, double_tap, long_press, touch_down, or type.",
+			},
+			"selector": {
+				Type:        "string",
+				Description: "Android CLI semantic UI selector for tap, type, or swipe (e.g. 'text=Submit', 'id=email_input,clickable=true', 'text=/^Save$/i'). Requires Google Android CLI.",
+			},
+			"until_selector": {
+				Type:        "string",
+				Description: "Android CLI target selector for action='swipe': scrolls the container (selector or first scrollable=true) until a matching element appears (e.g. 'text=Settings').",
+			},
+			"match": {
+				Type:        "string",
+				Description: "Match policy for Android CLI selector: 'single' (default, fails if ambiguous) or 'first'.",
+				Enum:        []string{"single", "first"},
 			},
 			"coord_space": {
 				Type:        "string",

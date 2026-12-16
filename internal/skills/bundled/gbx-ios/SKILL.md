@@ -59,12 +59,9 @@ xcrun devicectl device capture screenshot --device <udid> --output /tmp/ios-devi
 
 ### D. Sparse Canvas / Metal / Unity / SwiftUI Graphics Detection
 When `mobile_inspect` returns few or no actionable nodes:
-1. Capture a lossless unannotated full-res frame via `mobile_screenshot(platform="ios", device_id=<udid>, save_temp=true, grid=true)` (or `find_colors=[...]` for distinct colored badges/controls).
-2. Run the bundled zero-dependency visual box detector on `saved_path`:
-   ```bash
-   python3 scripts/detect_ui_boxes.py <saved_path> --annotate /tmp/ios-boxes.png
-   ```
-   Pass `--min-round 0.7` to filter circular icons or targets, then pass the detected coordinates to `mobile_act(..., coord_space="device")`.
+1. Call **`mobile_screenshot(platform="ios", device_id=<udid>, detect_visual=true)`** (optional `min_round=0.7` for circular icons/targets): GBX runs its built-in pure-Go visual box detector and registers clickable visual refs **`v1, v2, ...`** (coexisting with `e1..eN`), so you can immediately call **`mobile_act(platform="ios", action="tap", ref="v1")`**!
+2. For known RGB colors (badges, dots, sliders), use `mobile_screenshot(find_colors=[{"name":"target","hex":"#FF3B30"}])`.
+3. For custom local CV pipelines, capture an unannotated full-res lossless PNG via `mobile_screenshot(save_temp=true, grid=true)` and optionally run `python3 scripts/detect_ui_boxes.py <saved_path> --annotate /tmp/ios-boxes.png`.
 
 ## 3. Guardrails
 - Never enter Apple ID passwords, passcodes, or payment confirmations automatically; pause and ask the user.

@@ -1346,3 +1346,277 @@ func TestMobileUniversalVisionGzipWaitAndAgentCJKType(t *testing.T) {
 		}
 	}
 }
+
+func makeButtonAndCircleFrame(w, h int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	bg := color.RGBA{R: 28, G: 36, B: 48, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, bg)
+		}
+	}
+	// Wide rectangular button centered at (150, 85).
+	for y := 60; y <= 110; y++ {
+		for x := 80; x <= 220; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 235, G: 235, B: 235, A: 255})
+		}
+	}
+	// Circular icon/target centered at (450, 200), radius 24.
+	for y := 170; y <= 230; y++ {
+		for x := 420; x <= 480; x++ {
+			dx, dy := x-450, y-200
+			if dx*dx+dy*dy <= 24*24 {
+				img.SetRGBA(x, y, color.RGBA{R: 255, G: 82, B: 64, A: 255})
+			}
+		}
+	}
+	return img
+}
+
+func TestAndroidCLIFirstCoreVisualRefsAndApksim(t *testing.T) {
+	dev := MobileDevice{DeviceID: "R58M999", Platform: "android", Kind: "physical", Name: "Pixel", State: "connected", Backend: "adb"}
+	capsWithCLI := MobileCapabilities{ADBPath: "/fake/adb", AndroidCLIPath: "/fake/android", AndroidTouchAgent: true}
+	fakeAgent := &fakeAndroidTouchAgent{w: 640, h: 320, rot: 1}
+	samplePNG := makeTestPNGBytes(t, 640, 320)
+
+	var calls []string
+	layoutIdleFailedOnce := false
+	layoutHardFail := false
+	strictResolve := false
+
+	runner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, name string, args ...string) ([]byte, []byte, error) {
+			joined := name + " " + strings.Join(args, " ")
+			calls = append(calls, joined)
+			switch {
+			case name == "/fake/android" && len(args) >= 2 && args[0] == "info" && args[1] == "sdk":
+				return []byte("/opt/android-sdk\n"), nil, nil
+			case name == "/fake/android" && len(args) >= 1 && args[0] == "layout":
+				if layoutHardFail {
+					return nil, []byte("layout service unavailable"), errors.New("exit 1")
+				}
+				if !layoutIdleFailedOnce && !strings.Contains(joined, "--no-idle") {
+					layoutIdleFailedOnce = true
+					return nil, []byte("timed out waiting for idle"), errors.New("exit 1")
+				}
+				return []byte(`{
+					"windows": [{
+						"package": "com.example.shop",
+						"nodes": [
+							{"class": "android.widget.Button", "text": "Submit", "resource-id": "com.example.shop:id/btn_submit", "interactions": ["CLICKABLE"], "bounds": "[100,200][300,260]"},
+							{"class": "android.widget.EditText", "text": "SuperSecret123", "resource-id": "com.example.shop:id/pass", "interactions": ["CLICKABLE", "FOCUSABLE", "PASSWORD"], "state": ["FOCUSED"], "bounds": "[100,100][500,160]"}
+						]
+					}]
+				}`), nil, nil
+			case name == "/fake/android" && len(args) >= 2 && args[0] == "input":
+				return []byte(`{"results":[{"status":"OK"}]}`), nil, nil
+			case name == "/fake/android" && len(args) >= 2 && args[0] == "screen" && args[1] == "capture":
+				for _, a := range args {
+					if strings.HasPrefix(a, "--output=") {
+						outPath := strings.TrimPrefix(a, "--output=")
+						if err := os.WriteFile(outPath, samplePNG, 0o644); err != nil {
+							return nil, nil, err
+						}
+					}
+				}
+				return []byte("saved\n"), nil, nil
+			case name == "/fake/android" && len(args) >= 2 && args[0] == "screen" && args[1] == "resolve":
+				var expr string
+				for _, a := range args {
+					if strings.HasPrefix(a, "--string=") {
+						expr = strings.TrimPrefix(a, "--string=")
+					}
+				}
+				// Labels #1=(140, 90), #2=(480, 210); labels >2 do not exist.
+				if strictResolve {
+					for _, tok := range strings.Split(expr, "|") {
+						if tok != "#1" && tok != "#2" {
+							return nil, []byte("unknown label " + tok), errors.New("exit 1")
+						}
+					}
+				}
+				out := strings.ReplaceAll(expr, "#1", "140 90")
+				out = strings.ReplaceAll(out, "#2", "480 210")
+				return []byte(out + "\n"), nil, nil
+			case name == "/fake/adb" && strings.Contains(joined, "uiautomator dump"):
+				return []byte(`<hierarchy><node class="android.widget.Button" text="FallbackBtn" clickable="true" enabled="true" bounds="[10,10][110,60]"/></hierarchy>`), nil, nil
+			case name == "/fake/adb" && strings.Contains(joined, "dumpsys window displays"):
+				return []byte("mCurrentFocus=Window{1 u0 com.example.shop/.CheckoutActivity}\n"), nil, nil
+			case name == "/fake/adb" && strings.HasSuffix(joined, "exec-out screencap"):
+				return makeRawAndroidScreencapFromRGBA(makeButtonAndCircleFrame(640, 320)), nil, nil
+			default:
+				return []byte("ok\n"), nil, nil
+			}
+		},
+	}
+
+	b := newDefaultMobileBackend(nil, nil)
+	b.runner = runner
+	b.androidAgentFactory = func(_ context.Context, _, _ string) (androidTouchClient, error) {
+		return fakeAgent, nil
+	}
+	b.mu.Lock()
+	b.cachedList = MobileListResult{Capabilities: capsWithCLI, Devices: []MobileDevice{dev}}
+	b.cachedListAt = time.Now()
+	b.mu.Unlock()
+
+	// 1. resolveAndroidCLISDK caches `android info sdk`.
+	if sdk := b.resolveAndroidCLISDK(context.Background(), "/fake/android"); sdk != "/opt/android-sdk" {
+		t.Fatalf("resolveAndroidCLISDK = %q, want /opt/android-sdk", sdk)
+	}
+
+	// 2. Inspect uses `android layout --flat`, auto-retries with --no-idle, and redacts PASSWORD fields.
+	insp, err := b.Inspect(context.Background(), MobileInspectRequest{DeviceID: dev.DeviceID, Platform: "android"})
+	if err != nil {
+		t.Fatalf("Inspect with Android CLI failed: %v", err)
+	}
+	if insp.Backend != "android-cli" || insp.NodeCount != 2 || insp.CurrentApp != "com.example.shop/.CheckoutActivity" {
+		t.Fatalf("unexpected Android CLI inspect result: %+v", insp)
+	}
+	if insp.Nodes[0].Text != "Submit" || !insp.Nodes[0].Clickable || insp.Nodes[1].Text != "<redacted>" || !insp.Nodes[1].Secure {
+		t.Fatalf("password redaction or node mapping failed: %+v", insp.Nodes)
+	}
+
+	// Verify transparent fallback to uiautomator when Android CLI layout errors.
+	layoutHardFail = true
+	fbInsp, err := b.Inspect(context.Background(), MobileInspectRequest{DeviceID: dev.DeviceID, Platform: "android"})
+	if err != nil || fbInsp.Backend != "adb" || fbInsp.NodeCount != 1 || fbInsp.Nodes[0].Text != "FallbackBtn" {
+		t.Fatalf("expected uiautomator fallback on CLI failure, got %+v err=%v", fbInsp, err)
+	}
+	layoutHardFail = false
+
+	// 3. Semantic selector tap, scroll --until, ASCII type, CJK selector+PASTE_B64, and active-touch guardrail.
+	tapSel, err := b.Act(context.Background(), MobileActRequest{Action: "tap", DeviceID: dev.DeviceID, Selector: "text=Submit"})
+	if err != nil || tapSel.Backend != "android-cli" || tapSel.Method != "android_cli_input_tap" {
+		t.Fatalf("selector tap failed: %+v err=%v", tapSel, err)
+	}
+	scrollRes, err := b.Act(context.Background(), MobileActRequest{Action: "swipe", DeviceID: dev.DeviceID, Direction: "down", UntilSelector: "text=Settings"})
+	if err != nil || scrollRes.Method != "android_cli_input_scroll" {
+		t.Fatalf("scroll until_selector failed: %+v err=%v", scrollRes, err)
+	}
+	asciiType, err := b.Act(context.Background(), MobileActRequest{Action: "type", DeviceID: dev.DeviceID, Selector: "id=email", Text: "alice@example.com", PressEnter: true})
+	if err != nil || asciiType.Method != "android_cli_input_text" {
+		t.Fatalf("ASCII selector type failed: %+v err=%v", asciiType, err)
+	}
+	cjkSelType, err := b.Act(context.Background(), MobileActRequest{Action: "type", DeviceID: dev.DeviceID, Selector: "id=note", Text: "\u4f60\u597d"})
+	if err != nil || cjkSelType.Method != "android_agent_paste" {
+		t.Fatalf("CJK selector type should focus via CLI then PASTE_B64 via agent, got %+v err=%v", cjkSelType, err)
+	}
+
+	// Active touch_down pointer blocks selector-based android input cleanly.
+	tx, ty := 100.0, 100.0
+	if _, err := b.Act(context.Background(), MobileActRequest{Action: "touch_down", DeviceID: dev.DeviceID, X: &tx, Y: &ty}); err != nil {
+		t.Fatalf("touch_down failed: %v", err)
+	}
+	if _, err := b.Act(context.Background(), MobileActRequest{Action: "tap", DeviceID: dev.DeviceID, Selector: "text=Submit"}); err == nil || !strings.Contains(err.Error(), "touch_down pointers are active") {
+		t.Fatalf("expected active-touch guard error, got %v", err)
+	}
+	if _, err := b.Act(context.Background(), MobileActRequest{Action: "touch_up", DeviceID: dev.DeviceID}); err != nil {
+		t.Fatalf("touch_up failed: %v", err)
+	}
+
+	// 4. Android CLI CV capture (`detect_visual=true`) resolves v1/v2 (including binary-search strict mode)
+	// and preserves existing e1 Accessibility ref while allowing mobile_act(ref="v2").
+	strictResolve = true
+	cvShot, err := b.Screenshot(context.Background(), MobileScreenshotRequest{
+		DeviceID:     dev.DeviceID,
+		Platform:     "android",
+		DetectVisual: true,
+		MaxDim:       320,
+	})
+	if err != nil {
+		t.Fatalf("Android CLI detect_visual failed: %v", err)
+	}
+	if cvShot.Backend != "android-cli+cv" || len(cvShot.VisualElements) != 2 || cvShot.VisualElements[1].Ref != "v2" || cvShot.VisualElements[1].X != 480 || cvShot.VisualElements[1].Y != 210 {
+		t.Fatalf("unexpected Android CLI CV result: %+v", cvShot)
+	}
+	if _, ok := b.lookupMobileRef(dev.DeviceID, "e1"); !ok {
+		t.Fatal("detect_visual must preserve existing Accessibility e1 ref")
+	}
+	vTap, err := b.Act(context.Background(), MobileActRequest{Action: "tap", DeviceID: dev.DeviceID, Ref: "v2"})
+	if err != nil || vTap.Detail["x"] != 480 || vTap.Detail["y"] != 210 {
+		t.Fatalf("tap by visual ref v2 failed: %+v err=%v", vTap, err)
+	}
+
+	// 5. Pure-Go detect_visual fallback (no Android CLI) detects button & circle and filters by min_round.
+	bNoCLI := newDefaultMobileBackend(nil, nil)
+	bNoCLI.runner = runner
+	bNoCLI.androidAgentFactory = func(_ context.Context, _, _ string) (androidTouchClient, error) {
+		return fakeAgent, nil
+	}
+	bNoCLI.mu.Lock()
+	bNoCLI.cachedList = MobileListResult{
+		Capabilities: MobileCapabilities{ADBPath: "/fake/adb", AndroidTouchAgent: true},
+		Devices:      []MobileDevice{dev},
+	}
+	bNoCLI.cachedListAt = time.Now()
+	bNoCLI.mu.Unlock()
+
+	goShot, err := bNoCLI.Screenshot(context.Background(), MobileScreenshotRequest{
+		DeviceID:     dev.DeviceID,
+		Platform:     "android",
+		DetectVisual: true,
+		MinRound:     0.75,
+	})
+	if err != nil {
+		t.Fatalf("pure-Go detect_visual failed: %v", err)
+	}
+	if len(goShot.VisualElements) != 1 || goShot.VisualElements[0].Ref != "v1" || math.Abs(goShot.VisualElements[0].X-450) > 3 || math.Abs(goShot.VisualElements[0].Y-200) > 3 {
+		t.Fatalf("expected pure-Go min_round=0.75 to isolate circle at (450,200), got %+v", goShot.VisualElements)
+	}
+
+	// 6. apksim / droidsim compatibility: detects ro.droidsim=1, avoids sh -c / gzip / app_process.
+	var droidCalls []string
+	droidRunner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, name string, args ...string) ([]byte, []byte, error) {
+			joined := strings.Join(args, " ")
+			droidCalls = append(droidCalls, joined)
+			switch {
+			case strings.Contains(joined, "devices -l"):
+				return []byte("List of devices attached\n127.0.0.1:5585 device product:droidsim model:DroidSim\n"), nil, nil
+			case strings.Contains(joined, "getprop ro.droidsim"):
+				return []byte("1\n"), nil, nil
+			case strings.HasSuffix(joined, "shell wm size"):
+				return []byte("Physical size: 1080x2400\n"), nil, nil
+			case strings.HasSuffix(joined, "exec-out screencap -p"):
+				return samplePNG, nil, nil
+			case strings.Contains(joined, "screencap | gzip"):
+				return nil, []byte("not supported by droidsim adbd"), errors.New("exit 127")
+			default:
+				return []byte("ok\n"), nil, nil
+			}
+		},
+	}
+	db := newDefaultMobileBackend(nil, nil)
+	db.runner = droidRunner
+	agentStarted := false
+	db.androidAgentFactory = func(_ context.Context, _, _ string) (androidTouchClient, error) {
+		agentStarted = true
+		return fakeAgent, nil
+	}
+	devs := db.listAndroidDevices(context.Background(), "/fake/adb", "", false)
+	if len(devs) != 1 || devs[0].Kind != "apksim" || devs[0].Backend != "adb+apksim" {
+		t.Fatalf("expected apksim device classification, got %+v", devs)
+	}
+	w, h := db.getAndroidScreenSize(context.Background(), "/fake/adb", devs[0].DeviceID)
+	if w != 1080 || h != 2400 {
+		t.Fatalf("apksim getAndroidScreenSize = %dx%d, want 1080x2400", w, h)
+	}
+	if _, _, bName, err := db.captureAndroidFrame(context.Background(), "/fake/adb", devs[0].DeviceID); err != nil || bName != "adb" {
+		t.Fatalf("apksim captureAndroidFrame should go directly to adb PNG without gzip pipeline, got backend=%q err=%v", bName, err)
+	}
+	db.mu.Lock()
+	db.cachedList = MobileListResult{Capabilities: MobileCapabilities{ADBPath: "/fake/adb"}, Devices: devs}
+	db.cachedListAt = time.Now()
+	db.mu.Unlock()
+	ax, ay := 200.0, 300.0
+	apksimTap, err := db.Act(context.Background(), MobileActRequest{Action: "tap", DeviceID: devs[0].DeviceID, X: &ax, Y: &ay})
+	if err != nil || apksimTap.Method != "adb_input_tap" || agentStarted {
+		t.Fatalf("apksim tap must bypass app_process agent and use adb_input_tap: method=%q agentStarted=%v err=%v", apksimTap.Method, agentStarted, err)
+	}
+	for _, c := range droidCalls {
+		if strings.Contains(c, "screencap | gzip") || strings.Contains(c, "dumpsys input") {
+			t.Fatalf("apksim/droidsim must not invoke sh -c pipeline command: %q", c)
+		}
+	}
+}

@@ -397,6 +397,7 @@ func outputSchemaFor(name string) *JSONSchema {
 		schema = schemaObj(map[string]JSONSchema{
 			"capabilities": schemaObj(map[string]JSONSchema{
 				"adb_path":                schemaStr,
+				"android_cli_path":        schemaStr,
 				"android_touch_agent":     schemaBool,
 				"emulator_path":           schemaStr,
 				"simctl_available":        schemaBool,
@@ -476,6 +477,16 @@ func outputSchemaFor(name string) *JSONSchema {
 				"image_y": {Type: "number"},
 				"box":     schemaArr(JSONSchema{Type: "number"}),
 				"area":    schemaInt,
+			})),
+			"visual_elements": schemaArr(schemaObj(map[string]JSONSchema{
+				"ref":       schemaStr,
+				"x":         {Type: "number"},
+				"y":         {Type: "number"},
+				"image_x":   {Type: "number"},
+				"image_y":   {Type: "number"},
+				"box":       schemaArr(JSONSchema{Type: "number"}),
+				"area":      schemaInt,
+				"roundness": {Type: "number"},
 			})),
 			"annotated":       schemaBool,
 			"snapshot":        schemaInt,
