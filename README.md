@@ -174,7 +174,7 @@ go build -o /tmp/gbx-verify .
 ```
 
 - 不要把 `gbx` 当测试工具直接跑：未知参数会启动计费的 Grok 会话；用 `go test` 与 `--help`，并设置临时 `HOME` / `USERPROFILE`。
-- 架构与约定见 [AGENTS.md](AGENTS.md) 与 [docs/development-architecture.md](docs/development-architecture.md)；协议说明见 `internal/oauthproxy/doc.go`；云同步设计见 [docs/cloud-sync-v2-design.md](docs/cloud-sync-v2-design.md)。
+- 架构与约定见 [AGENTS.md](AGENTS.md) 与 [docs/development-architecture.md](docs/development-architecture.md)；桌面/移动端控制优化清单见 [docs/computer-use-optimizations.md](docs/computer-use-optimizations.md)；协议说明见 `internal/oauthproxy/doc.go`；云同步设计见 [docs/cloud-sync-v2-design.md](docs/cloud-sync-v2-design.md)。
 - 推送 `v*` tag 触发 CI 构建 6 个平台二进制并发布到 GitHub Releases。
 
 ### 许可
@@ -346,7 +346,7 @@ go build -o /tmp/gbx-verify .
 ```
 
 - Do not use `gbx` itself as a test harness: unknown args start a billed Grok session. Use `go test` and `--help` with a throwaway `HOME` / `USERPROFILE`.
-- Architecture and conventions: [AGENTS.md](AGENTS.md) and [docs/development-architecture.md](docs/development-architecture.md); protocol notes: `internal/oauthproxy/doc.go`; cloud sync design: [docs/cloud-sync-v2-design.md](docs/cloud-sync-v2-design.md).
+- Architecture and conventions: [AGENTS.md](AGENTS.md) and [docs/development-architecture.md](docs/development-architecture.md); Computer Use optimization backlog: [docs/computer-use-optimizations.md](docs/computer-use-optimizations.md); protocol notes: `internal/oauthproxy/doc.go`; cloud sync design: [docs/cloud-sync-v2-design.md](docs/cloud-sync-v2-design.md).
 - Pushing a `v*` tag makes CI build six platform binaries and publish to GitHub Releases.
 
 ### License
