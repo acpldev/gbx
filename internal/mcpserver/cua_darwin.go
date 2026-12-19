@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/acpldev/gbx/internal/paths"
 )
@@ -32,12 +34,18 @@ type darwinCUABackend struct {
 	stdin      io.WriteCloser
 	lines      <-chan cuaHelperLine
 	readerDone <-chan struct{}
+	readerStop chan struct{}
 	stderr     boundedTailBuffer
 	cacheDir   string
+	generation atomic.Uint64
 }
 
 func newDefaultCUABackend() CUABackend {
 	return &darwinCUABackend{stderr: boundedTailBuffer{max: 16 << 10}}
+}
+
+func (b *darwinCUABackend) Generation() uint64 {
+	return b.generation.Load()
 }
 
 func (b *darwinCUABackend) ensureBinary(ctx context.Context) (string, error) {
@@ -66,6 +74,16 @@ func (b *darwinCUABackend) ensureBinary(ctx context.Context) (string, error) {
 		return binPath, nil
 	}
 
+	release, ready, err := acquireCompileLock(ctx, binPath)
+	if err != nil {
+		return "", fmt.Errorf("wait for macOS CUA helper build lock: %w", err)
+	}
+	if ready {
+		b.binPath = binPath
+		return binPath, nil
+	}
+	defer release()
+
 	swiftc, err := exec.LookPath("swiftc")
 	if err != nil {
 		if _, statErr := os.Stat("/usr/bin/swiftc"); statErr == nil {
@@ -90,6 +108,7 @@ func (b *darwinCUABackend) ensureBinary(ctx context.Context) (string, error) {
 		"-O",
 		"-framework", "AppKit",
 		"-framework", "ApplicationServices",
+		"-framework", "Carbon",
 		"-framework", "CoreGraphics",
 		"-framework", "CoreText",
 		"-framework", "ImageIO",
@@ -98,7 +117,7 @@ func (b *darwinCUABackend) ensureBinary(ctx context.Context) (string, error) {
 		srcFile,
 		"-o", tmpOut,
 	)
-	var compileErr bytes.Buffer
+	compileErr := boundedTailBuffer{max: 8 << 10}
 	compileCmd.Stderr = &compileErr
 	compileCmd.Stdout = &compileErr
 	if err := compileCmd.Run(); err != nil {
@@ -142,26 +161,37 @@ func (b *darwinCUABackend) ensureProcess(ctx context.Context) error {
 	}
 	lines := make(chan cuaHelperLine, 4)
 	readerDone := make(chan struct{})
-	go func(r io.Reader) {
+	readerStop := make(chan struct{})
+	go func(r io.Reader, stop <-chan struct{}) {
 		defer close(readerDone)
 		br := bufio.NewReaderSize(r, 1<<20)
 		for {
 			line, rErr := br.ReadBytes('\n')
-			lines <- cuaHelperLine{line: line, err: rErr}
+			select {
+			case lines <- cuaHelperLine{line: line, err: rErr}:
+			case <-stop:
+				return
+			}
 			if rErr != nil {
 				return
 			}
 		}
-	}(stdout)
+	}(stdout, readerStop)
 
 	b.cmd = cmd
 	b.stdin = stdin
 	b.lines = lines
 	b.readerDone = readerDone
+	b.readerStop = readerStop
+	b.generation.Add(1)
 	return nil
 }
 
 func (b *darwinCUABackend) stopLocked() {
+	if b.readerStop != nil {
+		close(b.readerStop)
+		b.readerStop = nil
+	}
 	if b.stdin != nil {
 		_ = b.stdin.Close()
 		b.stdin = nil
@@ -171,7 +201,12 @@ func (b *darwinCUABackend) stopLocked() {
 			_ = b.cmd.Process.Kill()
 		}
 		if b.readerDone != nil {
-			<-b.readerDone
+			timer := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-b.readerDone:
+				timer.Stop()
+			case <-timer.C:
+			}
 			b.readerDone = nil
 		}
 		_ = b.cmd.Wait()
@@ -237,6 +272,7 @@ func (b *darwinCUABackend) Call(ctx context.Context, op string, params map[strin
 		Error  string          `json:"error"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(line), &env); err != nil {
+		b.stopLocked()
 		return nil, fmt.Errorf("decode CUA helper response: %w", err)
 	}
 	if !env.OK {

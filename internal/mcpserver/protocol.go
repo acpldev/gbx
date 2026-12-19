@@ -102,8 +102,7 @@ type Server struct {
 	allowedApps    []string
 	backgroundOnly bool
 
-	refGuardMu       sync.Mutex
-	latestRefAllowed map[string]bool // non-nil after dock/menubar/window inspect to block disallowed refs in Go
+	refGuard cuaRefGuard
 }
 
 type toolHandler func(ctx context.Context, raw json.RawMessage) (string, error)
@@ -279,11 +278,11 @@ func New(cfg Config) (*Server, error) {
 		backgroundOnly:    cfg.BackgroundOnly,
 	}
 	if cfg.EnableComputerUse {
-		if cfg.CUABackend != nil {
-			s.cua = cfg.CUABackend
-		} else {
-			s.cua = newDefaultCUABackend()
+		baseCUA := cfg.CUABackend
+		if baseCUA == nil {
+			baseCUA = newDefaultCUABackend()
 		}
+		s.cua = newPolicyCUABackend(baseCUA, s.allowedApps, s.backgroundOnly)
 		if cfg.MobileBackend != nil {
 			s.mobile = cfg.MobileBackend
 		} else {

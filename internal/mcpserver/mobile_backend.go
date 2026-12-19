@@ -2036,7 +2036,7 @@ func (b *defaultMobileBackend) inspectIOSSimulatorHost(ctx context.Context, dev 
 			Depth:       n.Depth,
 		})
 		if parsed.Snapshot > 0 && n.Ref != "" {
-			axRefs[ref] = fmt.Sprintf("s%d:%s", parsed.Snapshot, n.Ref)
+			axRefs[ref] = qualifySnapshotRef(parsed.Snapshot, n.Ref)
 		}
 	}
 
@@ -4350,7 +4350,7 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 					if json.Unmarshal(raw, &found) == nil {
 						for _, n := range found.Nodes {
 							if n.Role == "AXButton" && (n.Description == "Home" || n.Title == "Home") {
-								if _, perr := b.cua.Call(ctx, "act", map[string]any{"action": "press", "ref": fmt.Sprintf("s%d:%s", found.Snapshot, n.Ref)}); perr == nil {
+								if _, perr := b.cua.Call(ctx, "act", map[string]any{"action": "press", "ref": qualifySnapshotRef(found.Snapshot, n.Ref)}); perr == nil {
 									res.Method = "devicehub_ax_home"
 									res.Detail["key"] = "home"
 									return nil

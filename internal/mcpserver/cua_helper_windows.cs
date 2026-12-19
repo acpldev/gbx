@@ -249,7 +249,9 @@ namespace GbxWindowsCua
 
     internal sealed class RefEntry
     {
+        public int SnapshotId;
         public string Ref;
+        public string QualifiedRef;
         public string Role;
         public string Label;
         public AutomationElement Element;
@@ -267,6 +269,10 @@ namespace GbxWindowsCua
     {
         public bool FullScreen;
         public long WindowId;
+        public double WindowLeft;
+        public double WindowTop;
+        public double WindowWidth;
+        public double WindowHeight;
         public double OriginX;
         public double OriginY;
         public double CropX;
@@ -279,6 +285,15 @@ namespace GbxWindowsCua
 
     public static class Program
     {
+        private static readonly string[] ValidActions = new string[]
+        {
+            "press", "set_value", "focus", "activate", "raise", "menu",
+            "move_window", "resize_window", "minimize_window", "unminimize_window", "close_window",
+            "open_app", "quit_app",
+            "click", "double_click", "right_click", "move", "drag", "scroll",
+            "type", "hotkey", "wait"
+        };
+
         private static readonly HashSet<string> BlockedApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "consent", "consent.exe",
@@ -288,7 +303,13 @@ namespace GbxWindowsCua
             "sechealthui", "sechealthui.exe",
             "lsass", "lsass.exe",
             "winlogon", "winlogon.exe",
-            "securityagent", "keychain access", "coreautha", "loginwindow", "authorizationhost"
+            "securityagent", "keychain access", "coreautha",
+            "coreservicesuiagent", "localauthenticationuiagent", "authkituiservice",
+            "usernotificationcenter", "screensaverengine", "loginwindow", "authorizationhost",
+            "com.apple.securityagent", "com.apple.localauthentication.uiagent",
+            "com.apple.coreservices.uiagent", "com.apple.authkituiservice",
+            "com.apple.security.authorizationhost", "com.apple.usernotificationcenter",
+            "com.apple.loginwindow", "com.apple.screensaver.engine", "com.apple.keychainaccess"
         };
 
         private static readonly JavaScriptSerializer Json = CreateSerializer();
@@ -336,6 +357,9 @@ namespace GbxWindowsCua
                     object result;
                     switch (op)
                     {
+                        case "status":
+                            result = HandleStatus();
+                            break;
                         case "list_windows":
                             result = HandleListWindows(p);
                             break;
@@ -347,6 +371,9 @@ namespace GbxWindowsCua
                             break;
                         case "act":
                             result = HandleAct(p);
+                            break;
+                        case "selftest":
+                            result = HandleSelfTest();
                             break;
                         default:
                             throw new Exception("unsupported op: " + op);
@@ -363,6 +390,89 @@ namespace GbxWindowsCua
                 Console.Out.Flush();
             }
             return 0;
+        }
+
+        private static Dictionary<string, object> HandleStatus()
+        {
+            Dictionary<string, object> front = new Dictionary<string, object>();
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            if (fg != IntPtr.Zero)
+            {
+                uint pid = 0;
+                NativeMethods.GetWindowThreadProcessId(fg, out pid);
+                if (pid > 0)
+                {
+                    string procName = "";
+                    try
+                    {
+                        using (Process proc = Process.GetProcessById((int)pid))
+                        {
+                            procName = proc.ProcessName;
+                        }
+                    }
+                    catch { }
+                    front["app"] = procName;
+                    front["bundle_id"] = procName.Length > 0 ? (procName + ".exe").ToLowerInvariant() : "";
+                    front["pid"] = (int)pid;
+                }
+            }
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["accessibility"] = true;
+            res["screen_recording"] = true;
+            res["frontmost_app"] = front;
+            return res;
+        }
+
+        private static List<string> ParseAllowedAppsPolicy(Dictionary<string, object> p, bool required)
+        {
+            if (p == null || !p.ContainsKey("allowed_apps"))
+            {
+                if (required)
+                {
+                    throw new Exception("allowed_apps policy missing from request");
+                }
+                return new List<string>();
+            }
+            object v = p["allowed_apps"];
+            if (v == null || v is string || !(v is IEnumerable))
+            {
+                throw new Exception("allowed_apps must be an array of strings");
+            }
+            return GetStringList(p, "allowed_apps");
+        }
+
+        private static Dictionary<string, object> HandleSelfTest()
+        {
+            List<string> checks = new List<string>();
+            if (!IsBlockedApp("consent", "consent.exe")) throw new Exception("selftest failed: block_consent");
+            checks.Add("block_consent");
+            if (!IsBlockedApp("CoreServicesUIAgent", "com.apple.coreservices.uiagent")) throw new Exception("selftest failed: block_coreservices");
+            checks.Add("block_coreservices");
+            List<string> allowCalc = new List<string> { "calc.exe" };
+            if (IsAppPermitted("notepad", "notepad.exe", "notepad.exe", allowCalc)) throw new Exception("selftest failed: allowlist_blocks_notepad");
+            if (!IsAppPermitted("calc", "calc.exe", "calc.exe", allowCalc)) throw new Exception("selftest failed: allowlist_allows_calc");
+            checks.Add("allowlist_enforcement");
+
+            bool missingThrew = false;
+            try { ParseAllowedAppsPolicy(new Dictionary<string, object>(), true); }
+            catch { missingThrew = true; }
+            if (!missingThrew) throw new Exception("selftest failed: policy_absent_fails_closed");
+            Dictionary<string, object> emptyPol = new Dictionary<string, object>();
+            emptyPol["allowed_apps"] = new object[0];
+            if (ParseAllowedAppsPolicy(emptyPol, true).Count != 0) throw new Exception("selftest failed: policy_empty_unrestricted");
+            checks.Add("policy_absent_vs_empty");
+
+            if (MapKeyToVK("enter") != 0x0D || MapKeyToVK("esc") != 0x1B || MapKeyToVK("a") != (ushort)'A')
+                throw new Exception("selftest failed: map_vk");
+            checks.Add("map_vk");
+
+            if (Truncate("  hello world  ", 5) != "hello...") throw new Exception("selftest failed: truncate");
+            checks.Add("truncate");
+
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["ok"] = true;
+            res["checks"] = checks;
+            return res;
         }
 
         private static void EnableDpiAwareness()
@@ -916,9 +1026,11 @@ namespace GbxWindowsCua
                     }
                     else
                     {
-                        string refId = "e" + (nodeMaps.Count + 1);
+                        int nextSnap = recordSnapshot ? (_snapshotSeq + 1) : _snapshotSeq;
+                        string bareRef = "e" + (nodeMaps.Count + 1);
+                        string qualRef = recordSnapshot ? ("s" + nextSnap + ":" + bareRef) : bareRef;
                         Dictionary<string, object> nm = new Dictionary<string, object>();
-                        nm["ref"] = refId;
+                        nm["ref"] = qualRef;
                         nm["role"] = role;
                         if (title.Length > 0) nm["title"] = title;
                         if (desc.Length > 0) nm["description"] = desc;
@@ -938,7 +1050,9 @@ namespace GbxWindowsCua
                         nodeMaps.Add(nm);
 
                         RefEntry re = new RefEntry();
-                        re.Ref = refId;
+                        re.SnapshotId = nextSnap;
+                        re.Ref = bareRef;
+                        re.QualifiedRef = qualRef;
                         re.Role = role;
                         re.Label = title.Length > 0 ? title : (desc.Length > 0 ? desc : role);
                         re.Element = el;
@@ -988,7 +1102,7 @@ namespace GbxWindowsCua
                 {
                     RefEntry re = outRefs[i];
                     map[re.Ref] = re;
-                    map["s" + snapId + ":" + re.Ref] = re;
+                    map[re.QualifiedRef] = re;
                 }
                 _snapshots[snapId] = map;
                 List<int> stale = new List<int>();
@@ -1031,7 +1145,7 @@ namespace GbxWindowsCua
             bool interactiveOnly = GetBool(p, "interactive_only", false);
             int maxDepth = ClampInt(GetInt(p, "max_depth", 14), 1, 30);
             int maxNodes = ClampInt(GetInt(p, "max_nodes", 200), 1, 500);
-            List<string> allowed = GetStringList(p, "allowed_apps");
+            List<string> allowed = ParseAllowedAppsPolicy(p, true);
 
             AutomationElement root = null;
             WindowEntry win = null;
@@ -1155,6 +1269,72 @@ namespace GbxWindowsCua
             return null;
         }
 
+        private static int MaskBlockedWindowsOnBitmap(Bitmap bmp, Rectangle screenBounds)
+        {
+            List<Rectangle> blockedRects = new List<Rectangle>();
+            NativeMethods.EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!NativeMethods.IsWindowVisible(hWnd) || NativeMethods.IsIconic(hWnd)) return true;
+                int cloaked = 0;
+                try
+                {
+                    if (NativeMethods.DwmGetWindowAttribute(hWnd, NativeMethods.DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int))) == 0 && cloaked != 0)
+                    {
+                        return true;
+                    }
+                }
+                catch { }
+
+                uint pid = 0;
+                NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0) return true;
+                string procName = "";
+                try
+                {
+                    using (Process proc = Process.GetProcessById((int)pid))
+                    {
+                        procName = proc.ProcessName;
+                    }
+                }
+                catch { return true; }
+                if (string.IsNullOrEmpty(procName)) return true;
+                string bundleId = (procName + ".exe").ToLowerInvariant();
+                if (!IsBlockedApp(procName, bundleId)) return true;
+
+                NativeMethods.RECT r;
+                bool hasRect = false;
+                try
+                {
+                    if (NativeMethods.DwmGetWindowAttribute(hWnd, NativeMethods.DWMWA_EXTENDED_FRAME_BOUNDS, out r, Marshal.SizeOf(typeof(NativeMethods.RECT))) == 0)
+                    {
+                        hasRect = true;
+                    }
+                }
+                catch { r = new NativeMethods.RECT(); }
+                if (!hasRect && !NativeMethods.GetWindowRect(hWnd, out r)) return true;
+
+                Rectangle wr = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                Rectangle inter = Rectangle.Intersect(wr, screenBounds);
+                if (inter.Width >= 2 && inter.Height >= 2)
+                {
+                    blockedRects.Add(new Rectangle(inter.X - screenBounds.X, inter.Y - screenBounds.Y, inter.Width, inter.Height));
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (blockedRects.Count > 0)
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    for (int i = 0; i < blockedRects.Count; i++)
+                    {
+                        g.FillRectangle(Brushes.Black, blockedRects[i]);
+                    }
+                }
+            }
+            return blockedRects.Count;
+        }
+
         private static Dictionary<string, object> HandleScreenshot(Dictionary<string, object> p)
         {
             bool fullScreen = GetBool(p, "full_screen", false);
@@ -1165,13 +1345,16 @@ namespace GbxWindowsCua
             string format = GetString(p, "format", "png").Trim().ToLowerInvariant();
             if (format != "jpeg") format = "png";
             bool backgroundOnly = GetBool(p, "background_only", false);
-            List<string> allowed = GetStringList(p, "allowed_apps");
+            List<string> allowed = ParseAllowedAppsPolicy(p, true);
 
             WindowEntry win = null;
             Bitmap srcBmp = null;
             string captureEngine = "gdi_screen";
             double originX = 0;
             double originY = 0;
+            double winW = 0;
+            double winH = 0;
+            int redactedBlockedCount = 0;
 
             if (fullScreen)
             {
@@ -1182,11 +1365,14 @@ namespace GbxWindowsCua
                 Rectangle sb = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
                 originX = sb.X;
                 originY = sb.Y;
+                winW = sb.Width;
+                winH = sb.Height;
                 srcBmp = new Bitmap(sb.Width, sb.Height, PixelFormat.Format32bppArgb);
                 using (Graphics g = Graphics.FromImage(srcBmp))
                 {
                     g.CopyFromScreen(sb.X, sb.Y, 0, 0, sb.Size, CopyPixelOperation.SourceCopy);
                 }
+                redactedBlockedCount = MaskBlockedWindowsOnBitmap(srcBmp, sb);
             }
             else
             {
@@ -1197,6 +1383,8 @@ namespace GbxWindowsCua
                 }
                 originX = win.X;
                 originY = win.Y;
+                winW = win.Width;
+                winH = win.Height;
                 srcBmp = CaptureWindowBitmap(win, backgroundOnly, out captureEngine);
             }
 
@@ -1235,21 +1423,36 @@ namespace GbxWindowsCua
                 double scaleY = Math.Round((double)cropH / (double)dstH, 4);
 
                 int snapId = 0;
+                bool didAnnotate = false;
+                string annotateError = null;
                 List<object> legend = new List<object>();
                 List<RefEntry> annoRefs = null;
-                if (annotate && win != null)
+                if (annotate)
                 {
-                    try
+                    if (fullScreen || win == null)
                     {
-                        AutomationElement root = AutomationElement.FromHandle(win.Hwnd);
-                        if (root != null)
-                        {
-                            Dictionary<string, object> insp = InspectElementTree(root, "window", win, query, interactiveOnly, 14, 120, true, out annoRefs);
-                            snapId = GetInt(insp, "snapshot", 0);
-                        }
+                        annotateError = "annotate is not supported with full_screen=true; specify window_id or app";
                     }
-                    catch
+                    else
                     {
+                        try
+                        {
+                            AutomationElement root = AutomationElement.FromHandle(win.Hwnd);
+                            if (root == null)
+                            {
+                                annotateError = "failed to attach UI Automation to window_id " + win.WindowId;
+                            }
+                            else
+                            {
+                                Dictionary<string, object> insp = InspectElementTree(root, "window", win, query, interactiveOnly, 14, 120, true, out annoRefs);
+                                snapId = GetInt(insp, "snapshot", 0);
+                                didAnnotate = true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            annotateError = ex.Message;
+                        }
                     }
                 }
 
@@ -1260,7 +1463,7 @@ namespace GbxWindowsCua
                         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                         g.DrawImage(srcBmp, new Rectangle(0, 0, dstW, dstH), new Rectangle(cropX, cropY, cropW, cropH), GraphicsUnit.Pixel);
 
-                        if (annotate && annoRefs != null && annoRefs.Count > 0)
+                        if (didAnnotate && annoRefs != null && annoRefs.Count > 0)
                         {
                             Color[] palette = new Color[]
                             {
@@ -1287,7 +1490,7 @@ namespace GbxWindowsCua
                                     {
                                         g.DrawRectangle(pen, bx, by, Math.Max(2f, bw), Math.Max(2f, bh));
                                     }
-                                    string lbl = re.Ref;
+                                    string lbl = !string.IsNullOrEmpty(re.QualifiedRef) ? re.QualifiedRef : re.Ref;
                                     SizeF sz = g.MeasureString(lbl, font);
                                     float lx = Math.Max(0f, Math.Min(dstW - sz.Width, bx));
                                     float ly = Math.Max(0f, by - sz.Height);
@@ -1298,9 +1501,9 @@ namespace GbxWindowsCua
                                     g.DrawString(lbl, font, Brushes.White, lx, ly);
 
                                     Dictionary<string, object> le = new Dictionary<string, object>();
-                                    le["ref"] = re.Ref;
+                                    le["ref"] = lbl;
                                     le["role"] = !string.IsNullOrEmpty(re.Role) ? re.Role : (re.Editable ? "EditText" : "Control");
-                                    le["label"] = !string.IsNullOrEmpty(re.Label) ? re.Label : re.Ref;
+                                    le["label"] = !string.IsNullOrEmpty(re.Label) ? re.Label : lbl;
                                     le["box"] = re.Box;
                                     legend.Add(le);
                                 }
@@ -1339,6 +1542,10 @@ namespace GbxWindowsCua
                     ShotMeta meta = new ShotMeta();
                     meta.FullScreen = fullScreen;
                     meta.WindowId = win != null ? win.WindowId : 0;
+                    meta.WindowLeft = originX;
+                    meta.WindowTop = originY;
+                    meta.WindowWidth = winW;
+                    meta.WindowHeight = winH;
                     meta.OriginX = originX;
                     meta.OriginY = originY;
                     meta.CropX = cropX;
@@ -1358,6 +1565,10 @@ namespace GbxWindowsCua
                     Dictionary<string, object> res = new Dictionary<string, object>();
                     res["full_screen"] = fullScreen;
                     res["capture_engine"] = captureEngine;
+                    if (redactedBlockedCount > 0)
+                    {
+                        res["redacted_blocked_windows"] = redactedBlockedCount;
+                    }
                     if (win != null)
                     {
                         res["window_id"] = win.WindowId;
@@ -1375,10 +1586,17 @@ namespace GbxWindowsCua
                     res["image_base64"] = Convert.ToBase64String(imgBytes);
                     if (annotate)
                     {
-                        res["annotated"] = true;
-                        res["snapshot"] = snapId;
-                        res["annotated_count"] = legend.Count;
-                        res["elements"] = legend;
+                        res["annotated"] = didAnnotate;
+                        if (!string.IsNullOrEmpty(annotateError))
+                        {
+                            res["annotate_error"] = annotateError;
+                        }
+                        if (didAnnotate)
+                        {
+                            res["snapshot"] = snapId;
+                            res["annotated_count"] = legend.Count;
+                            res["elements"] = legend;
+                        }
                     }
                     return res;
                 }
@@ -1389,23 +1607,70 @@ namespace GbxWindowsCua
             }
         }
 
-        private static RefEntry LookupRef(string refKey)
+        private static RefEntry LookupRef(string refKey, long expectedWindowId, out string refWarning)
         {
+            refWarning = null;
             if (string.IsNullOrEmpty(refKey)) return null;
             string k = refKey.Trim();
-            RefEntry re;
+            bool isQualified = k.IndexOf(':') >= 0;
+            RefEntry re = null;
             if (_latestRefs != null && _latestRefs.TryGetValue(k, out re))
             {
-                return re;
+                // resolved from latest snapshot
             }
-            foreach (Dictionary<string, RefEntry> snap in _snapshots.Values)
+            else
             {
-                if (snap.TryGetValue(k, out re))
+                foreach (Dictionary<string, RefEntry> snap in _snapshots.Values)
                 {
-                    return re;
+                    if (snap.TryGetValue(k, out re))
+                    {
+                        break;
+                    }
                 }
             }
-            return null;
+            if (re == null) return null;
+            if (!isQualified && expectedWindowId != 0 && re.Hwnd != IntPtr.Zero && re.Hwnd.ToInt64() != expectedWindowId)
+            {
+                throw new Exception("bare ref '" + k + "' belongs to window_id " + re.Hwnd.ToInt64() + ", not requested window_id " + expectedWindowId + "; pass qualified '" + re.QualifiedRef + "' or re-run ui_inspect");
+            }
+            if (!isQualified && _snapshotSeq > 1 && _snapshots.Count > 1)
+            {
+                refWarning = "bare ref '" + k + "' resolved against latest snapshot s" + re.SnapshotId + "; pass qualified '" + re.QualifiedRef + "' to avoid stale handle mismatches";
+            }
+            return re;
+        }
+
+        private static void ValidateLastShotFreshness(ShotMeta shot)
+        {
+            if (shot == null || shot.FullScreen || shot.WindowId == 0) return;
+            IntPtr hwnd = new IntPtr(shot.WindowId);
+            if (!NativeMethods.IsWindow(hwnd))
+            {
+                throw new Exception("last ui_screenshot for window_id " + shot.WindowId + " is stale (window closed); call ui_screenshot again");
+            }
+            NativeMethods.RECT r;
+            bool hasRect = false;
+            try
+            {
+                if (NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DWMWA_EXTENDED_FRAME_BOUNDS, out r, Marshal.SizeOf(typeof(NativeMethods.RECT))) == 0)
+                {
+                    hasRect = true;
+                }
+            }
+            catch { r = new NativeMethods.RECT(); }
+            if (!hasRect && !NativeMethods.GetWindowRect(hwnd, out r))
+            {
+                throw new Exception("last ui_screenshot for window_id " + shot.WindowId + " is stale; call ui_screenshot again");
+            }
+            double w = r.Right - r.Left;
+            double h = r.Bottom - r.Top;
+            if (Math.Abs(r.Left - shot.WindowLeft) > 2.0 ||
+                Math.Abs(r.Top - shot.WindowTop) > 2.0 ||
+                Math.Abs(w - shot.WindowWidth) > 2.0 ||
+                Math.Abs(h - shot.WindowHeight) > 2.0)
+            {
+                throw new Exception("last ui_screenshot for window_id " + shot.WindowId + " is stale (window moved or resized since capture); call ui_screenshot again");
+            }
         }
 
         private static bool TryInvokeBackgroundPattern(AutomationElement el, out string method)
@@ -1473,6 +1738,7 @@ namespace GbxWindowsCua
                 {
                     throw new Exception("coord_space='image' requires a prior ui_screenshot");
                 }
+                ValidateLastShotFreshness(_lastShot);
                 sx = (int)Math.Round(_lastShot.OriginX + _lastShot.CropX + x * _lastShot.ScaleX);
                 sy = (int)Math.Round(_lastShot.OriginY + _lastShot.CropY + y * _lastShot.ScaleY);
                 return;
@@ -1653,7 +1919,7 @@ namespace GbxWindowsCua
             if (explicitActivate) background = false;
             bool restoreFocus = GetBool(p, "restore_focus", action != "activate" && action != "raise" && action != "open_app");
             bool restoreCursor = GetBool(p, "restore_cursor", true);
-            List<string> allowed = GetStringList(p, "allowed_apps");
+            List<string> allowed = ParseAllowedAppsPolicy(p, true);
 
             if (backgroundOnly)
             {
@@ -1668,7 +1934,9 @@ namespace GbxWindowsCua
             }
 
             string refKey = GetString(p, "ref", "").Trim();
-            RefEntry refEntry = refKey.Length > 0 ? LookupRef(refKey) : null;
+            long expectedWid = GetLong(p, "window_id", 0);
+            string refWarning = null;
+            RefEntry refEntry = refKey.Length > 0 ? LookupRef(refKey, expectedWid, out refWarning) : null;
             if (refKey.Length > 0 && refEntry == null)
             {
                 throw new Exception("unknown ui ref '" + refKey + "'; call ui_inspect again");
@@ -1878,7 +2146,12 @@ namespace GbxWindowsCua
                         {
                             throw new Exception("set_value requires ref from ui_inspect");
                         }
-                        if (refEntry.Secure)
+                        bool isPwd = refEntry.Secure;
+                        if (!isPwd)
+                        {
+                            try { isPwd = refEntry.Element.Current.IsPassword; } catch { }
+                        }
+                        if (isPwd)
                         {
                             throw new Exception("refusing to set value on password field " + refKey);
                         }
@@ -2047,9 +2320,28 @@ namespace GbxWindowsCua
                     }
                     case "drag":
                     {
+                        Dictionary<string, object> dragP = new Dictionary<string, object>(p);
+                        if (!dragP.ContainsKey("from_x") || !dragP.ContainsKey("from_y") || !dragP.ContainsKey("to_x") || !dragP.ContainsKey("to_y"))
+                        {
+                            if (dragP.ContainsKey("x") && dragP.ContainsKey("y") && (dragP.ContainsKey("dx") || dragP.ContainsKey("dy")))
+                            {
+                                double sx0 = GetDouble(dragP, "x", 0);
+                                double sy0 = GetDouble(dragP, "y", 0);
+                                double ddx = GetDouble(dragP, "dx", 0);
+                                double ddy = GetDouble(dragP, "dy", 0);
+                                dragP["from_x"] = sx0;
+                                dragP["from_y"] = sy0;
+                                dragP["to_x"] = sx0 + ddx;
+                                dragP["to_y"] = sy0 + ddy;
+                            }
+                            else
+                            {
+                                throw new Exception("drag requires either (from_x, from_y, to_x, to_y) or (x, y, dx, dy)");
+                            }
+                        }
                         int fx, fy, tx, ty;
-                        ResolveScreenPoint(p, win, null, "from_x", "from_y", out fx, out fy);
-                        ResolveScreenPoint(p, win, null, "to_x", "to_y", out tx, out ty);
+                        ResolveScreenPoint(dragP, win, null, "from_x", "from_y", out fx, out fy);
+                        ResolveScreenPoint(dragP, win, null, "to_x", "to_y", out tx, out ty);
                         if (win != null)
                         {
                             NativeMethods.SetForegroundWindow(win.Hwnd);
@@ -2137,9 +2429,46 @@ namespace GbxWindowsCua
                     }
                     case "type":
                     {
-                        if (refEntry != null && refEntry.Secure)
+                        if (refEntry != null)
                         {
-                            throw new Exception("refusing to type into password field " + refKey);
+                            bool isPwd = refEntry.Secure;
+                            if (!isPwd && refEntry.Element != null)
+                            {
+                                try { isPwd = refEntry.Element.Current.IsPassword; } catch { }
+                            }
+                            if (isPwd)
+                            {
+                                throw new Exception("refusing to type into password field " + refKey);
+                            }
+                        }
+                        if (refEntry == null && p.ContainsKey("x") && p.ContainsKey("y"))
+                        {
+                            int tx, ty;
+                            ResolveScreenPoint(p, win, null, "x", "y", out tx, out ty);
+                            try
+                            {
+                                AutomationElement hit = AutomationElement.FromPoint(new System.Windows.Point(tx, ty));
+                                if (hit != null && hit.Current.IsPassword)
+                                {
+                                    throw new Exception("refusing to type into password field at coordinates");
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                if (ex.Message.IndexOf("password") >= 0) throw;
+                            }
+                        }
+                        try
+                        {
+                            AutomationElement curFocus = AutomationElement.FocusedElement;
+                            if (curFocus != null && (win == null || curFocus.Current.ProcessId == win.Pid) && curFocus.Current.IsPassword)
+                            {
+                                throw new Exception("refusing to type into focused password field");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            if (ex.Message.IndexOf("password") >= 0) throw;
                         }
                         string text = GetString(p, "text", "");
                         string typeMethod = GetString(p, "method", "auto").Trim().ToLowerInvariant();
@@ -2371,7 +2700,10 @@ namespace GbxWindowsCua
                         break;
                     }
                     default:
-                        throw new Exception("unsupported action '" + action + "'");
+                    {
+                        string hint = action == "key" ? " (did you mean 'hotkey'?)" : "";
+                        throw new Exception("unsupported action '" + action + "'" + hint + "; valid actions: " + string.Join(", ", ValidActions));
+                    }
                 }
             }
             finally
@@ -2394,10 +2726,19 @@ namespace GbxWindowsCua
                 if (settle > 0) Thread.Sleep(settle);
             }
 
+            bool usedForeground = didForeground || didMoveCursor || action == "activate" || action == "raise" || action == "move" || action == "drag";
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["action"] = action;
             res["method"] = method;
-            res["background"] = !didForeground;
+            res["background"] = !usedForeground;
+            if (usedForeground)
+            {
+                res["foreground_required"] = true;
+            }
+            if (!string.IsNullOrEmpty(refWarning))
+            {
+                res["ref_warning"] = refWarning;
+            }
             res["detail"] = detail;
 
             if (inspectAfter)

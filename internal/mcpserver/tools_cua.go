@@ -1,10 +1,13 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"strings"
 )
 
@@ -17,40 +20,63 @@ type CUABackend interface {
 
 // Sensitive macOS & Windows system authentication, UAC, and credential prompts are always
 // blocked so computer-use automation cannot tamper with OS permission or password dialogs.
+// TestCUABlocklistParityAcrossGoSwiftAndCSharp verifies cua_helper_darwin.swift and
+// cua_helper_windows.cs stay strictly in sync with these tables.
 var blockedCUABundleIDs = map[string]bool{
-	"com.apple.securityagent":                    true,
-	"com.apple.localauthentication.uiagent":      true,
-	"com.apple.coreservices.coreservicesuiagent": true,
-	"com.apple.authkituiservice":                 true,
-	"com.apple.security.authorizationhost":       true,
-	"com.apple.usernotificationcenter":           true,
-	"com.apple.loginwindow":                      true,
-	"com.apple.screensaver.engine":               true,
-	"com.apple.keychainaccess":                   true,
-	"consent.exe":                                true,
-	"credentialuibroker.exe":                     true,
-	"logonui.exe":                                true,
-	"lockapp.exe":                                true,
-	"sechealthui.exe":                            true,
-	"lsass.exe":                                  true,
-	"winlogon.exe":                               true,
+	"com.apple.securityagent":               true,
+	"com.apple.localauthentication.uiagent": true,
+	"com.apple.coreservices.uiagent":        true,
+	"com.apple.authkituiservice":            true,
+	"com.apple.security.authorizationhost":  true,
+	"com.apple.usernotificationcenter":      true,
+	"com.apple.loginwindow":                 true,
+	"com.apple.screensaver.engine":          true,
+	"com.apple.keychainaccess":              true,
+	"consent.exe":                           true,
+	"credentialuibroker.exe":                true,
+	"logonui.exe":                           true,
+	"lockapp.exe":                           true,
+	"sechealthui.exe":                       true,
+	"lsass.exe":                             true,
+	"winlogon.exe":                          true,
 }
 
 var blockedCUAAppNames = map[string]bool{
-	"securityagent":      true,
-	"keychain access":    true,
-	"coreautha":          true,
-	"loginwindow":        true,
-	"authorizationhost":  true,
-	"consent":            true,
-	"consent.exe":        true,
-	"credentialuibroker": true,
-	"logonui":            true,
-	"lockapp":            true,
-	"sechealthui":        true,
-	"lsass":              true,
-	"winlogon":           true,
+	"securityagent":              true,
+	"keychain access":            true,
+	"coreautha":                  true,
+	"coreservicesuiagent":        true,
+	"localauthenticationuiagent": true,
+	"authkituiservice":           true,
+	"usernotificationcenter":     true,
+	"screensaverengine":          true,
+	"loginwindow":                true,
+	"authorizationhost":          true,
+	"consent":                    true,
+	"consent.exe":                true,
+	"credentialuibroker":         true,
+	"logonui":                    true,
+	"lockapp":                    true,
+	"sechealthui":                true,
+	"lsass":                      true,
+	"winlogon":                   true,
 }
+
+var validUIActActions = []string{
+	"press", "set_value", "focus", "activate", "raise", "menu",
+	"move_window", "resize_window", "minimize_window", "unminimize_window", "close_window",
+	"open_app", "quit_app",
+	"click", "double_click", "right_click", "move", "drag", "scroll",
+	"type", "hotkey", "wait",
+}
+
+var validUIActActionSet = func() map[string]bool {
+	m := make(map[string]bool, len(validUIActActions))
+	for _, a := range validUIActActions {
+		m[a] = true
+	}
+	return m
+}()
 
 func cleanAllowedApps(in []string) []string {
 	var out []string
@@ -117,6 +143,108 @@ type cuaWindowInfo struct {
 	} `json:"bounds"`
 }
 
+// Strict typed request schemas for CUA tools so malformed types or unknown
+// parameters fail fast instead of silently coercing window_id/pid to 0.
+type uiListWindowsArgs struct {
+	App              string `json:"app"`
+	IncludeOffscreen bool   `json:"include_offscreen"`
+	IncludeSmall     bool   `json:"include_small"`
+}
+
+type uiInspectArgs struct {
+	Scope              string `json:"scope"`
+	WindowID           *int   `json:"window_id"`
+	App                string `json:"app"`
+	PID                *int   `json:"pid"`
+	Query              string `json:"query"`
+	InteractiveOnly    *bool  `json:"interactive_only"`
+	IncludeMenus       *bool  `json:"include_menus"`
+	MaxDepth           *int   `json:"max_depth"`
+	MaxNodes           *int   `json:"max_nodes"`
+	SubroleRoot        string `json:"subrole_root"`
+	RecordSnapshot     *bool  `json:"record_snapshot"`
+	PreserveLatestRefs *bool  `json:"preserve_latest_refs"`
+}
+
+type uiRegionArg struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+}
+
+type uiScreenshotArgs struct {
+	WindowID        *int         `json:"window_id"`
+	App             string       `json:"app"`
+	PID             *int         `json:"pid"`
+	FullScreen      bool         `json:"full_screen"`
+	Annotate        bool         `json:"annotate"`
+	InteractiveOnly *bool        `json:"interactive_only"`
+	Query           string       `json:"query"`
+	MaxNodes        *int         `json:"max_nodes"`
+	Region          *uiRegionArg `json:"region"`
+	MaxDim          *int         `json:"max_dim"`
+	Format          string       `json:"format"`
+	Quality         *float64     `json:"quality"`
+}
+
+type uiActArgs struct {
+	Action          string   `json:"action"`
+	Ref             string   `json:"ref"`
+	WindowID        *int     `json:"window_id"`
+	PID             *int     `json:"pid"`
+	App             string   `json:"app"`
+	CoordSpace      string   `json:"coord_space"`
+	X               *float64 `json:"x"`
+	Y               *float64 `json:"y"`
+	Width           *float64 `json:"width"`
+	Height          *float64 `json:"height"`
+	FromX           *float64 `json:"from_x"`
+	FromY           *float64 `json:"from_y"`
+	ToX             *float64 `json:"to_x"`
+	ToY             *float64 `json:"to_y"`
+	DX              *float64 `json:"dx"`
+	DY              *float64 `json:"dy"`
+	Text            string   `json:"text"`
+	Method          string   `json:"method"`
+	Clear           *bool    `json:"clear"`
+	PressEnter      *bool    `json:"press_enter"`
+	Keys            []string `json:"keys"`
+	Modifiers       []string `json:"modifiers"`
+	MenuPath        []string `json:"menu_path"`
+	Background      *bool    `json:"background"`
+	Activate        *bool    `json:"activate"`
+	RestoreFocus    *bool    `json:"restore_focus"`
+	RestoreCursor   *bool    `json:"restore_cursor"`
+	FallbackClick   *bool    `json:"fallback_click"`
+	HoldMS          *int     `json:"hold_ms"`
+	DurationMS      *int     `json:"duration_ms"`
+	WaitMS          *int     `json:"wait_ms"`
+	WaitForQuery    string   `json:"wait_for_query"`
+	WaitUntil       string   `json:"wait_until"`
+	TimeoutMS       *int     `json:"timeout_ms"`
+	InspectAfter    bool     `json:"inspect_after"`
+	ScreenshotAfter bool     `json:"screenshot_after"`
+	FullScreen      bool     `json:"full_screen"`
+}
+
+func decodeStrictCUAArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("invalid arguments: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("invalid arguments: unexpected trailing JSON data")
+	}
+	return nil
+}
+
 func (s *Server) registerCUATools() {
 	s.addTool(ToolDef{
 		Name:        "ui_list_windows",
@@ -130,13 +258,17 @@ func (s *Server) registerCUATools() {
 				Type:        "boolean",
 				Description: "Include off-screen / minimized windows (default false).",
 			},
+			"include_small": {
+				Type:        "boolean",
+				Description: "Include small utility/popover windows under 30x30 points (default false).",
+			},
 		}),
 		Annotations: readOnlyAnnotations("List Desktop Windows"),
 	}, s.toolUIListWindows)
 
 	s.addTool(ToolDef{
 		Name:        "ui_inspect",
-		Description: "Inspect a macOS / Windows window's pruned Accessibility / UI Automation semantic tree (or scope='menubar' / scope='dock' for menu bar / system tray and Dock / Taskbar items) and assign short handles (e1, e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields.",
+		Description: "Inspect a macOS / Windows window's pruned Accessibility / UI Automation semantic tree (or scope='menubar' / scope='dock' for menu bar / system tray and Dock / Taskbar items) and assign generation-qualified handles (s1:e1, s1:e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"scope": {
 				Type:        "string",
@@ -175,13 +307,17 @@ func (s *Server) registerCUATools() {
 				Type:        "integer",
 				Description: "Maximum returned nodes (default 200, max 500).",
 			},
+			"subrole_root": {
+				Type:        "string",
+				Description: "Optional Accessibility subrole subtree root (e.g. 'iOSContentGroup').",
+			},
 		}),
 		Annotations: readOnlyAnnotations("Inspect Window UI Tree"),
 	}, s.toolUIInspect)
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_screenshot",
-		Description: "Silently capture a fast background macOS (ScreenCaptureKit) or Windows (PrintWindow) window screenshot without stealing focus, returning an image content block plus exact bounds and scale_x/scale_y (supports coord_space='image' in ui_act). Set annotate=true to overlay Set-of-Marks numbered bounding boxes (e1, e2, ...) directly onto the image with live clickable handles.",
+		Description: "Silently capture a fast background macOS (ScreenCaptureKit) or Windows (PrintWindow) window screenshot without stealing focus, returning an image content block plus exact bounds and scale_x/scale_y (supports coord_space='image' in ui_act). Set annotate=true to overlay Set-of-Marks numbered bounding boxes (s1:e1, s1:e2, ...) directly onto the image with live clickable handles; full_screen automatically redacts sensitive system auth/UAC windows.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"window_id": {
 				Type:        "integer",
@@ -191,13 +327,17 @@ func (s *Server) registerCUATools() {
 				Type:        "string",
 				Description: "Target application name or bundle_id when window_id is omitted.",
 			},
+			"pid": {
+				Type:        "integer",
+				Description: "Target process ID when window_id is omitted.",
+			},
 			"full_screen": {
 				Type:        "boolean",
-				Description: "Capture the main display instead of a single window (disabled when --allow-app restricts apps).",
+				Description: "Capture the main display instead of a single window (disabled when --allow-app restricts apps; automatically masks visible sensitive system/auth windows).",
 			},
 			"annotate": {
 				Type:        "boolean",
-				Description: "Overlay color-coded Set-of-Marks bounding boxes and ref badges (e1, e2, ...) directly onto the screenshot and return a compact element legend.",
+				Description: "Overlay color-coded Set-of-Marks bounding boxes and ref badges (s1:e1, ...) directly onto the screenshot and return a compact element legend.",
 			},
 			"interactive_only": {
 				Type:        "boolean",
@@ -206,6 +346,10 @@ func (s *Server) registerCUATools() {
 			"query": {
 				Type:        "string",
 				Description: "When annotate=true, optionally filter overlaid elements by substring.",
+			},
+			"max_nodes": {
+				Type:        "integer",
+				Description: "When annotate=true, maximum overlaid elements (default 100, range 10-200).",
 			},
 			"region": {
 				Type:        "object",
@@ -226,26 +370,34 @@ func (s *Server) registerCUATools() {
 				Description: "Image encoding format: 'png' (default, sharp UI text) or 'jpeg' (smaller payload).",
 				Enum:        []string{"png", "jpeg"},
 			},
+			"quality": {
+				Type:        "number",
+				Description: "JPEG encoding quality between 0.3 and 1.0 (default 0.85).",
+			},
 		}),
 		Annotations: readOnlyAnnotations("Capture Window Screenshot"),
 	}, s.toolUIScreenshot)
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_act",
-		Description: "Perform a desktop UI action on macOS. Background-first by default: never steals focus or moves the physical mouse unless activate=true or background=false is explicitly requested (and restore_focus=true restores your previous app afterward). Prefer Accessibility actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles or window_id; coordinate 'click' first tries background AX hit-testing, 'hotkey' first tries background AX menu shortcuts, and 'scroll'/'type' use PID-targeted delivery without moving the cursor or touching the clipboard. Also supports 'open_app'/'quit_app', 'double_click', 'right_click', 'drag', 'wait', and screenshot_after/inspect_after to verify in one call.",
+		Description: "Perform a desktop UI action on macOS or Windows. Background-first by default: prefers Accessibility / UI Automation actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles (prefer sN:eM) or window_id, background AX/UIA hit-testing for coordinate 'click', background menu shortcuts for 'hotkey', and PID/window-targeted 'scroll'/'type' without moving the cursor or touching the clipboard. Actions that require hardware HID ('drag', 'move', or explicit activate=true / background=false) report foreground_required=true, restore focus/cursor afterward by default, and are blocked under --background-only. Supports 'drag' with either (from_x, from_y, to_x, to_y) or (x, y, dx, dy), plus screenshot_after/inspect_after.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
 				Description: "Action to perform.",
-				Enum:        []string{"press", "set_value", "focus", "activate", "raise", "menu", "move_window", "resize_window", "minimize_window", "unminimize_window", "close_window", "open_app", "quit_app", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "hotkey", "wait"},
+				Enum:        append([]string(nil), validUIActActions...),
 			},
 			"ref": {
 				Type:        "string",
-				Description: "Element handle from ui_inspect or ui_screenshot(annotate=true) (e.g. 'e12') for press, set_value, focus, click, scroll, or type.",
+				Description: "Element handle from ui_inspect or ui_screenshot(annotate=true) (prefer generation-qualified 's1:e12'; bare 'e12' also accepted) for press, set_value, focus, click, scroll, or type.",
 			},
 			"window_id": {
 				Type:        "integer",
 				Description: "Target window_id from ui_list_windows.",
+			},
+			"pid": {
+				Type:        "integer",
+				Description: "Target process ID when window_id is omitted.",
 			},
 			"app": {
 				Type:        "string",
@@ -253,16 +405,16 @@ func (s *Server) registerCUATools() {
 			},
 			"coord_space": {
 				Type:        "string",
-				Description: "Coordinate system for x/y: 'window' (default when window_id/app set), 'image' (pixels on last ui_screenshot), or 'screen' (global logical points).",
+				Description: "Coordinate system for x/y: 'window' (default when window_id/app set), 'image' (pixels on last ui_screenshot; rejected if window moved/resized), or 'screen' (global logical points).",
 				Enum:        []string{"window", "image", "screen"},
 			},
 			"x": {
 				Type:        "number",
-				Description: "X coordinate in coord_space (or target screen X for move_window/resize_window).",
+				Description: "X coordinate in coord_space (or target screen X for move_window/resize_window, or drag start X when paired with dx/dy).",
 			},
 			"y": {
 				Type:        "number",
-				Description: "Y coordinate in coord_space (or target screen Y for move_window/resize_window).",
+				Description: "Y coordinate in coord_space (or target screen Y for move_window/resize_window, or drag start Y when paired with dx/dy).",
 			},
 			"width":  {Type: "number", Description: "Target window width in logical points for resize_window."},
 			"height": {Type: "number", Description: "Target window height in logical points for resize_window."},
@@ -270,12 +422,12 @@ func (s *Server) registerCUATools() {
 			"from_y": {Type: "number", Description: "Drag start Y in coord_space."},
 			"to_x":   {Type: "number", Description: "Drag end X in coord_space."},
 			"to_y":   {Type: "number", Description: "Drag end Y in coord_space."},
-			"dx":     {Type: "integer", Description: "Horizontal scroll lines."},
-			"dy":     {Type: "integer", Description: "Vertical scroll lines (negative = scroll down, positive = scroll up)."},
+			"dx":     {Type: "number", Description: "Horizontal scroll lines (for action='scroll') or drag X delta (for action='drag' with x/y)."},
+			"dy":     {Type: "number", Description: "Vertical scroll lines (negative = scroll down, positive = scroll up) or drag Y delta (for action='drag' with x/y)."},
 			"text":   {Type: "string", Description: "UTF-8/CJK text for 'set_value' or 'type'."},
 			"method": {
 				Type:        "string",
-				Description: "Text entry strategy for 'type': 'auto' (default: AX set_value/AXSelectedText -> PID unicode keystrokes in background, or paste in foreground), 'keystrokes', or 'paste' (foreground clipboard paste; blocked in --background-only mode).",
+				Description: "Text entry strategy for 'type': 'auto' (default: AX/UIA value -> PID/WM_CHAR unicode keystrokes in background, or paste in foreground), 'keystrokes', or 'paste' (foreground clipboard paste; blocked in --background-only mode).",
 				Enum:        []string{"auto", "keystrokes", "paste"},
 			},
 			"clear":       {Type: "boolean", Description: "Clear existing text before typing/setting value."},
@@ -297,7 +449,7 @@ func (s *Server) registerCUATools() {
 			},
 			"background": {
 				Type:        "boolean",
-				Description: "Run in background without stealing focus or moving the physical mouse (default true). Set false or activate=true only when an app ignores background AX/PID events.",
+				Description: "Run in background without stealing focus or moving the physical mouse (default true). Set false or activate=true only when an app ignores background AX/UIA/PID events.",
 			},
 			"activate": {
 				Type:        "boolean",
@@ -311,13 +463,25 @@ func (s *Server) registerCUATools() {
 				Type:        "boolean",
 				Description: "Restore physical mouse pointer after foreground coordinate actions (default true).",
 			},
+			"fallback_click": {
+				Type:        "boolean",
+				Description: "For action='press', allow coordinate click fallback when AXPress fails (default true).",
+			},
+			"hold_ms": {
+				Type:        "integer",
+				Description: "Mouse button hold duration in ms for click actions (default 30, range 20-5000).",
+			},
+			"duration_ms": {
+				Type:        "integer",
+				Description: "Drag gesture duration in ms for action='drag' (default 250, range 50-3000).",
+			},
 			"wait_ms": {
 				Type:        "integer",
 				Description: "Wait duration in ms (for action='wait', max 10000; or post-action settle delay, default 120).",
 			},
 			"wait_for_query": {
 				Type:        "string",
-				Description: "For action='wait', poll AX tree until an element matching this substring appears (or disappears).",
+				Description: "For action='wait', poll UI tree until an element matching this substring appears (or disappears).",
 			},
 			"wait_until": {
 				Type:        "string",
@@ -327,6 +491,7 @@ func (s *Server) registerCUATools() {
 			"timeout_ms":       {Type: "integer", Description: "Timeout in ms for wait_for_query (default 5000, max 15000)."},
 			"inspect_after":    {Type: "boolean", Description: "Return updated ui_inspect nodes after the action."},
 			"screenshot_after": {Type: "boolean", Description: "Capture and return updated window screenshot after the action."},
+			"full_screen":      {Type: "boolean", Description: "When screenshot_after=true, capture full screen (disabled under --allow-app)."},
 		}, "action"),
 		Annotations: mutatingAnnotations("Perform Desktop UI Action", true, false),
 	}, s.toolUIAct)
@@ -341,14 +506,22 @@ func nonNilStrings(in []string) []string {
 	return in
 }
 
+func (s *Server) cuaGeneration() uint64 {
+	if gp, ok := s.cua.(cuaGenerationProvider); ok {
+		return gp.Generation()
+	}
+	return 0
+}
+
 func (s *Server) callCUA(ctx context.Context, op string, params map[string]any) (json.RawMessage, error) {
+	if _, wrapped := s.cua.(*policyCUABackend); wrapped {
+		return s.cua.Call(ctx, op, params)
+	}
 	merged := make(map[string]any, len(params)+2)
 	for k, v := range params {
 		merged[k] = v
 	}
-	if _, exists := merged["allowed_apps"]; !exists {
-		merged["allowed_apps"] = nonNilStrings(s.allowedApps)
-	}
+	merged["allowed_apps"] = nonNilStrings(s.allowedApps)
 	if s.backgroundOnly {
 		merged["background_only"] = true
 	} else if _, exists := merged["background_only"]; !exists {
@@ -358,38 +531,11 @@ func (s *Server) callCUA(ctx context.Context, op string, params map[string]any) 
 }
 
 func (s *Server) recordFilteredSnapshotRefs(snapID int, blocked map[string]string) {
-	s.refGuardMu.Lock()
-	defer s.refGuardMu.Unlock()
-	if s.latestRefAllowed == nil {
-		s.latestRefAllowed = make(map[string]bool)
-	}
-	// Clear bare eN entries from the previous latest snapshot while preserving
-	// snapshot-qualified s<id>:e<N> entries from recent snapshots.
-	for k := range s.latestRefAllowed {
-		if !strings.HasPrefix(k, "s") || !strings.Contains(k, ":") {
-			delete(s.latestRefAllowed, k)
-		}
-	}
-	for ref := range blocked {
-		s.latestRefAllowed[ref] = false
-		if snapID > 0 {
-			s.latestRefAllowed[fmt.Sprintf("s%d:%s", snapID, ref)] = false
-		}
-	}
+	s.refGuard.Record(s.cuaGeneration(), snapID, blocked)
 }
 
 func (s *Server) isSnapshotRefBlocked(ref string) bool {
-	key := strings.TrimSpace(ref)
-	if key == "" {
-		return false
-	}
-	s.refGuardMu.Lock()
-	defer s.refGuardMu.Unlock()
-	if s.latestRefAllowed == nil {
-		return false
-	}
-	allowed, exists := s.latestRefAllowed[key]
-	return exists && !allowed
+	return s.refGuard.IsBlocked(s.cuaGeneration(), ref)
 }
 
 func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, app string, pid int) (*cuaWindowInfo, error) {
@@ -417,7 +563,7 @@ func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, ap
 			}
 		}
 		if target == nil {
-			return nil, fmt.Errorf("window_id %d not found", windowID)
+			return nil, fmt.Errorf("window_id %d not found (window may have closed or rebuilt; call ui_list_windows to refresh)", windowID)
 		}
 	case pid > 0:
 		for i := range listed.Windows {
@@ -482,17 +628,18 @@ func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, ap
 }
 
 func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (string, error) {
-	var args struct {
-		App              string `json:"app"`
-		IncludeOffscreen bool   `json:"include_offscreen"`
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	var args uiListWindowsArgs
+	if err := decodeStrictCUAArgs(raw, &args); err != nil {
 		return "", err
 	}
-	respRaw, err := s.callCUA(ctx, "list_windows", map[string]any{
+	params := map[string]any{
 		"app":               strings.TrimSpace(args.App),
 		"include_offscreen": args.IncludeOffscreen,
-	})
+	}
+	if args.IncludeSmall {
+		params["include_small"] = true
+	}
+	respRaw, err := s.callCUA(ctx, "list_windows", params)
 	if err != nil {
 		return "", err
 	}
@@ -519,15 +666,66 @@ func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (st
 	})
 }
 
+func (a *uiInspectArgs) toParams() map[string]any {
+	params := map[string]any{}
+	if s := strings.TrimSpace(a.Scope); s != "" {
+		params["scope"] = strings.ToLower(s)
+	}
+	if a.WindowID != nil {
+		params["window_id"] = *a.WindowID
+	}
+	if s := strings.TrimSpace(a.App); s != "" {
+		params["app"] = s
+	}
+	if a.PID != nil {
+		params["pid"] = *a.PID
+	}
+	if a.Query != "" {
+		params["query"] = a.Query
+	}
+	if a.InteractiveOnly != nil {
+		params["interactive_only"] = *a.InteractiveOnly
+	}
+	if a.IncludeMenus != nil {
+		params["include_menus"] = *a.IncludeMenus
+	}
+	if a.MaxDepth != nil {
+		params["max_depth"] = *a.MaxDepth
+	}
+	if a.MaxNodes != nil {
+		params["max_nodes"] = *a.MaxNodes
+	}
+	if s := strings.TrimSpace(a.SubroleRoot); s != "" {
+		params["subrole_root"] = s
+	}
+	if a.RecordSnapshot != nil {
+		params["record_snapshot"] = *a.RecordSnapshot
+	}
+	if a.PreserveLatestRefs != nil {
+		params["preserve_latest_refs"] = *a.PreserveLatestRefs
+	}
+	return params
+}
+
 func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string, error) {
-	var args map[string]any
-	if err := json.Unmarshal(raw, &args); err != nil {
+	var args uiInspectArgs
+	if err := decodeStrictCUAArgs(raw, &args); err != nil {
 		return "", err
 	}
-	scope, _ := args["scope"].(string)
-	scope = strings.ToLower(strings.TrimSpace(scope))
+	scope := strings.ToLower(strings.TrimSpace(args.Scope))
+	if scope != "" && scope != "window" && scope != "dock" && scope != "menubar" {
+		return "", fmt.Errorf("invalid scope %q; expected 'window', 'dock', or 'menubar'", args.Scope)
+	}
+	if args.WindowID != nil && *args.WindowID <= 0 {
+		return "", fmt.Errorf("window_id must be a positive integer, got %d", *args.WindowID)
+	}
+	if args.PID != nil && *args.PID <= 0 {
+		return "", fmt.Errorf("pid must be a positive integer, got %d", *args.PID)
+	}
+
+	params := args.toParams()
 	if scope == "dock" || scope == "menubar" {
-		respRaw, err := s.callCUA(ctx, "inspect", args)
+		respRaw, err := s.callCUA(ctx, "inspect", params)
 		if err != nil {
 			return "", err
 		}
@@ -536,21 +734,20 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 			return string(respRaw), nil
 		}
 		blockedRefs := s.filterScopeInspectNodes(scope, obj)
-		s.recordFilteredSnapshotRefs(jsonInt(obj["snapshot"]), blockedRefs)
+		s.recordFilteredSnapshotRefs(respInt(obj["snapshot"]), blockedRefs)
 		return marshalToolJSON(obj)
 	}
 
-	wid := jsonInt(args["window_id"])
-	pid := jsonInt(args["pid"])
-	app, _ := args["app"].(string)
-	target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
+	wid := derefInt(args.WindowID)
+	pid := derefInt(args.PID)
+	target, err := s.ensureTargetWindowAllowed(ctx, wid, args.App, pid)
 	if err != nil {
 		return "", err
 	}
 	if target != nil && wid == 0 {
-		args["window_id"] = target.WindowID
+		params["window_id"] = target.WindowID
 	}
-	respRaw, err := s.callCUA(ctx, "inspect", args)
+	respRaw, err := s.callCUA(ctx, "inspect", params)
 	if err != nil {
 		return "", err
 	}
@@ -558,7 +755,7 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 	if err := json.Unmarshal(respRaw, &obj); err != nil {
 		return string(respRaw), nil
 	}
-	s.recordFilteredSnapshotRefs(jsonInt(obj["snapshot"]), nil)
+	s.recordFilteredSnapshotRefs(respInt(obj["snapshot"]), nil)
 	return marshalToolJSON(obj)
 }
 
@@ -571,37 +768,90 @@ func firstNonEmptyCUA(vals ...string) string {
 	return ""
 }
 
+func (a *uiScreenshotArgs) toParams() map[string]any {
+	params := map[string]any{}
+	if a.WindowID != nil {
+		params["window_id"] = *a.WindowID
+	}
+	if s := strings.TrimSpace(a.App); s != "" {
+		params["app"] = s
+	}
+	if a.PID != nil {
+		params["pid"] = *a.PID
+	}
+	if a.FullScreen {
+		params["full_screen"] = true
+	}
+	if a.Annotate {
+		params["annotate"] = true
+	}
+	if a.InteractiveOnly != nil {
+		params["interactive_only"] = *a.InteractiveOnly
+	}
+	if a.Query != "" {
+		params["query"] = a.Query
+	}
+	if a.MaxNodes != nil {
+		params["max_nodes"] = *a.MaxNodes
+	}
+	if a.Region != nil {
+		params["region"] = map[string]any{
+			"x":      a.Region.X,
+			"y":      a.Region.Y,
+			"width":  a.Region.Width,
+			"height": a.Region.Height,
+		}
+	}
+	if a.MaxDim != nil {
+		params["max_dim"] = *a.MaxDim
+	}
+	if s := strings.TrimSpace(a.Format); s != "" {
+		params["format"] = strings.ToLower(s)
+	}
+	if a.Quality != nil {
+		params["quality"] = *a.Quality
+	}
+	return params
+}
+
 func (s *Server) toolUIScreenshot(ctx context.Context, raw json.RawMessage) (toolOutput, error) {
-	var args map[string]any
-	if err := json.Unmarshal(raw, &args); err != nil {
+	var args uiScreenshotArgs
+	if err := decodeStrictCUAArgs(raw, &args); err != nil {
 		return toolOutput{}, err
 	}
-	fullScreen, _ := args["full_screen"].(bool)
-	if fullScreen {
+	if args.WindowID != nil && *args.WindowID <= 0 {
+		return toolOutput{}, fmt.Errorf("window_id must be a positive integer, got %d", *args.WindowID)
+	}
+	if args.PID != nil && *args.PID <= 0 {
+		return toolOutput{}, fmt.Errorf("pid must be a positive integer, got %d", *args.PID)
+	}
+	params := args.toParams()
+	if args.FullScreen {
 		if len(s.allowedApps) > 0 {
 			return toolOutput{}, errors.New("full_screen capture is disabled when --allow-app restricts target apps; specify window_id or app")
 		}
 	} else {
-		wid := jsonInt(args["window_id"])
-		pid := jsonInt(args["pid"])
-		app, _ := args["app"].(string)
-		target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
+		wid := derefInt(args.WindowID)
+		pid := derefInt(args.PID)
+		target, err := s.ensureTargetWindowAllowed(ctx, wid, args.App, pid)
 		if err != nil {
 			return toolOutput{}, err
 		}
 		if target != nil && wid == 0 {
-			args["window_id"] = target.WindowID
+			params["window_id"] = target.WindowID
 		}
 	}
 
-	respRaw, err := s.callCUA(ctx, "screenshot", args)
+	respRaw, err := s.callCUA(ctx, "screenshot", params)
 	if err != nil {
 		return toolOutput{}, err
 	}
-	if annotate, _ := args["annotate"].(bool); annotate {
+	if args.Annotate {
 		var m map[string]any
 		if json.Unmarshal(respRaw, &m) == nil {
-			s.recordFilteredSnapshotRefs(jsonInt(m["snapshot"]), nil)
+			if snap := respInt(m["snapshot"]); snap > 0 {
+				s.recordFilteredSnapshotRefs(snap, nil)
+			}
 		}
 	}
 	return extractScreenshotOutput(respRaw)
@@ -629,28 +879,191 @@ func extractScreenshotOutput(respRaw json.RawMessage) (toolOutput, error) {
 	return toolOutput{Text: txt, Images: imgs}, nil
 }
 
+func (a *uiActArgs) toParams(action string) (map[string]any, error) {
+	params := map[string]any{"action": action}
+	if s := strings.TrimSpace(a.Ref); s != "" {
+		params["ref"] = s
+	}
+	if a.WindowID != nil {
+		params["window_id"] = *a.WindowID
+	}
+	if a.PID != nil {
+		params["pid"] = *a.PID
+	}
+	if s := strings.TrimSpace(a.App); s != "" {
+		params["app"] = s
+	}
+	if s := strings.TrimSpace(a.CoordSpace); s != "" {
+		params["coord_space"] = strings.ToLower(s)
+	}
+	if a.X != nil {
+		params["x"] = *a.X
+	}
+	if a.Y != nil {
+		params["y"] = *a.Y
+	}
+	if a.Width != nil {
+		params["width"] = *a.Width
+	}
+	if a.Height != nil {
+		params["height"] = *a.Height
+	}
+	if action == "drag" {
+		hasFromTo := a.FromX != nil && a.FromY != nil && a.ToX != nil && a.ToY != nil
+		hasXYDelta := a.X != nil && a.Y != nil && (a.DX != nil || a.DY != nil)
+		if hasFromTo {
+			params["from_x"] = *a.FromX
+			params["from_y"] = *a.FromY
+			params["to_x"] = *a.ToX
+			params["to_y"] = *a.ToY
+		} else if hasXYDelta {
+			dx := 0.0
+			dy := 0.0
+			if a.DX != nil {
+				dx = *a.DX
+			}
+			if a.DY != nil {
+				dy = *a.DY
+			}
+			params["from_x"] = *a.X
+			params["from_y"] = *a.Y
+			params["to_x"] = *a.X + dx
+			params["to_y"] = *a.Y + dy
+		} else {
+			return nil, errors.New("drag requires either (from_x, from_y, to_x, to_y) or (x, y, dx, dy)")
+		}
+	} else {
+		if a.FromX != nil {
+			params["from_x"] = *a.FromX
+		}
+		if a.FromY != nil {
+			params["from_y"] = *a.FromY
+		}
+		if a.ToX != nil {
+			params["to_x"] = *a.ToX
+		}
+		if a.ToY != nil {
+			params["to_y"] = *a.ToY
+		}
+		if a.DX != nil {
+			params["dx"] = int(math.Round(*a.DX))
+		}
+		if a.DY != nil {
+			params["dy"] = int(math.Round(*a.DY))
+		}
+	}
+	if a.Text != "" {
+		params["text"] = a.Text
+	}
+	if s := strings.TrimSpace(a.Method); s != "" {
+		params["method"] = strings.ToLower(s)
+	}
+	if a.Clear != nil {
+		params["clear"] = *a.Clear
+	}
+	if a.PressEnter != nil {
+		params["press_enter"] = *a.PressEnter
+	}
+	if len(a.Keys) > 0 {
+		params["keys"] = a.Keys
+	}
+	if len(a.Modifiers) > 0 {
+		params["modifiers"] = a.Modifiers
+	}
+	if len(a.MenuPath) > 0 {
+		params["menu_path"] = a.MenuPath
+	}
+	if a.Background != nil {
+		params["background"] = *a.Background
+	}
+	if a.Activate != nil {
+		params["activate"] = *a.Activate
+	}
+	if a.RestoreFocus != nil {
+		params["restore_focus"] = *a.RestoreFocus
+	}
+	if a.RestoreCursor != nil {
+		params["restore_cursor"] = *a.RestoreCursor
+	}
+	if a.FallbackClick != nil {
+		params["fallback_click"] = *a.FallbackClick
+	}
+	if a.HoldMS != nil {
+		params["hold_ms"] = *a.HoldMS
+	}
+	if a.DurationMS != nil {
+		params["duration_ms"] = *a.DurationMS
+	}
+	if a.WaitMS != nil {
+		params["wait_ms"] = *a.WaitMS
+	}
+	if strings.TrimSpace(a.WaitForQuery) != "" {
+		params["wait_for_query"] = a.WaitForQuery
+	}
+	if s := strings.TrimSpace(a.WaitUntil); s != "" {
+		params["wait_until"] = strings.ToLower(s)
+	}
+	if a.TimeoutMS != nil {
+		params["timeout_ms"] = *a.TimeoutMS
+	}
+	if a.InspectAfter {
+		params["inspect_after"] = true
+	}
+	if a.ScreenshotAfter {
+		params["screenshot_after"] = true
+	}
+	if a.FullScreen {
+		params["full_screen"] = true
+	}
+	return params, nil
+}
+
+func unsupportedUIActionError(action string) error {
+	hint := ""
+	switch action {
+	case "key", "shortcut", "press_key":
+		hint = ` (did you mean "hotkey"?)`
+	case "tap":
+		hint = ` (did you mean "press" or "click"?)`
+	case "swipe":
+		hint = ` (did you mean "drag" or "scroll"?)`
+	case "launch", "launch_app", "open":
+		hint = ` (did you mean "open_app"?)`
+	case "close", "quit", "terminate_app":
+		hint = ` (did you mean "close_window" or "quit_app"?)`
+	}
+	return fmt.Errorf("unsupported action %q%s; valid actions: %s", action, hint, strings.Join(validUIActActions, ", "))
+}
+
 func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput, error) {
-	var args map[string]any
-	if err := json.Unmarshal(raw, &args); err != nil {
+	var args uiActArgs
+	if err := decodeStrictCUAArgs(raw, &args); err != nil {
 		return toolOutput{}, err
 	}
-	action, _ := args["action"].(string)
-	action = strings.ToLower(strings.TrimSpace(action))
+	action := strings.ToLower(strings.TrimSpace(args.Action))
 	if action == "" {
-		return toolOutput{}, errors.New("action is required")
+		return toolOutput{}, fmt.Errorf("action is required; valid actions: %s", strings.Join(validUIActActions, ", "))
+	}
+	if !validUIActActionSet[action] {
+		return toolOutput{}, unsupportedUIActionError(action)
+	}
+	if args.WindowID != nil && *args.WindowID <= 0 {
+		return toolOutput{}, fmt.Errorf("window_id must be a positive integer, got %d", *args.WindowID)
+	}
+	if args.PID != nil && *args.PID <= 0 {
+		return toolOutput{}, fmt.Errorf("pid must be a positive integer, got %d", *args.PID)
 	}
 
-	wid := jsonInt(args["window_id"])
-	pid := jsonInt(args["pid"])
-	app, _ := args["app"].(string)
-	ref, _ := args["ref"].(string)
-	coordSpace, _ := args["coord_space"].(string)
-	coordLower := strings.ToLower(strings.TrimSpace(coordSpace))
-	inspectAfter, _ := args["inspect_after"].(bool)
-	screenshotAfter, _ := args["screenshot_after"].(bool)
-	fullScreen, _ := args["full_screen"].(bool)
+	wid := derefInt(args.WindowID)
+	pid := derefInt(args.PID)
+	app := args.App
+	ref := args.Ref
+	coordLower := strings.ToLower(strings.TrimSpace(args.CoordSpace))
+	if coordLower != "" && coordLower != "window" && coordLower != "image" && coordLower != "screen" {
+		return toolOutput{}, fmt.Errorf("invalid coord_space %q; expected 'window', 'image', or 'screen'", args.CoordSpace)
+	}
 
-	if fullScreen && screenshotAfter && len(s.allowedApps) > 0 {
+	if args.FullScreen && args.ScreenshotAfter && len(s.allowedApps) > 0 {
 		return toolOutput{}, errors.New("full_screen capture is disabled when --allow-app restricts target apps; specify window_id or app")
 	}
 	if s.isSnapshotRefBlocked(ref) {
@@ -664,17 +1077,17 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 		if action == "drag" || action == "move" {
 			return toolOutput{}, fmt.Errorf("action %q requires physical mouse/foreground input, which is blocked in --background-only mode", action)
 		}
-		if actFlag, ok := args["activate"].(bool); ok && actFlag {
+		if args.Activate != nil && *args.Activate {
 			return toolOutput{}, errors.New("activate=true is blocked in --background-only mode")
 		}
-		if bgFlag, ok := args["background"].(bool); ok && !bgFlag {
+		if args.Background != nil && !*args.Background {
 			return toolOutput{}, errors.New("background=false is blocked in --background-only mode")
 		}
 		if action == "type" {
-			if method, _ := args["method"].(string); strings.EqualFold(strings.TrimSpace(method), "paste") {
+			if strings.EqualFold(strings.TrimSpace(args.Method), "paste") {
 				return toolOutput{}, errors.New("type with method='paste' modifies the global clipboard and is blocked in --background-only mode; use method='auto' or action='set_value'")
 			}
-			hasCoords := args["x"] != nil && args["y"] != nil
+			hasCoords := args.X != nil && args.Y != nil
 			if strings.TrimSpace(ref) == "" && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" && !hasCoords {
 				return toolOutput{}, errors.New("type in --background-only mode requires ref, window_id, app, pid, or coordinates so text is never sent to the user's active window")
 			}
@@ -682,12 +1095,19 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 		if action == "hotkey" && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" {
 			return toolOutput{}, errors.New("hotkey in --background-only mode requires window_id, app, or pid so keystrokes are never sent to the user's active window")
 		}
-		args["background"] = true
-		args["activate"] = false
-		args["background_only"] = true
 	}
 
-	hasWaitQuery := args["wait_for_query"] != nil && strings.TrimSpace(fmt.Sprint(args["wait_for_query"])) != ""
+	params, err := args.toParams(action)
+	if err != nil {
+		return toolOutput{}, err
+	}
+	if s.backgroundOnly {
+		params["background"] = true
+		params["activate"] = false
+		params["background_only"] = true
+	}
+
+	hasWaitQuery := strings.TrimSpace(args.WaitForQuery) != ""
 	validatedTarget := false
 
 	// Enforce app allowlist & sensitive-app blocklist before executing actions.
@@ -720,7 +1140,7 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 				if target != nil && wid == 0 && (action == "activate" || action == "raise" || action == "menu" ||
 					action == "move_window" || action == "resize_window" || action == "minimize_window" ||
 					action == "unminimize_window" || action == "close_window" || coordLower != "screen") {
-					args["window_id"] = target.WindowID
+					params["window_id"] = target.WindowID
 					wid = target.WindowID
 				}
 			}
@@ -733,17 +1153,17 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 	}
 
 	// Guard post-action inspect_after / screenshot_after even when action='wait' or coord_space='screen'.
-	if (inspectAfter || (screenshotAfter && !fullScreen)) && !validatedTarget && strings.TrimSpace(ref) == "" && coordLower != "image" {
+	if (args.InspectAfter || (args.ScreenshotAfter && !args.FullScreen)) && !validatedTarget && strings.TrimSpace(ref) == "" && coordLower != "image" {
 		target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
 		if err != nil {
 			return toolOutput{}, err
 		}
 		if target != nil && wid == 0 {
-			args["window_id"] = target.WindowID
+			params["window_id"] = target.WindowID
 		}
 	}
 
-	respRaw, err := s.callCUA(ctx, "act", args)
+	respRaw, err := s.callCUA(ctx, "act", params)
 	if err != nil {
 		return toolOutput{}, err
 	}
@@ -758,7 +1178,7 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 		if inspScope == "dock" || inspScope == "menubar" {
 			blocked = s.filterScopeInspectNodes(inspScope, insp)
 		}
-		s.recordFilteredSnapshotRefs(jsonInt(insp["snapshot"]), blocked)
+		s.recordFilteredSnapshotRefs(respInt(insp["snapshot"]), blocked)
 	}
 	var imgs []imageContent
 	if shot, ok := m["screenshot"].(map[string]any); ok {
@@ -826,15 +1246,16 @@ func (s *Server) filterScopeInspectNodes(scope string, obj map[string]any) map[s
 	return blockedRefs
 }
 
-func jsonInt(v any) int {
-	switch n := v.(type) {
-	case float64:
-		return int(n)
-	case int:
-		return n
-	case int64:
-		return int(n)
-	default:
+func derefInt(p *int) int {
+	if p == nil {
 		return 0
 	}
+	return *p
+}
+
+func respInt(v any) int {
+	if n, ok := paramInt(v); ok {
+		return n
+	}
+	return 0
 }
