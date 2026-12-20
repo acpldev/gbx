@@ -408,3 +408,97 @@ func TestCUACompileLockSingleFlightAndStaleRecovery(t *testing.T) {
 		t.Fatalf("expected second waiter to observe ready binary, got ready=%v err=%v", secondReady, secondErr)
 	}
 }
+
+func TestCUARetestFindingsPerCallBackgroundOnlyResizeOriginAndWindowIDPrecedence(t *testing.T) {
+	// 1. Server with BackgroundOnly=false still enforces per-call background_only=true.
+	rec := &recordingCUABackend{}
+	srv, err := New(Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		BackgroundOnly:  false,
+		CUABackend:      rec,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	blockedPayloads := []struct {
+		name string
+		body string
+	}{
+		{"activate", `{"action":"activate","window_id":101,"background_only":true}`},
+		{"raise", `{"action":"raise","window_id":101,"background_only":true}`},
+		{"drag", `{"action":"drag","window_id":101,"x":10,"y":10,"dx":20,"dy":0,"background_only":true}`},
+		{"move", `{"action":"move","window_id":101,"x":10,"y":10,"background_only":true}`},
+		{"explicit_bg_false", `{"action":"click","window_id":101,"x":10,"y":10,"background":false,"background_only":true}`},
+		{"explicit_activate", `{"action":"click","window_id":101,"x":10,"y":10,"activate":true,"background_only":true}`},
+		{"paste", `{"action":"type","window_id":101,"text":"hi","method":"paste","background_only":true}`},
+		{"untargeted_type", `{"action":"type","text":"hi","background_only":true}`},
+		{"untargeted_hotkey", `{"action":"hotkey","keys":["cmd","c"],"background_only":true}`},
+	}
+	for _, tc := range blockedPayloads {
+		if _, err := srv.toolUIAct(context.Background(), json.RawMessage(tc.body)); err == nil {
+			t.Errorf("per-call background_only=true should block %s", tc.name)
+		}
+	}
+
+	// Targeted click with per-call background_only=true succeeds and forwards strict flags.
+	if _, err := srv.toolUIAct(context.Background(), json.RawMessage(`{"action":"click","window_id":101,"x":10,"y":10,"background_only":true}`)); err != nil {
+		t.Fatalf("targeted per-call background_only click failed: %v", err)
+	}
+	last := rec.params[len(rec.params)-1]
+	if last["background"] != true || last["activate"] != false || last["background_only"] != true {
+		t.Fatalf("expected strict background params forwarded, got %#v", last)
+	}
+
+	// ui_screenshot with per-call background_only=true forwards background_only=true.
+	if _, err := srv.toolUIScreenshot(context.Background(), json.RawMessage(`{"window_id":101,"background_only":true}`)); err != nil {
+		t.Fatalf("per-call background_only screenshot failed: %v", err)
+	}
+	lastShot := rec.params[len(rec.params)-1]
+	if lastShot["background_only"] != true {
+		t.Fatalf("expected screenshot background_only=true forwarded, got %#v", lastShot)
+	}
+
+	// 2. Server with BackgroundOnly=true cannot be weakened by per-call background_only=false.
+	recStrict := &recordingCUABackend{}
+	strictSrv, err := New(Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		BackgroundOnly:  true,
+		CUABackend:      recStrict,
+	})
+	if err != nil {
+		t.Fatalf("New strict failed: %v", err)
+	}
+	if _, err := strictSrv.toolUIAct(context.Background(), json.RawMessage(`{"action":"click","window_id":101,"x":10,"y":10,"background_only":false}`)); err == nil || !strings.Contains(err.Error(), "cannot override") {
+		t.Fatalf("expected server --background-only to reject background_only=false on ui_act, got %v", err)
+	}
+	if _, err := strictSrv.toolUIScreenshot(context.Background(), json.RawMessage(`{"window_id":101,"background_only":false}`)); err == nil || !strings.Contains(err.Error(), "cannot override") {
+		t.Fatalf("expected server --background-only to reject background_only=false on ui_screenshot, got %v", err)
+	}
+
+	// 3. resize_window validates partial origin and forwards full x/y/width/height.
+	if _, err := srv.toolUIAct(context.Background(), json.RawMessage(`{"action":"resize_window","window_id":101,"width":500,"height":400,"x":20}`)); err == nil {
+		t.Fatal("expected resize_window with only x (missing y) to fail")
+	}
+	if _, err := srv.toolUIAct(context.Background(), json.RawMessage(`{"action":"resize_window","window_id":101,"width":500,"height":400,"y":30}`)); err == nil {
+		t.Fatal("expected resize_window with only y (missing x) to fail")
+	}
+	if _, err := srv.toolUIAct(context.Background(), json.RawMessage(`{"action":"resize_window","window_id":101,"width":500,"height":400,"x":20,"y":30}`)); err != nil {
+		t.Fatalf("resize_window with full x/y/width/height failed: %v", err)
+	}
+	lastResize := rec.params[len(rec.params)-1]
+	if lastResize["x"] != float64(20) || lastResize["y"] != float64(30) || lastResize["width"] != float64(500) || lastResize["height"] != float64(400) {
+		t.Fatalf("expected resize_window to forward x/y/width/height, got %#v", lastResize)
+	}
+
+	// 4. scroll with both window_id and child renderer pid + coord_space='screen' preserves both cleanly.
+	if _, err := srv.toolUIAct(context.Background(), json.RawMessage(`{"action":"scroll","window_id":101,"pid":999,"x":200,"y":300,"coord_space":"screen","dy":-3,"screenshot_after":true}`)); err != nil {
+		t.Fatalf("scroll with window_id + pid + coord_space=screen failed: %v", err)
+	}
+	lastScroll := rec.params[len(rec.params)-1]
+	if lastScroll["window_id"] != 101 || lastScroll["pid"] != 999 || lastScroll["coord_space"] != "screen" {
+		t.Fatalf("expected scroll to preserve window_id=101, pid=999, coord_space=screen, got %#v", lastScroll)
+	}
+}

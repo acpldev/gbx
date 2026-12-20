@@ -76,38 +76,62 @@ Shipped and confirmed working:
 - Background `type` reaches an unfocused window: `method: unicode_keystrokes` inserted text into
   the TextEdit document while iTerm2 stayed frontmost.
 
-New findings, not yet in the priority table:
+New findings (all resolved after v1.0.0-21):
 
-- **`cg_pid` mouse events are silently dropped.** Three independent targets: the WeChat sidebar
+- **Resolved — `cg_pid` mouse events are silently dropped.** Three independent targets: the WeChat sidebar
   and chat-list rows (identical `screenshot_after` bytes 111223 → 111223 across two clicks), and
   TextEdit, where a click below the first line left the insertion point at document start, so
-  typing produced `Xseed line`. The result reports success with no error field. This closes
-  measurement item 3 for AppKit and WeChat custom-drawn content: keyboard posting works, mouse
-  posting does not.
-- **`ax_hit_press` is the one background path that does drive a mini-program.** Passing the
+  typing produced `Xseed line`. This closed measurement item 3 for AppKit and WeChat custom-drawn
+  content: keyboard posting works, mouse posting does not.
+  - *Fix:* macOS `cua_helper_darwin.swift` no longer silently posts dropped `CGEvent.postToPid`
+    mouse clicks in `actPointer` (`click`/`right_click`/`double_click`), `actText` (`type` with
+    `x`/`y`), or `press` `fallback_click`. Background coordinate clicks succeed only via real
+    Accessibility actions (`ax_hit_press` / `ax_show_menu`); otherwise they return an actionable
+    error (including occlusion context and checked PIDs) directing callers to `background=false`
+    (which uses `cg_hid` with automatic `restore_focus`/`restore_cursor`) or `ui_inspect` refs.
+    Background `cg_pid_scroll` emits a `delivery_note` reminding callers to verify with
+    `screenshot_after` or retry with `background=false`.
+- **Resolved — `ax_hit_press` is the one background path that does drive a mini-program.** Passing the
   renderer pid (`pid: 50018`) made `ui_act click` resolve an Accessibility element at the screen
-  point and `AXPress` it, switching the native tabBar from 首页 to 我的 and back. Elements WeChat
-  draws itself are reachable; page content is not.
-- **Mini-program page content has no Accessibility presence at all.** `AXManualAccessibility` on
+  point and `AXPress` it, switching the native tabBar from 首页 to 我的 and back.
+  - *Fix:* `collectAXCandidatePIDs` in `cua_helper_darwin.swift` now automatically discovers
+    explicit `pid`, window owner `pid`, and permitted co-located/overlapping layer-0 renderer
+    PIDs (such as `WeChatAppEx`, even when its attached window reports `is_on_screen: false`)
+    sharing the target window's bounds, and tries AX hit-testing across them (for both `click`
+    `AXPress`/`AXConfirm`/`AXPick` and `right_click` `AXShowMenu`), reporting `ax_pid`.
+- **Resolved — Mini-program page content has no Accessibility presence at all.** `AXManualAccessibility` on
   pid 50018 returns -25205 (`kAXErrorAttributeUnsupported`) and `AXEnhancedUserInterface`
-  returns -25208 (`kAXErrorNotImplemented`), so the Chromium unlock in item 22 has nothing to
-  switch on. `ui_inspect` gives 0 nodes for `77983` and fails for `77982`; a direct
-  `AXUIElementCopyElementAtPosition` on pid 50006 and pid 50018 returns `AXMenuBar` for every
-  point inside the window. Content taps therefore need foreground HID input.
-- **`ax_hit_press` misses on the first attempt after a navigation.** The same point returns
-  `method: cg_pid` once and `method: ax_hit_press` on an immediate retry, presumably while the
-  tree is rebuilt. A crawl driver must retry once on a non-AX method instead of trusting the
-  first result.
-- **The occlusion check consults a stale window list.** Activity Monitor (pid 14283, window
-  78003) was opened after the last `ui_list_windows`; clicks on points under it returned
-  `method: cg_pid` with no `occluded` field, while clicks below its bottom edge succeeded. The
-  check needs a fresh hit test at act time.
-- **`resize_window` ignores `x`/`y`.** Passing width, height, x and y applied only the size
-  (`ax_set_size`); a separate `move_window` was required. Either honour the origin or drop the
-  fields from that action.
-- **`screenshot_after` can capture the wrong window.** With `window_id: 77983` and
-  `pid: 50018` on a scroll, the returned image was of iTerm2 (`window_id: 77909`, the frontmost
-  window). The pid appears to win over the explicit window id.
-- **`background_only` is server-flag only.** `ui_act` rejects it as `json: unknown field
-  "background_only"`, so strict mode cannot be requested per call; `ui_act` reads only
-  `s.backgroundOnly` and strict decoding rejects the extra field.
+  returns -25208 (`kAXErrorNotImplemented`), so the Chromium unlock in item 22 had nothing to
+  switch on; `AXUIElementCopyElementAtPosition` returned `AXMenuBar` for arbitrary in-window points.
+  - *Fix:* `unlockWebAccessibility` now inspects `AXError` return codes, caches support per
+    `AppInstanceKey` (`[AppInstanceKey: Bool]`), and skips the 90ms sleep when neither attribute
+    is supported; `shouldSkipAXHitRole` rejects bogus `AXMenuBar`/`AXMenuBarItem` hits when
+    `pt.y > 40`; `inspectWindow` includes an actionable custom-drawn `hint` when `nodes` is empty.
+- **Resolved — `ax_hit_press` misses on the first attempt after a navigation.** The same point missed
+  once while the AX tree was rebuilding and succeeded on immediate retry.
+  - *Fix:* `tryBackgroundAXActionAcrossPIDs` automatically performs one 120ms-delayed retry
+    across candidate PIDs before declaring no AX element found, and reports `ax_retried: true`
+    when the retry succeeds.
+- **Resolved — Occlusion check missed Activity Monitor on `coord_space: "screen"` clicks.**
+  - *Fix:* `resolveScreenPoint` no longer ignores explicit `window_id`/`pid`/`app` under
+    `coord_space: "screen"` (which previously fell back to `topWindowAt(pt)` and treated the
+    occluding window as the target with `occluded=nil`). Explicit window targets always run live
+    `checkOcclusion` (with explicit `kCGWindowIsOnscreen == false` skipping in `topWindowAt`) and
+    foreground pointer actions re-run fresh `checkOcclusion` right before posting HID events.
+- **Resolved — `resize_window` ignored `x`/`y`.**
+  - *Fix:* Go (`tools_cua.go`) and Swift (`actWindow`) reject partial origin (`x` without `y` or
+    vice versa). On macOS, `resize_window` now applies macOS's `Size -> Position (AXError checked)
+    -> Size` sequence, reports `method: "ax_set_frame"` when repositioning, and re-reads
+    `axFrame(axWin)` to return the actual resulting `x`/`y`/`width`/`height`.
+- **Resolved — `screenshot_after` captured the wrong window when `window_id` and `pid` were paired.**
+  - *Fix:* `actPointer` and `actText` never overwrite an explicit `window_id` with a hit-test
+    window ID, and `opAct` pins `postParams["window_id"] = actedWindowID` while removing `pid`
+    and `app` (and clearing stale `resolvedWindow` if its ID differs) before `inspect_after` /
+    `screenshot_after`.
+- **Resolved — `background_only` was server-flag only.**
+  - *Fix:* Added optional per-call `background_only` boolean to `ui_act` and `ui_screenshot`
+    schemas and strict decoders in `tools_cua.go` (`effectiveBackgroundOnly := s.backgroundOnly ||
+    *args.BackgroundOnly`). Per-call `background_only=true` enforces strict background rules on
+    non-strict servers, while per-call `background_only=false` is rejected when server
+    `--background-only` is active.
+

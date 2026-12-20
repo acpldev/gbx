@@ -195,7 +195,7 @@ final class CUAHelper {
     private var snapshotSeq: Int = 0
     private var snapshotRefs: [Int: [String: RefEntry]] = [:]
     private var latestRefs: [String: RefEntry] = [:]
-    private var unlockedApps: Set<AppInstanceKey> = []
+    private var unlockedApps: [AppInstanceKey: Bool] = [:]
     private var lastShot: LastShotMapping?
     private var cachedLayoutID: String = ""
     private var cachedLayoutMap: [String: CGKeyCode] = [:]
@@ -676,20 +676,29 @@ final class CUAHelper {
         return AppInstanceKey(pid: pid, launchTime: Int64((launchSec * 1000.0).rounded()))
     }
 
-    private func unlockWebAccessibility(appElement: AXUIElement, pid: pid_t) {
+    @discardableResult
+    private func unlockWebAccessibility(appElement: AXUIElement, pid: pid_t) -> Bool {
         let key = appInstanceKey(for: pid)
-        let isNew = !unlockedApps.contains(key)
-        _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        if isNew {
-            if unlockedApps.count >= 64 {
-                let alivePIDs = Set(NSWorkspace.shared.runningApplications.map { $0.processIdentifier })
-                unlockedApps = unlockedApps.filter { alivePIDs.contains($0.pid) }
+        if let cached = unlockedApps[key] {
+            if cached {
+                _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
             }
-            unlockedApps.insert(key)
+            return cached
+        }
+        let errManual = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let errEnhanced = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        let supported = (errManual == .success || errEnhanced == .success)
+        if unlockedApps.count >= 64 {
+            let alivePIDs = Set(NSWorkspace.shared.runningApplications.map { $0.processIdentifier })
+            unlockedApps = unlockedApps.filter { alivePIDs.contains($0.key.pid) }
+        }
+        unlockedApps[key] = supported
+        if supported {
             // Give Chromium/Electron renderers a brief moment on first unlock to materialize AXWebArea.
             usleep(90_000)
         }
+        return supported
     }
 
     private func asAXElement(_ val: CFTypeRef?) -> AXUIElement? {
@@ -1223,6 +1232,13 @@ final class CUAHelper {
                     height: round1(Double(originRect.height))
                 ).toDict()
             }
+        }
+
+        if nodes.isEmpty && query.isEmpty {
+            let webSupported = unlockedApps[appInstanceKey(for: win.pid)] ?? false
+            result["hint"] = webSupported
+                ? "window exposed 0 Accessibility nodes; content may be custom-drawn -- use ui_screenshot and ui_act (background click for native controls or background=false for custom-drawn canvas; focus and cursor are restored automatically)"
+                : "window exposed 0 Accessibility nodes (AXManualAccessibility/AXEnhancedUserInterface unsupported); content appears custom-drawn -- use ui_screenshot and ui_act (background click for native controls or background=false for custom-drawn canvas; focus and cursor are restored automatically)"
         }
 
         if includeMenus {
@@ -2089,6 +2105,9 @@ final class CUAHelper {
             if layer < 0 { continue }
             let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
             if alpha <= 0.01 { continue }
+            if let onScreen = info[kCGWindowIsOnscreen as String] as? Bool, !onScreen {
+                continue
+            }
             guard let wid = info[kCGWindowNumber as String] as? Int,
                   let pidNum = info[kCGWindowOwnerPID as String] as? Int32,
                   let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
@@ -2222,7 +2241,86 @@ final class CUAHelper {
         return isSecureAXElement(focusedEl)
     }
 
-    private func tryBackgroundAXPressAtPoint(pid: pid_t, pt: CGPoint) -> String? {
+    private func shouldSkipAXHitRole(_ role: String, at pt: CGPoint) -> Bool {
+        if role == "AXWindow" || role == "AXApplication" || role == "AXScrollArea" || role == "AXWebArea" {
+            return true
+        }
+        // Guard against apps (e.g. WeChat mini-programs) whose AXUIElementCopyElementAtPosition
+        // erroneously returns AXMenuBar for arbitrary in-window coordinates below the menu bar.
+        if (role == "AXMenuBar" || role == "AXMenuBarItem") && pt.y > 40 {
+            return true
+        }
+        return false
+    }
+
+    private func windowBoundsOverlap(_ a: CGRect, _ b: CGRect) -> Bool {
+        let inter = a.intersection(b)
+        if inter.isNull || inter.width < 10 || inter.height < 10 {
+            return false
+        }
+        let minArea = min(a.width * a.height, b.width * b.height)
+        guard minArea > 0 else { return false }
+        return (inter.width * inter.height) / minArea >= 0.5
+    }
+
+    private func collectAXCandidatePIDs(primaryPID: pid_t?, explicitPID: pid_t?, windowBounds: CGRect?, at pt: CGPoint, allowedApps: [String]) throws -> [pid_t] {
+        var pids: [pid_t] = []
+        func appendUnique(_ pid: pid_t) {
+            if pid > 0 && !pids.contains(pid) {
+                pids.append(pid)
+            }
+        }
+        if let ep = explicitPID, ep > 0 {
+            if let running = NSRunningApplication(processIdentifier: ep) {
+                let aName = running.localizedName ?? ""
+                let bName = running.bundleURL?.deletingPathExtension().lastPathComponent ?? aName
+                let bID = running.bundleIdentifier ?? ""
+                try ensureAppPermitted(appName: aName, bundleName: bName, bundleID: bID, allowedApps: allowedApps)
+            }
+            appendUnique(ep)
+        }
+        if let pp = primaryPID, pp > 0 {
+            appendUnique(pp)
+        }
+        // Also discover co-located / child renderer PIDs sharing this window's bounds
+        // (e.g. WeChatAppEx mini-program renderer owning an attached layer-0 window).
+        if let targetBounds = windowBounds, targetBounds.width >= 30, targetBounds.height >= 30,
+           let rawList = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        {
+            var appCache: [pid_t: NSRunningApplication] = [:]
+            for info in rawList {
+                let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+                if layer != 0 { continue }
+                guard let pidNum = info[kCGWindowOwnerPID as String] as? Int32,
+                      pidNum > 0, !pids.contains(pidNum),
+                      let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                      let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                      rect.width >= 30, rect.height >= 30,
+                      rect.contains(pt),
+                      windowBoundsOverlap(targetBounds, rect)
+                else {
+                    continue
+                }
+                let running: NSRunningApplication?
+                if let cached = appCache[pidNum] {
+                    running = cached
+                } else {
+                    let r = NSRunningApplication(processIdentifier: pidNum)
+                    if let r { appCache[pidNum] = r }
+                    running = r
+                }
+                let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? running?.localizedName ?? ""
+                let bundleName = running?.bundleURL?.deletingPathExtension().lastPathComponent ?? ownerName
+                let bundleID = running?.bundleIdentifier ?? ""
+                if isAppPermitted(appName: ownerName, bundleName: bundleName, bundleID: bundleID, allowedApps: allowedApps) {
+                    appendUnique(pidNum)
+                }
+            }
+        }
+        return pids
+    }
+
+    private func tryBackgroundAXActionAtPoint(pid: pid_t, pt: CGPoint, candidateActions: [String]) -> String? {
         let appEl = makeAppAXElement(pid)
         unlockWebAccessibility(appElement: appEl, pid: pid)
         var hit: AXUIElement?
@@ -2231,12 +2329,11 @@ final class CUAHelper {
         else {
             return nil
         }
-        let skipRoles: Set<String> = ["AXWindow", "AXApplication", "AXScrollArea", "AXWebArea"]
         for _ in 0..<5 {
             let role = axString(current, kAXRoleAttribute) ?? ""
-            if !skipRoles.contains(role) && (axBool(current, kAXEnabledAttribute) ?? true) {
+            if !shouldSkipAXHitRole(role, at: pt) && (axBool(current, kAXEnabledAttribute) ?? true) {
                 let actions = axActions(current)
-                for candidateAction in ["AXPress", "AXConfirm", "AXPick"] where actions.contains(candidateAction) {
+                for candidateAction in candidateActions where actions.contains(candidateAction) {
                     if AXUIElementPerformAction(current, candidateAction as CFString) == .success {
                         return candidateAction
                     }
@@ -2249,6 +2346,22 @@ final class CUAHelper {
                 break
             }
             current = parent
+        }
+        return nil
+    }
+
+    private func tryBackgroundAXActionAcrossPIDs(pids: [pid_t], pt: CGPoint, candidateActions: [String]) -> (action: String, pid: pid_t, retried: Bool)? {
+        guard !pids.isEmpty else { return nil }
+        for attempt in 0..<2 {
+            if attempt == 1 {
+                // Retry once after a short settle for AX trees still rebuilding right after navigation.
+                usleep(120_000)
+            }
+            for pid in pids {
+                if let hitAction = tryBackgroundAXActionAtPoint(pid: pid, pt: pt, candidateActions: candidateActions) {
+                    return (hitAction, pid, attempt > 0)
+                }
+            }
         }
         return nil
     }
@@ -2324,14 +2437,24 @@ final class CUAHelper {
         }
     }
 
-    private func resolveScreenPoint(params: [String: Any], allowedApps: [String], background: Bool = false, cachedWin: WindowDTO? = nil) throws -> (CGPoint, pid_t?, Int, TopWindowHit?, String?) {
+    private struct ResolvedPoint {
+        let point: CGPoint
+        let targetPID: pid_t?
+        let targetWindowID: Int
+        let targetWindowBounds: CGRect?
+        let occludedBy: TopWindowHit?
+        let refWarning: String?
+    }
+
+    private func resolveScreenPoint(params: [String: Any], allowedApps: [String], background: Bool = false, cachedWin: WindowDTO? = nil) throws -> ResolvedPoint {
         if let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
             let expectedWID = intParam(params["window_id"]) ?? 0
             let (entry, refWarning) = try lookupRef(ref, allowedApps: allowedApps, expectedWindowID: expectedWID)
             if let frame = axFrame(entry.element) {
                 let pt = CGPoint(x: frame.midX, y: frame.midY)
                 let occ = try checkOcclusion(at: pt, targetPID: entry.pid, targetWindowID: entry.windowID, background: background, allowedApps: allowedApps)
-                return (pt, entry.pid, entry.windowID, occ, refWarning)
+                let bounds: CGRect? = entry.windowBounds.width > 0 ? entry.windowBounds : nil
+                return ResolvedPoint(point: pt, targetPID: entry.pid, targetWindowID: entry.windowID, targetWindowBounds: bounds, occludedBy: occ, refWarning: refWarning)
             }
             throw HelperError(message: "element \(ref) has no screen bounds; call ui_inspect to refresh")
         }
@@ -2360,23 +2483,33 @@ final class CUAHelper {
                 }
                 try ensureAppPermitted(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID, allowedApps: allowedApps)
             }
-            return (pt, shot.pid > 0 ? shot.pid : nil, shot.windowID, occ, nil)
+            let winBounds: CGRect? = shot.windowBounds.width > 0 ? shot.windowBounds : nil
+            return ResolvedPoint(point: pt, targetPID: shot.pid > 0 ? shot.pid : nil, targetWindowID: shot.windowID, targetWindowBounds: winBounds, occludedBy: occ, refWarning: nil)
         }
         if coordSpace == "window" || (coordSpace.isEmpty && hasWindowTarget) {
             let win = try cachedWin ?? resolveTargetWindow(params: params, allowedApps: allowedApps)
             let pt = CGPoint(x: win.bounds.x + x, y: win.bounds.y + y)
             let occ = try checkOcclusion(at: pt, targetPID: win.pid, targetWindowID: win.window_id, background: background, allowedApps: allowedApps)
-            return (pt, win.pid, win.window_id, occ, nil)
+            let winRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+            return ResolvedPoint(point: pt, targetPID: win.pid, targetWindowID: win.window_id, targetWindowBounds: winRect, occludedBy: occ, refWarning: nil)
         }
         let pt = CGPoint(x: x, y: y)
+        // Even in coord_space='screen', honor an explicit window_id/pid/app selector so an
+        // occluding window on top of pt never hijacks the target or suppresses occlusion detection.
+        if hasWindowTarget {
+            let win = try cachedWin ?? resolveTargetWindow(params: params, allowedApps: allowedApps)
+            let occ = try checkOcclusion(at: pt, targetPID: win.pid, targetWindowID: win.window_id, background: background, allowedApps: allowedApps)
+            let winRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+            return ResolvedPoint(point: pt, targetPID: win.pid, targetWindowID: win.window_id, targetWindowBounds: winRect, occludedBy: occ, refWarning: nil)
+        }
         if let top = topWindowAt(pt) {
             try ensureAppPermitted(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID, allowedApps: allowedApps)
-            return (pt, top.pid, top.windowID, nil, nil)
+            return ResolvedPoint(point: pt, targetPID: top.pid, targetWindowID: top.windowID, targetWindowBounds: nil, occludedBy: nil, refWarning: nil)
         }
         if !allowedApps.isEmpty {
             throw HelperError(message: "screen point (\(round1(x)), \(round1(y))) does not hit any permitted application window")
         }
-        return (pt, nil, 0, nil, nil)
+        return ResolvedPoint(point: pt, targetPID: nil, targetWindowID: 0, targetWindowBounds: nil, occludedBy: nil, refWarning: nil)
     }
 
     private func parseModifierFlag(_ raw: String) -> CGEventFlags? {
@@ -2663,28 +2796,52 @@ final class CUAHelper {
             guard let w = doubleParam(ctx.params["width"]), let h = doubleParam(ctx.params["height"]), w > 20, h > 20 else {
                 throw HelperError(message: "resize_window requires numeric 'width' and 'height' (> 20)")
             }
+            let optX = doubleParam(ctx.params["x"])
+            let optY = doubleParam(ctx.params["y"])
+            if (optX != nil) != (optY != nil) {
+                throw HelperError(message: "resize_window requires both 'x' and 'y' when repositioning the window origin")
+            }
             guard let axWin = findAXWindow(for: win) else {
                 throw HelperError(message: "could not access window \(win.window_id) for resize_window; call ui_list_windows to refresh")
-            }
-            if let x = doubleParam(ctx.params["x"]), let y = doubleParam(ctx.params["y"]) {
-                var pt = CGPoint(x: x, y: y)
-                if let ptVal = AXValueCreate(.cgPoint, &pt) {
-                    _ = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, ptVal)
-                }
             }
             var sz = CGSize(width: w, height: h)
             guard let szVal = AXValueCreate(.cgSize, &sz) else {
                 throw HelperError(message: "failed to encode AXSize")
             }
-            let err = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, szVal)
-            if err != .success {
-                throw HelperError(message: "resize_window failed (AX code \(err.rawValue))")
+            let sizeErr = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, szVal)
+            if sizeErr != .success {
+                throw HelperError(message: "resize_window failed (AX code \(sizeErr.rawValue))")
+            }
+            var movedOrigin = false
+            if let x = optX, let y = optY {
+                var pt = CGPoint(x: x, y: y)
+                guard let ptVal = AXValueCreate(.cgPoint, &pt) else {
+                    throw HelperError(message: "failed to encode AXPoint")
+                }
+                let posErr = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, ptVal)
+                if posErr != .success {
+                    throw HelperError(message: "resize_window failed to set position (\(round1(x)), \(round1(y))) (AX code \(posErr.rawValue))")
+                }
+                movedOrigin = true
+                // Re-apply size after moving origin so macOS constrainFrameRect finishes with the requested size.
+                _ = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, szVal)
             }
             detail["background"] = true
-            detail["method"] = "ax_set_size"
+            detail["method"] = movedOrigin ? "ax_set_frame" : "ax_set_size"
             detail["window_id"] = win.window_id
-            detail["width"] = round1(w)
-            detail["height"] = round1(h)
+            if let actual = axFrame(axWin) {
+                detail["x"] = round1(Double(actual.origin.x))
+                detail["y"] = round1(Double(actual.origin.y))
+                detail["width"] = round1(Double(actual.size.width))
+                detail["height"] = round1(Double(actual.size.height))
+            } else {
+                if let x = optX, let y = optY {
+                    detail["x"] = round1(x)
+                    detail["y"] = round1(y)
+                }
+                detail["width"] = round1(w)
+                detail["height"] = round1(h)
+            }
 
         case "minimize_window", "unminimize_window":
             guard let axWin = findAXWindow(for: win) else {
@@ -2803,10 +2960,16 @@ final class CUAHelper {
     }
 
     private func actPointer(_ ctx: ActContext, detail: inout [String: Any], actedWindowID: inout Int) throws {
+        let explicitWID = intParam(ctx.params["window_id"]) ?? 0
+        let explicitPID: pid_t? = intParam(ctx.params["pid"]).flatMap { $0 > 0 ? pid_t($0) : nil }
+
         switch ctx.action {
         case "click", "double_click", "right_click", "move":
-            let (pt, targetPID, targetWID, initialOcc, refWarn) = try resolveScreenPoint(params: ctx.params, allowedApps: ctx.allowedApps, background: ctx.background)
-            if let refWarn { detail["ref_warning"] = refWarn }
+            let res = try resolveScreenPoint(params: ctx.params, allowedApps: ctx.allowedApps, background: ctx.background)
+            let pt = res.point
+            let targetPID = res.targetPID
+            let targetWID = explicitWID > 0 ? explicitWID : res.targetWindowID
+            if let refWarn = res.refWarning { detail["ref_warning"] = refWarn }
             if targetWID > 0 { actedWindowID = targetWID }
             let flags = parseModifiers(ctx.params["modifiers"])
             if ctx.action == "move" {
@@ -2817,29 +2980,76 @@ final class CUAHelper {
                 detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
                 return
             }
-            if ctx.action == "click", ctx.background, flags.isEmpty, let pid = targetPID, pid > 0,
-               let hitAction = tryBackgroundAXPressAtPoint(pid: pid, pt: pt)
-            {
-                detail["background"] = true
-                detail["method"] = "ax_hit_press"
-                detail["ax_action"] = hitAction
-                detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
-                return
+            if ctx.background {
+                let bgOcc: TopWindowHit?
+                if explicitWID > 0 && res.targetWindowID != explicitWID {
+                    bgOcc = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: explicitWID, background: true, allowedApps: ctx.allowedApps)
+                } else {
+                    bgOcc = res.occludedBy
+                }
+                let candPIDs = try collectAXCandidatePIDs(
+                    primaryPID: targetPID,
+                    explicitPID: explicitPID,
+                    windowBounds: res.targetWindowBounds,
+                    at: pt,
+                    allowedApps: ctx.allowedApps
+                )
+                if candPIDs.isEmpty {
+                    let prefix = ctx.backgroundOnly ? "background_only" : "background"
+                    throw HelperError(message: "\(prefix) \(ctx.action) requires a target window, app, pid, or ref")
+                }
+                if ctx.action == "click", flags.isEmpty,
+                   let hit = tryBackgroundAXActionAcrossPIDs(pids: candPIDs, pt: pt, candidateActions: ["AXPress", "AXConfirm", "AXPick"])
+                {
+                    if let occ = bgOcc {
+                        detail["occluded"] = true
+                        detail["occluded_by"] = occ.toDict()
+                    }
+                    detail["background"] = true
+                    detail["method"] = "ax_hit_press"
+                    detail["ax_action"] = hit.action
+                    detail["ax_pid"] = Int(hit.pid)
+                    if hit.retried { detail["ax_retried"] = true }
+                    detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
+                    return
+                }
+                if ctx.action == "right_click", flags.isEmpty,
+                   let hit = tryBackgroundAXActionAcrossPIDs(pids: candPIDs, pt: pt, candidateActions: ["AXShowMenu"])
+                {
+                    if let occ = bgOcc {
+                        detail["occluded"] = true
+                        detail["occluded_by"] = occ.toDict()
+                    }
+                    detail["background"] = true
+                    detail["method"] = "ax_show_menu"
+                    detail["ax_action"] = hit.action
+                    detail["ax_pid"] = Int(hit.pid)
+                    if hit.retried { detail["ax_retried"] = true }
+                    detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
+                    return
+                }
+                let pidDesc = candPIDs.map { String($0) }.joined(separator: ", ")
+                let occNote = bgOcc.map { "; point is occluded by \($0.appName) (pid \($0.pid), window_id \($0.windowID))" } ?? ""
+                let reason: String
+                if ctx.action == "double_click" {
+                    reason = "background double_click has no macOS Accessibility equivalent and macOS drops background CGEvent.postToPid mouse clicks"
+                } else if !flags.isEmpty {
+                    reason = "background \(ctx.action) with modifier keys has no macOS Accessibility equivalent and macOS drops background CGEvent.postToPid mouse clicks"
+                } else {
+                    reason = "background \(ctx.action) found no actionable Accessibility element at (\(round1(Double(pt.x))), \(round1(Double(pt.y)))) (checked pids [\(pidDesc)]); macOS drops background CGEvent.postToPid mouse clicks on AppKit and custom-drawn windows"
+                }
+                let guidance = ctx.backgroundOnly
+                    ? "background_only blocks foreground HID input; use ui_inspect refs for native controls or disable background_only to allow foreground click with automatic focus/cursor restore"
+                    : "retry with background=false (focus and cursor are restored automatically by default) or use ui_inspect refs for native controls"
+                throw HelperError(message: "\(reason)\(occNote); \(guidance)")
             }
-            if ctx.backgroundOnly && (targetPID ?? 0) <= 0 {
-                throw HelperError(message: "background_only \(ctx.action) requires a target window, app, or ref")
-            }
+
             if let pid = targetPID {
-                ctx.activateIfNeeded(pid, nil, false)
+                let axWin: AXUIElement? = targetWID > 0 ? queryWindowByID(targetWID).flatMap { findAXWindow(for: $0) } : nil
+                ctx.activateIfNeeded(pid, axWin, false)
             }
-            let useBG = ctx.background && (targetPID ?? 0) > 0
-            // Re-check occlusion right before posting the pointer event (especially after foreground activation).
-            let postOcc: TopWindowHit?
-            if !useBG {
-                postOcc = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps)
-            } else {
-                postOcc = initialOcc
-            }
+            // Fresh occlusion hit-test right before posting the foreground pointer event.
+            let postOcc = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps)
             if let occ = postOcc {
                 detail["occluded"] = true
                 detail["occluded_by"] = occ.toDict()
@@ -2847,10 +3057,10 @@ final class CUAHelper {
             let button: CGMouseButton = (ctx.action == "right_click") ? .right : .left
             let count: Int64 = (ctx.action == "double_click") ? 2 : 1
             let holdMs = intParam(ctx.params["hold_ms"]) ?? 30
-            postMouseClick(at: pt, button: button, clickCount: count, flags: flags, pid: targetPID, background: useBG, restoreCursor: ctx.restoreCursor, holdMs: holdMs)
-            detail["background"] = useBG
-            if !useBG { detail["foreground_required"] = true }
-            detail["method"] = useBG ? "cg_pid" : "cg_hid"
+            postMouseClick(at: pt, button: button, clickCount: count, flags: flags, pid: targetPID, background: false, restoreCursor: ctx.restoreCursor, holdMs: holdMs)
+            detail["background"] = false
+            detail["foreground_required"] = true
+            detail["method"] = "cg_hid"
             detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
 
         case "drag":
@@ -2859,18 +3069,23 @@ final class CUAHelper {
             }
             let coordSpace = ((ctx.params["coord_space"] as? String) ?? "").lowercased()
             var cachedWin: WindowDTO?
-            if coordSpace == "window" || (coordSpace.isEmpty && hasExplicitWindowSelector(ctx.params)) {
+            if hasExplicitWindowSelector(ctx.params) && coordSpace != "image" {
                 cachedWin = try resolveTargetWindow(params: ctx.params, allowedApps: ctx.allowedApps)
             }
             var p1Params = ctx.params
             p1Params["x"] = fx; p1Params["y"] = fy
             var p2Params = ctx.params
             p2Params["x"] = tx; p2Params["y"] = ty
-            let (startPt, targetPID, targetWID, _, _) = try resolveScreenPoint(params: p1Params, allowedApps: ctx.allowedApps, background: false, cachedWin: cachedWin)
-            let (endPt, _, _, _, _) = try resolveScreenPoint(params: p2Params, allowedApps: ctx.allowedApps, background: false, cachedWin: cachedWin)
+            let res1 = try resolveScreenPoint(params: p1Params, allowedApps: ctx.allowedApps, background: false, cachedWin: cachedWin)
+            let res2 = try resolveScreenPoint(params: p2Params, allowedApps: ctx.allowedApps, background: false, cachedWin: cachedWin)
+            let startPt = res1.point
+            let endPt = res2.point
+            let targetPID = res1.targetPID
+            let targetWID = explicitWID > 0 ? explicitWID : res1.targetWindowID
             if targetWID > 0 { actedWindowID = targetWID }
             if let pid = targetPID {
-                ctx.activateIfNeeded(pid, nil, ctx.explicitActivate ?? true)
+                let axWin: AXUIElement? = targetWID > 0 ? queryWindowByID(targetWID).flatMap { findAXWindow(for: $0) } : nil
+                ctx.activateIfNeeded(pid, axWin, ctx.explicitActivate ?? true)
             }
             if let occ = try checkOcclusion(at: startPt, targetPID: targetPID, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps) {
                 detail["occluded"] = true
@@ -2898,29 +3113,59 @@ final class CUAHelper {
             detail["to"] = ["x": round1(Double(endPt.x)), "y": round1(Double(endPt.y))]
 
         case "scroll":
-            let (pt, targetPID, targetWID, occ, refWarn) = try resolveScreenPoint(params: ctx.params, allowedApps: ctx.allowedApps, background: ctx.background)
-            if let refWarn { detail["ref_warning"] = refWarn }
+            let res = try resolveScreenPoint(params: ctx.params, allowedApps: ctx.allowedApps, background: ctx.background)
+            let pt = res.point
+            let targetPID = res.targetPID
+            let targetWID = explicitWID > 0 ? explicitWID : res.targetWindowID
+            if let refWarn = res.refWarning { detail["ref_warning"] = refWarn }
             if targetWID > 0 { actedWindowID = targetWID }
             let dx = Int32(intParam(ctx.params["dx"]) ?? 0)
             let dy = Int32(intParam(ctx.params["dy"]) ?? -5)
-            if ctx.backgroundOnly && (targetPID ?? 0) <= 0 {
+
+            var scrollPID = targetPID
+            if let ep = explicitPID, ep > 0 {
+                if let running = NSRunningApplication(processIdentifier: ep) {
+                    let aName = running.localizedName ?? ""
+                    let bName = running.bundleURL?.deletingPathExtension().lastPathComponent ?? aName
+                    let bID = running.bundleIdentifier ?? ""
+                    try ensureAppPermitted(appName: aName, bundleName: bName, bundleID: bID, allowedApps: ctx.allowedApps)
+                }
+                scrollPID = ep
+            }
+
+            if ctx.backgroundOnly && (scrollPID ?? 0) <= 0 {
                 throw HelperError(message: "background_only scroll requires a target window, app, or ref")
             }
-            if let occ {
-                detail["occluded"] = true
-                detail["occluded_by"] = occ.toDict()
-            }
-            let useBG = ctx.background && (targetPID ?? 0) > 0
-            if useBG, let pid = targetPID {
+            let useBG = ctx.background && (scrollPID ?? 0) > 0
+            if useBG, let pid = scrollPID {
+                let bgOcc: TopWindowHit?
+                if explicitWID > 0 && res.targetWindowID != explicitWID {
+                    bgOcc = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: explicitWID, background: true, allowedApps: ctx.allowedApps)
+                } else {
+                    bgOcc = res.occludedBy
+                }
+                if let occ = bgOcc {
+                    detail["occluded"] = true
+                    detail["occluded_by"] = occ.toDict()
+                }
                 if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
                     ev.location = pt
                     ev.postToPid(pid)
                 }
                 detail["background"] = true
                 detail["method"] = "cg_pid_scroll"
+                detail["scroll_pid"] = Int(pid)
+                detail["delivery_note"] = "cg_pid_scroll delivery varies by app on macOS; verify with screenshot_after or retry with background=false if content did not scroll"
             } else {
                 let prevLoc = CGEvent(source: nil)?.location
-                if let pid = targetPID { ctx.activateIfNeeded(pid, nil, false) }
+                if let pid = targetPID {
+                    let axWin: AXUIElement? = targetWID > 0 ? queryWindowByID(targetWID).flatMap { findAXWindow(for: $0) } : nil
+                    ctx.activateIfNeeded(pid, axWin, false)
+                }
+                if let occ = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps) {
+                    detail["occluded"] = true
+                    detail["occluded_by"] = occ.toDict()
+                }
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
                 usleep(25_000)
                 if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
@@ -3033,26 +3278,63 @@ final class CUAHelper {
             }
             ctx.activateIfNeeded(entry.pid, nil, false)
             let focusErr = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            if (!ctx.background || focusErr != .success), let frame = axFrame(entry.element) {
+            if !ctx.background, let frame = axFrame(entry.element) {
                 let pt = CGPoint(x: frame.midX, y: frame.midY)
-                if !ctx.background {
-                    _ = try checkOcclusion(at: pt, targetPID: entry.pid, targetWindowID: entry.windowID, background: false, allowedApps: ctx.allowedApps)
+                if let occ = try checkOcclusion(at: pt, targetPID: entry.pid, targetWindowID: entry.windowID, background: false, allowedApps: ctx.allowedApps) {
+                    detail["occluded"] = true
+                    detail["occluded_by"] = occ.toDict()
                 }
-                postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: entry.pid, background: ctx.background, restoreCursor: ctx.restoreCursor)
+                postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: entry.pid, background: false, restoreCursor: ctx.restoreCursor)
+            } else if ctx.background && focusErr != .success {
+                _ = performPrimaryAXAction(entry.element)
             }
         } else if ctx.params["x"] != nil && ctx.params["y"] != nil {
-            let (pt, pid, targetWID, _, _) = try resolveScreenPoint(params: ctx.params, allowedApps: ctx.allowedApps, background: ctx.background)
+            let explicitWID = intParam(ctx.params["window_id"]) ?? 0
+            let explicitPID: pid_t? = intParam(ctx.params["pid"]).flatMap { $0 > 0 ? pid_t($0) : nil }
+            let res = try resolveScreenPoint(params: ctx.params, allowedApps: ctx.allowedApps, background: ctx.background)
+            let pt = res.point
+            let pid = res.targetPID
+            let targetWID = explicitWID > 0 ? explicitWID : res.targetWindowID
+            if let refWarn = res.refWarning { detail["ref_warning"] = refWarn }
             if targetWID > 0 { actedWindowID = targetWID }
             targetPID = pid
-            if ctx.backgroundOnly && (pid ?? 0) <= 0 {
+            if ctx.backgroundOnly && (pid ?? 0) <= 0 && (explicitPID ?? 0) <= 0 {
                 throw HelperError(message: "background_only type requires a target window, app, or ref")
             }
             if let pid, pid > 0, isSecureElementAtPoint(pid: pid, pt: pt) {
                 throw HelperError(message: "refusing to type into secure password field at (\(round1(Double(pt.x))), \(round1(Double(pt.y))))")
             }
-            if let pid { ctx.activateIfNeeded(pid, nil, false) }
-            let clickBG = ctx.background && (pid ?? 0) > 0
-            postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: pid, background: clickBG, restoreCursor: ctx.restoreCursor)
+            if ctx.background {
+                let candPIDs = try collectAXCandidatePIDs(
+                    primaryPID: pid,
+                    explicitPID: explicitPID,
+                    windowBounds: res.targetWindowBounds,
+                    at: pt,
+                    allowedApps: ctx.allowedApps
+                )
+                if let hit = tryBackgroundAXActionAcrossPIDs(pids: candPIDs, pt: pt, candidateActions: ["AXPress", "AXConfirm", "AXPick"]) {
+                    targetPID = hit.pid
+                    detail["focus_method"] = "ax_hit_press"
+                    detail["ax_pid"] = Int(hit.pid)
+                    if hit.retried { detail["ax_retried"] = true }
+                } else {
+                    let occNote = res.occludedBy.map { "; point is occluded by \($0.appName) (pid \($0.pid), window_id \($0.windowID))" } ?? ""
+                    let guidance = ctx.backgroundOnly
+                        ? "background_only blocks foreground click; omit x/y to type at the current caret or use ref/set_value"
+                        : "retry with background=false to move the caret via click, or omit x/y to type at the current caret in the background"
+                    throw HelperError(message: "background type at (\(round1(Double(pt.x))), \(round1(Double(pt.y)))) could not focus an Accessibility element (macOS drops background CGEvent.postToPid clicks)\(occNote); \(guidance)")
+                }
+            } else {
+                if let pid {
+                    let axWin: AXUIElement? = targetWID > 0 ? queryWindowByID(targetWID).flatMap { findAXWindow(for: $0) } : nil
+                    ctx.activateIfNeeded(pid, axWin, false)
+                }
+                if let occ = try checkOcclusion(at: pt, targetPID: pid, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps) {
+                    detail["occluded"] = true
+                    detail["occluded_by"] = occ.toDict()
+                }
+                postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: pid, background: false, restoreCursor: ctx.restoreCursor)
+            }
         } else if hasExplicitWindowSelector(ctx.params) {
             let win = try resolveTargetWindow(params: ctx.params, allowedApps: ctx.allowedApps)
             targetPID = win.pid
@@ -3308,18 +3590,43 @@ final class CUAHelper {
                 detail["method"] = axMethod
                 detail["ref"] = ref
             } else if fallbackClick, let frame = axFrame(entry.element) {
-                activateIfNeeded(pid: entry.pid)
                 let pt = CGPoint(x: frame.midX, y: frame.midY)
-                if let occ = try checkOcclusion(at: pt, targetPID: entry.pid, targetWindowID: entry.windowID, background: background, allowedApps: allowedApps) {
-                    detail["occluded"] = true
-                    detail["occluded_by"] = occ.toDict()
+                if background {
+                    let candPIDs = try collectAXCandidatePIDs(
+                        primaryPID: entry.pid,
+                        explicitPID: nil,
+                        windowBounds: entry.windowBounds.width > 0 ? entry.windowBounds : nil,
+                        at: pt,
+                        allowedApps: allowedApps
+                    )
+                    if let hit = tryBackgroundAXActionAcrossPIDs(pids: candPIDs, pt: pt, candidateActions: ["AXPress", "AXConfirm", "AXPick"]) {
+                        detail["background"] = true
+                        detail["method"] = "ax_hit_press"
+                        detail["ax_action"] = hit.action
+                        detail["ax_pid"] = Int(hit.pid)
+                        if hit.retried { detail["ax_retried"] = true }
+                        detail["ref"] = ref
+                        detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
+                    } else {
+                        let guidance = backgroundOnly
+                            ? "background_only blocks foreground fallback click; disable background_only to allow foreground click"
+                            : "retry with background=false to allow foreground fallback click (focus and cursor are restored automatically)"
+                        throw HelperError(message: "AXPress on \(ref) failed (code \(err.rawValue)) and macOS drops background CGEvent.postToPid fallback clicks; \(guidance)")
+                    }
+                } else {
+                    let axWin: AXUIElement? = entry.windowID > 0 ? queryWindowByID(entry.windowID).flatMap { findAXWindow(for: $0) } : nil
+                    activateIfNeeded(pid: entry.pid, axWin: axWin, force: false)
+                    if let occ = try checkOcclusion(at: pt, targetPID: entry.pid, targetWindowID: entry.windowID, background: false, allowedApps: allowedApps) {
+                        detail["occluded"] = true
+                        detail["occluded_by"] = occ.toDict()
+                    }
+                    postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: entry.pid, background: false, restoreCursor: restoreCursor)
+                    detail["background"] = false
+                    detail["foreground_required"] = true
+                    detail["method"] = "fallback_click"
+                    detail["ref"] = ref
+                    detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
                 }
-                postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: entry.pid, background: background, restoreCursor: restoreCursor)
-                detail["background"] = background
-                if !background { detail["foreground_required"] = true }
-                detail["method"] = "fallback_click"
-                detail["ref"] = ref
-                detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
             } else {
                 throw HelperError(message: "AXPress on \(ref) failed (code \(err.rawValue))")
             }
@@ -3381,6 +3688,11 @@ final class CUAHelper {
         var postParams = params
         if actedWindowID > 0 {
             postParams["window_id"] = actedWindowID
+            postParams.removeValue(forKey: "pid")
+            postParams.removeValue(forKey: "app")
+            if let rw = resolvedWindow, rw.window_id != actedWindowID {
+                resolvedWindow = nil
+            }
         }
         // Re-fetch window frame once after move/resize so post-action inspect/screenshot sees fresh bounds.
         if action == "move_window" || action == "resize_window" || action == "unminimize_window" {
@@ -3545,6 +3857,14 @@ final class CUAHelper {
 
         let nodeDict = UINodeDTO(ref: "s1:e1", role: "AXButton", title: "OK", depth: 1).toDict()
         try assertCheck((nodeDict["ref"] as? String) == "s1:e1" && (nodeDict["role"] as? String) == "AXButton", "dto_direct_todict")
+
+        // 6. Bogus in-window AXMenuBar hit filtering and co-located renderer overlap detection.
+        try assertCheck(shouldSkipAXHitRole("AXMenuBar", at: CGPoint(x: 200, y: 120)), "skip_menubar_below_top")
+        try assertCheck(shouldSkipAXHitRole("AXMenuBarItem", at: CGPoint(x: 200, y: 80)), "skip_menubar_item_below_top")
+        try assertCheck(!shouldSkipAXHitRole("AXMenuBar", at: CGPoint(x: 200, y: 12)), "allow_real_menubar_top")
+        try assertCheck(!shouldSkipAXHitRole("AXButton", at: CGPoint(x: 200, y: 120)), "allow_button_in_window")
+        try assertCheck(windowBoundsOverlap(CGRect(x: 100, y: 100, width: 414, height: 736), CGRect(x: 100, y: 100, width: 414, height: 736)), "overlap_same_bounds")
+        try assertCheck(!windowBoundsOverlap(CGRect(x: 100, y: 100, width: 414, height: 736), CGRect(x: 600, y: 100, width: 414, height: 736)), "overlap_disjoint_bounds")
 
         return ["ok": true, "checks": checks]
     }

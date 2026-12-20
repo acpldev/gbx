@@ -186,6 +186,7 @@ type uiScreenshotArgs struct {
 	MaxDim          *int         `json:"max_dim"`
 	Format          string       `json:"format"`
 	Quality         *float64     `json:"quality"`
+	BackgroundOnly  *bool        `json:"background_only"`
 }
 
 type uiActArgs struct {
@@ -213,6 +214,7 @@ type uiActArgs struct {
 	Modifiers       []string `json:"modifiers"`
 	MenuPath        []string `json:"menu_path"`
 	Background      *bool    `json:"background"`
+	BackgroundOnly  *bool    `json:"background_only"`
 	Activate        *bool    `json:"activate"`
 	RestoreFocus    *bool    `json:"restore_focus"`
 	RestoreCursor   *bool    `json:"restore_cursor"`
@@ -374,13 +376,17 @@ func (s *Server) registerCUATools() {
 				Type:        "number",
 				Description: "JPEG encoding quality between 0.3 and 1.0 (default 0.85).",
 			},
+			"background_only": {
+				Type:        "boolean",
+				Description: "Require strictly background capture for this call (cannot disable server --background-only).",
+			},
 		}),
 		Annotations: readOnlyAnnotations("Capture Window Screenshot"),
 	}, s.toolUIScreenshot)
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_act",
-		Description: "Perform a desktop UI action on macOS or Windows. Background-first by default: prefers Accessibility / UI Automation actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles (prefer sN:eM) or window_id, background AX/UIA hit-testing for coordinate 'click', background menu shortcuts for 'hotkey', and PID/window-targeted 'scroll'/'type' without moving the cursor or touching the clipboard. Actions that require hardware HID ('drag', 'move', or explicit activate=true / background=false) report foreground_required=true, restore focus/cursor afterward by default, and are blocked under --background-only. Supports 'drag' with either (from_x, from_y, to_x, to_y) or (x, y, dx, dy), plus screenshot_after/inspect_after.",
+		Description: "Perform a desktop UI action on macOS or Windows. Background-first by default: prefers Accessibility / UI Automation actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles (prefer sN:eM) or window_id, background AX/UIA hit-testing for coordinate 'click' (with automatic overlapping renderer PID discovery and one-shot tree-rebuild retry; on macOS, custom-drawn points without an AX element return an actionable error instead of silently dropping cg_pid mouse events), background menu shortcuts for 'hotkey', and PID/window-targeted 'type'/'scroll'. Pass background_only=true per call (or server --background-only) to strictly forbid foreground activation/HID. Actions requiring foreground HID ('drag', 'move', or background=false/activate=true) report foreground_required=true and automatically restore focus/cursor by default. Supports 'drag' with either (from_x, from_y, to_x, to_y) or (x, y, dx, dy), plus screenshot_after/inspect_after.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
@@ -393,11 +399,11 @@ func (s *Server) registerCUATools() {
 			},
 			"window_id": {
 				Type:        "integer",
-				Description: "Target window_id from ui_list_windows.",
+				Description: "Target window_id from ui_list_windows (always takes precedence for bounds, occlusion, and screenshot_after).",
 			},
 			"pid": {
 				Type:        "integer",
-				Description: "Target process ID when window_id is omitted.",
+				Description: "Target process ID when window_id is omitted, or optional child renderer PID paired with window_id for AX hit-testing.",
 			},
 			"app": {
 				Type:        "string",
@@ -449,7 +455,11 @@ func (s *Server) registerCUATools() {
 			},
 			"background": {
 				Type:        "boolean",
-				Description: "Run in background without stealing focus or moving the physical mouse (default true). Set false or activate=true only when an app ignores background AX/UIA/PID events.",
+				Description: "Run in background without stealing focus or moving the physical mouse (default true). Set false or activate=true when targeting custom-drawn surfaces without AX elements.",
+			},
+			"background_only": {
+				Type:        "boolean",
+				Description: "Enforce strict background-only mode for this call (blocks activate/raise/drag/move/paste/foreground fallback; cannot weaken server --background-only).",
 			},
 			"activate": {
 				Type:        "boolean",
@@ -811,6 +821,9 @@ func (a *uiScreenshotArgs) toParams() map[string]any {
 	if a.Quality != nil {
 		params["quality"] = *a.Quality
 	}
+	if a.BackgroundOnly != nil {
+		params["background_only"] = *a.BackgroundOnly
+	}
 	return params
 }
 
@@ -818,6 +831,9 @@ func (s *Server) toolUIScreenshot(ctx context.Context, raw json.RawMessage) (too
 	var args uiScreenshotArgs
 	if err := decodeStrictCUAArgs(raw, &args); err != nil {
 		return toolOutput{}, err
+	}
+	if s.backgroundOnly && args.BackgroundOnly != nil && !*args.BackgroundOnly {
+		return toolOutput{}, errors.New("background_only=false cannot override server --background-only mode")
 	}
 	if args.WindowID != nil && *args.WindowID <= 0 {
 		return toolOutput{}, fmt.Errorf("window_id must be a positive integer, got %d", *args.WindowID)
@@ -976,6 +992,9 @@ func (a *uiActArgs) toParams(action string) (map[string]any, error) {
 	if a.Background != nil {
 		params["background"] = *a.Background
 	}
+	if a.BackgroundOnly != nil {
+		params["background_only"] = *a.BackgroundOnly
+	}
 	if a.Activate != nil {
 		params["activate"] = *a.Activate
 	}
@@ -1047,11 +1066,17 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 	if !validUIActActionSet[action] {
 		return toolOutput{}, unsupportedUIActionError(action)
 	}
+	if s.backgroundOnly && args.BackgroundOnly != nil && !*args.BackgroundOnly {
+		return toolOutput{}, errors.New("background_only=false cannot override server --background-only mode")
+	}
 	if args.WindowID != nil && *args.WindowID <= 0 {
 		return toolOutput{}, fmt.Errorf("window_id must be a positive integer, got %d", *args.WindowID)
 	}
 	if args.PID != nil && *args.PID <= 0 {
 		return toolOutput{}, fmt.Errorf("pid must be a positive integer, got %d", *args.PID)
+	}
+	if action == "resize_window" && (args.X != nil) != (args.Y != nil) {
+		return toolOutput{}, errors.New("resize_window requires both 'x' and 'y' when repositioning the window origin")
 	}
 
 	wid := derefInt(args.WindowID)
@@ -1070,7 +1095,8 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 		return toolOutput{}, fmt.Errorf("ui ref %q belongs to a blocked or non-permitted application", strings.TrimSpace(ref))
 	}
 
-	if s.backgroundOnly {
+	effectiveBackgroundOnly := s.backgroundOnly || (args.BackgroundOnly != nil && *args.BackgroundOnly)
+	if effectiveBackgroundOnly {
 		if action == "activate" || action == "raise" {
 			return toolOutput{}, fmt.Errorf("action %q requires foreground activation, which is blocked in --background-only mode", action)
 		}
@@ -1101,7 +1127,7 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 	if err != nil {
 		return toolOutput{}, err
 	}
-	if s.backgroundOnly {
+	if effectiveBackgroundOnly {
 		params["background"] = true
 		params["activate"] = false
 		params["background_only"] = true
