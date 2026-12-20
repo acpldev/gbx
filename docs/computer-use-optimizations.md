@@ -49,9 +49,65 @@ and require profiling/observation on live macOS hardware.
 
 1. `SCDisplay.width/height` units in `cua_helper_darwin.swift` (`captureWithScreenCaptureKit`); compare against `CGDisplayModeGetPixelWidth` on Retina macOS before removing `* displayScale`.
 2. Whether `SCShareableContent` completion can progress while the main thread blocks in `sem.wait`. The observable symptom is `capture_engine` falling back to `screencapture` on slow apps.
-3. Real `postToPid` delivery rate for mouse and scroll events across Electron, AppKit, and Metal apps (and parent-vs-child PID cases such as WeChat / `WeChatAppEx`).
+3. ~~Real `postToPid` delivery rate for mouse and scroll events across Electron, AppKit, and Metal apps (and parent-vs-child PID cases such as WeChat / `WeChatAppEx`)~~ **answered 2026-12-20, see "Retest on v1.0.0-21"**: mouse delivery is ~0 on the AppKit and WeChat targets tested, keyboard delivery is reliable.
 4. Whether empirical waits (`usleep(90_000)` on Web-Area unlock and `120_000`/`60_000` on app activation) can be replaced by event-driven readiness.
 5. `CGWindowListCopyWindowInfo` cost with `include_offscreen=true` during Go's `--allow-app` pre-check.
 6. Whether `kCGWindowName` is already empty without Screen Recording permission (decides whether `ui_list_windows` can leak titles).
 7. `opInspectMenubar`'s `concurrentPerform` concurrency upper bound (note: ref numbering determinism was fixed by sorting `foundBars` by original candidate index).
 8. `is_on_screen` accuracy for attached/child windows (e.g. WeChat mini-program `com.tencent.flue.WeApp` reporting `is_on_screen: false` while visibly rendered).
+
+## Retest on v1.0.0-21 (2026-12-20)
+
+Helper binary `~/.local/bin/gbx` 1.0.0-21, server flags
+`gbx mcp-server --computer-use-only --lock-workspaces` (no `--background-only`). Targets:
+WeChat main window `76371` (pid 50006), 小鸡选房 mini-program window `77983` (owner pid 50006,
+renderer pid 50018, own window `77982` reported `is_on_screen: false`), and a scratch TextEdit
+document opened with `open -g`.
+
+Shipped and confirmed working:
+
+- Item 18 (occlusion reporting): a background click on a point under the terminal returned
+  `{"occluded": true, "occluded_by": {"app": "iTerm2", "pid": 72527, "window_id": 77909}}`.
+  The earlier "silent no-op" reading of the crawl was this occlusion; covered-window calls
+  return `occluded` rather than failing silently.
+- Item 14 (`foreground_required` / `method` reporting): present on the act results.
+- Background `ui_screenshot` via ScreenCaptureKit, `move_window` (`ax_set_position`) and
+  `resize_window` (`ax_set_size`) never changed the frontmost app (iTerm2 throughout).
+- Background `type` reaches an unfocused window: `method: unicode_keystrokes` inserted text into
+  the TextEdit document while iTerm2 stayed frontmost.
+
+New findings, not yet in the priority table:
+
+- **`cg_pid` mouse events are silently dropped.** Three independent targets: the WeChat sidebar
+  and chat-list rows (identical `screenshot_after` bytes 111223 → 111223 across two clicks), and
+  TextEdit, where a click below the first line left the insertion point at document start, so
+  typing produced `Xseed line`. The result reports success with no error field. This closes
+  measurement item 3 for AppKit and WeChat custom-drawn content: keyboard posting works, mouse
+  posting does not.
+- **`ax_hit_press` is the one background path that does drive a mini-program.** Passing the
+  renderer pid (`pid: 50018`) made `ui_act click` resolve an Accessibility element at the screen
+  point and `AXPress` it, switching the native tabBar from 首页 to 我的 and back. Elements WeChat
+  draws itself are reachable; page content is not.
+- **Mini-program page content has no Accessibility presence at all.** `AXManualAccessibility` on
+  pid 50018 returns -25205 (`kAXErrorAttributeUnsupported`) and `AXEnhancedUserInterface`
+  returns -25208 (`kAXErrorNotImplemented`), so the Chromium unlock in item 22 has nothing to
+  switch on. `ui_inspect` gives 0 nodes for `77983` and fails for `77982`; a direct
+  `AXUIElementCopyElementAtPosition` on pid 50006 and pid 50018 returns `AXMenuBar` for every
+  point inside the window. Content taps therefore need foreground HID input.
+- **`ax_hit_press` misses on the first attempt after a navigation.** The same point returns
+  `method: cg_pid` once and `method: ax_hit_press` on an immediate retry, presumably while the
+  tree is rebuilt. A crawl driver must retry once on a non-AX method instead of trusting the
+  first result.
+- **The occlusion check consults a stale window list.** Activity Monitor (pid 14283, window
+  78003) was opened after the last `ui_list_windows`; clicks on points under it returned
+  `method: cg_pid` with no `occluded` field, while clicks below its bottom edge succeeded. The
+  check needs a fresh hit test at act time.
+- **`resize_window` ignores `x`/`y`.** Passing width, height, x and y applied only the size
+  (`ax_set_size`); a separate `move_window` was required. Either honour the origin or drop the
+  fields from that action.
+- **`screenshot_after` can capture the wrong window.** With `window_id: 77983` and
+  `pid: 50018` on a scroll, the returned image was of iTerm2 (`window_id: 77909`, the frontmost
+  window). The pid appears to win over the explicit window id.
+- **`background_only` is server-flag only.** `ui_act` rejects it as `json: unknown field
+  "background_only"`, so strict mode cannot be requested per call; `ui_act` reads only
+  `s.backgroundOnly` and strict decoding rejects the extra field.
