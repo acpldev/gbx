@@ -161,7 +161,10 @@ type uiInspectArgs struct {
 	IncludeMenus       *bool  `json:"include_menus"`
 	MaxDepth           *int   `json:"max_depth"`
 	MaxNodes           *int   `json:"max_nodes"`
+	MaxTextLength      *int   `json:"max_text_length"`
 	SubroleRoot        string `json:"subrole_root"`
+	RoleRoot           string `json:"role_root"`
+	WebOnly            *bool  `json:"web_only"`
 	RecordSnapshot     *bool  `json:"record_snapshot"`
 	PreserveLatestRefs *bool  `json:"preserve_latest_refs"`
 }
@@ -307,11 +310,23 @@ func (s *Server) registerCUATools() {
 			},
 			"max_nodes": {
 				Type:        "integer",
-				Description: "Maximum returned nodes (default 200, max 500).",
+				Description: "Maximum returned nodes (default 200, max 1000).",
+			},
+			"max_text_length": {
+				Type:        "integer",
+				Description: "Maximum character length per node text field (title/description/value; default 180 on macOS / 160 on Windows, range 40-4000). Increase when reading long webpage text.",
 			},
 			"subrole_root": {
 				Type:        "string",
 				Description: "Optional Accessibility subrole subtree root (e.g. 'iOSContentGroup').",
+			},
+			"role_root": {
+				Type:        "string",
+				Description: "Optional Accessibility / UIA role subtree root (e.g. 'AXWebArea' on macOS, 'Document' on Windows, or portable 'web') to skip outer browser chrome and inspect the largest matching subtree directly.",
+			},
+			"web_only": {
+				Type:        "boolean",
+				Description: "Shortcut for browser/Electron windows: jump straight to the largest visible webpage subtree (AXWebArea on macOS, Document on Windows), skip browser chrome, and return web_url/web_title when available.",
 			},
 		}),
 		Annotations: readOnlyAnnotations("Inspect Window UI Tree"),
@@ -506,6 +521,7 @@ func (s *Server) registerCUATools() {
 		Annotations: mutatingAnnotations("Perform Desktop UI Action", true, false),
 	}, s.toolUIAct)
 
+	s.registerBrowserTools()
 	s.registerMobileTools()
 }
 
@@ -705,8 +721,17 @@ func (a *uiInspectArgs) toParams() map[string]any {
 	if a.MaxNodes != nil {
 		params["max_nodes"] = *a.MaxNodes
 	}
+	if a.MaxTextLength != nil {
+		params["max_text_length"] = *a.MaxTextLength
+	}
 	if s := strings.TrimSpace(a.SubroleRoot); s != "" {
 		params["subrole_root"] = s
+	}
+	if s := strings.TrimSpace(a.RoleRoot); s != "" {
+		params["role_root"] = s
+	}
+	if a.WebOnly != nil {
+		params["web_only"] = *a.WebOnly
 	}
 	if a.RecordSnapshot != nil {
 		params["record_snapshot"] = *a.RecordSnapshot
@@ -731,6 +756,18 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 	}
 	if args.PID != nil && *args.PID <= 0 {
 		return "", fmt.Errorf("pid must be a positive integer, got %d", *args.PID)
+	}
+	if args.MaxDepth != nil && *args.MaxDepth <= 0 {
+		return "", fmt.Errorf("max_depth must be a positive integer, got %d", *args.MaxDepth)
+	}
+	if args.MaxNodes != nil && *args.MaxNodes <= 0 {
+		return "", fmt.Errorf("max_nodes must be a positive integer, got %d", *args.MaxNodes)
+	}
+	if args.MaxTextLength != nil && *args.MaxTextLength <= 0 {
+		return "", fmt.Errorf("max_text_length must be a positive integer, got %d", *args.MaxTextLength)
+	}
+	if strings.TrimSpace(args.SubroleRoot) != "" && (strings.TrimSpace(args.RoleRoot) != "" || (args.WebOnly != nil && *args.WebOnly)) {
+		return "", errors.New("subrole_root cannot be combined with role_root or web_only")
 	}
 
 	params := args.toParams()

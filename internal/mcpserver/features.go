@@ -357,9 +357,14 @@ func outputSchemaFor(name string) *JSONSchema {
 		}, "accessibility", "screen_recording", "windows")
 	case "ui_inspect":
 		schema = schemaObj(map[string]JSONSchema{
-			"snapshot":   schemaInt,
-			"node_count": schemaInt,
-			"truncated":  schemaBool,
+			"snapshot":        schemaInt,
+			"node_count":      schemaInt,
+			"truncated":       schemaBool,
+			"role_root":       schemaStr,
+			"role_root_found": schemaBool,
+			"web_url":         schemaStr,
+			"web_title":       schemaStr,
+			"hint":            schemaStr,
 			"nodes": schemaArr(schemaObj(map[string]JSONSchema{
 				"ref":         schemaStr,
 				"role":        schemaStr,
@@ -393,6 +398,39 @@ func outputSchemaFor(name string) *JSONSchema {
 				"box":   schemaArr(JSONSchema{Type: "number"}),
 			})),
 		}, "image_width", "image_height", "scale_x", "scale_y", "mime_type")
+	case "browser_read_page":
+		schema = schemaObj(map[string]JSONSchema{
+			"browser":          schemaStr,
+			"bundle_id":        schemaStr,
+			"window_index":     schemaInt,
+			"tab_index":        schemaInt,
+			"title":            schemaStr,
+			"url":              schemaStr,
+			"format":           schemaStr,
+			"selector":         schemaStr,
+			"matched_count":    schemaInt,
+			"content":          schemaStr,
+			"total_chars":      schemaInt,
+			"offset":           schemaInt,
+			"returned_chars":   schemaInt,
+			"truncated":        schemaBool,
+			"source_truncated": schemaBool,
+			"next_offset":      schemaInt,
+			"links": schemaArr(schemaObj(map[string]JSONSchema{
+				"text": schemaStr,
+				"href": schemaStr,
+			}, "text", "href")),
+			"tabs": schemaArr(schemaObj(map[string]JSONSchema{
+				"window_index": schemaInt,
+				"tab_index":    schemaInt,
+				"active":       schemaBool,
+				"title":        schemaStr,
+				"url":          schemaStr,
+			}, "window_index", "tab_index", "active", "title", "url")),
+			"tab_count": schemaInt,
+			"fallback":  schemaStr,
+			"hint":      schemaStr,
+		}, "browser", "bundle_id")
 	case "mobile_list_devices":
 		schema = schemaObj(map[string]JSONSchema{
 			"capabilities": schemaObj(map[string]JSONSchema{

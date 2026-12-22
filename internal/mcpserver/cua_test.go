@@ -127,7 +127,7 @@ func TestComputerUseDisabledByDefaultAndOptInWithAllowlist(t *testing.T) {
 	defaultHost := startTestServer(t, mcpserver.Config{Workspaces: []string{repo}}, nil)
 	defaultHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
 	defaultTools := string(defaultHost.call("tools/list", nil).Result)
-	for _, name := range []string{"ui_list_windows", "ui_inspect", "ui_screenshot", "ui_act"} {
+	for _, name := range []string{"ui_list_windows", "ui_inspect", "ui_screenshot", "ui_act", "browser_read_page"} {
 		if strings.Contains(defaultTools, `"`+name+`"`) {
 			t.Fatalf("computer use tool %s must not be registered by default", name)
 		}
@@ -171,7 +171,7 @@ func TestComputerUseDisabledByDefaultAndOptInWithAllowlist(t *testing.T) {
 	for _, tool := range listed.Tools {
 		roMap[tool.Name] = tool.Annotations.ReadOnlyHint
 	}
-	for _, ro := range []string{"ui_list_windows", "ui_inspect", "ui_screenshot"} {
+	for _, ro := range []string{"ui_list_windows", "ui_inspect", "ui_screenshot", "browser_read_page"} {
 		if !roMap[ro] {
 			t.Fatalf("expected %s to have readOnlyHint=true", ro)
 		}
@@ -328,6 +328,7 @@ func TestComputerUseOnlyMode(t *testing.T) {
 		"ui_inspect":          true,
 		"ui_screenshot":       true,
 		"ui_act":              true,
+		"browser_read_page":   true,
 		"mobile_list_devices": true,
 		"mobile_inspect":      true,
 		"mobile_screenshot":   true,
@@ -352,7 +353,7 @@ func TestComputerUseOnlyMode(t *testing.T) {
 			}
 			enum := tool.InputSchema.Properties["steps"].Items.Properties["tool"].Enum
 			for _, name := range enum {
-				if !strings.HasPrefix(name, "ui_") && !strings.HasPrefix(name, "mobile_") && name != "read_batch" {
+				if !strings.HasPrefix(name, "ui_") && !strings.HasPrefix(name, "browser_") && !strings.HasPrefix(name, "mobile_") && name != "read_batch" {
 					t.Fatalf("run_batch enum leaked non-CUA tool %q in ComputerUseOnly mode: %v", name, enum)
 				}
 			}
@@ -362,12 +363,12 @@ func TestComputerUseOnlyMode(t *testing.T) {
 				t.Fatalf("read_batch description leaked coding tools in ComputerUseOnly mode: %s", tool.Description)
 			}
 			enum := tool.InputSchema.Properties["steps"].Items.Properties["tool"].Enum
-			if len(enum) != 6 {
-				t.Fatalf("read_batch enum = %v, want 6 read-only UI/mobile tools", enum)
+			if len(enum) != 7 {
+				t.Fatalf("read_batch enum = %v, want 7 read-only UI/browser/mobile tools", enum)
 			}
 			for _, name := range enum {
 				switch name {
-				case "ui_list_windows", "ui_inspect", "ui_screenshot", "mobile_list_devices", "mobile_inspect", "mobile_screenshot":
+				case "ui_list_windows", "ui_inspect", "ui_screenshot", "browser_read_page", "mobile_list_devices", "mobile_inspect", "mobile_screenshot":
 				default:
 					t.Fatalf("read_batch enum unexpected tool %q: %v", name, enum)
 				}

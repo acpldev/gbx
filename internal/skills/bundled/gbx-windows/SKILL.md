@@ -13,6 +13,7 @@ Automate Windows desktop applications cleanly using **GBX's built-in Windows UI 
 1. **Discover windows & apps**: Call `ui_list_windows()` first to get exact `window_id` (HWND), `app` (process name), `bundle_id` (`<app>.exe`), `title`, DPI `display_scale`, and screen bounds.
 2. **Inspect UI Automation tree**:
    - Target window: `ui_inspect(app="<AppName>", window_id=<id>)` (traverses Windows `TreeWalker.ControlViewWalker`, redacts `IsPassword` fields, and issues short refs `e1..eN`).
+   - Browser / Electron webpage views: pass `web_only=true` (or `role_root="Document"`) and optional `max_text_length=1000` / `max_nodes=500..1000` on `ui_inspect` to skip outer browser chrome, inspect the largest visible `Document` subtree directly, and read `web_url`/`web_title` when exposed.
    - Taskbar / System Tray: `ui_inspect(scope="dock")` (Windows Taskbar `Shell_TrayWnd`) or `ui_inspect(scope="menubar")` (System Tray `TrayNotifyWnd`).
 3. **Act in the background (default)**:
    - `ui_act` defaults to `background: true, activate: false`:

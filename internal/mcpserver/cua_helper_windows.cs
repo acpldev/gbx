@@ -469,6 +469,10 @@ namespace GbxWindowsCua
             if (Truncate("  hello world  ", 5) != "hello...") throw new Exception("selftest failed: truncate");
             checks.Add("truncate");
 
+            if (NormalizeRoleRoot("web", false) != "Document" || NormalizeRoleRoot("AXWebArea", false) != "Document" || NormalizeRoleRoot("", true) != "Document" || NormalizeRoleRoot("Pane", false) != "Pane" || NormalizeRoleRoot("", false) != "")
+                throw new Exception("selftest failed: normalize_role_root");
+            checks.Add("normalize_role_root");
+
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["ok"] = true;
             res["checks"] = checks;
@@ -905,6 +909,94 @@ namespace GbxWindowsCua
             return s.Substring(0, maxLen) + "...";
         }
 
+        private static string NormalizeRoleRoot(string roleRoot, bool webOnly)
+        {
+            string trimmed = (roleRoot ?? "").Trim();
+            if (trimmed.Length > 0)
+            {
+                string lower = trimmed.ToLowerInvariant();
+                if (lower == "web" || lower == "webarea" || lower == "axwebarea" || lower == "document")
+                {
+                    return "Document";
+                }
+                return trimmed;
+            }
+            return webOnly ? "Document" : "";
+        }
+
+        private static AutomationElement FindDescendantByRole(AutomationElement root, string targetRole, int maxDepth, int maxVisited)
+        {
+            if (root == null || string.IsNullOrEmpty(targetRole))
+            {
+                return null;
+            }
+            string want = targetRole.Trim().ToLowerInvariant();
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            Queue<KeyValuePair<AutomationElement, int>> queue = new Queue<KeyValuePair<AutomationElement, int>>();
+            queue.Enqueue(new KeyValuePair<AutomationElement, int>(root, 0));
+            int visited = 0;
+            AutomationElement bestEl = null;
+            double bestArea = 0;
+            AutomationElement fallbackEl = null;
+
+            while (queue.Count > 0 && visited < maxVisited)
+            {
+                KeyValuePair<AutomationElement, int> pair = queue.Dequeue();
+                AutomationElement el = pair.Key;
+                int depth = pair.Value;
+                visited++;
+                if (el == null) continue;
+
+                string role = "";
+                System.Windows.Rect rect = System.Windows.Rect.Empty;
+                try
+                {
+                    AutomationElement.AutomationElementInformation cur = el.Current;
+                    role = ControlTypeToRole(cur.ControlType);
+                    rect = cur.BoundingRectangle;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (depth > 0 && role.Length > 0 && role.ToLowerInvariant() == want)
+                {
+                    if (!rect.IsEmpty && !double.IsNaN(rect.X) && !double.IsInfinity(rect.X) && rect.Width > 50 && rect.Height > 50)
+                    {
+                        double area = rect.Width * rect.Height;
+                        if (area > bestArea)
+                        {
+                            bestArea = area;
+                            bestEl = el;
+                        }
+                    }
+                    else if (fallbackEl == null)
+                    {
+                        fallbackEl = el;
+                    }
+                    continue;
+                }
+
+                if (depth < maxDepth)
+                {
+                    try
+                    {
+                        AutomationElement ch = walker.GetFirstChild(el);
+                        int childLimit = 0;
+                        while (ch != null && childLimit < 200)
+                        {
+                            queue.Enqueue(new KeyValuePair<AutomationElement, int>(ch, depth + 1));
+                            childLimit++;
+                            ch = walker.GetNextSibling(ch);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return bestEl != null ? bestEl : fallbackEl;
+        }
+
         private static Dictionary<string, object> InspectElementTree(
             AutomationElement root,
             string scope,
@@ -916,13 +1008,30 @@ namespace GbxWindowsCua
             bool recordSnapshot,
             out List<RefEntry> outRefs)
         {
+            return InspectElementTree(root, scope, win, query, interactiveOnly, maxDepth, maxNodes, 160, 3500, recordSnapshot, out outRefs);
+        }
+
+        private static Dictionary<string, object> InspectElementTree(
+            AutomationElement root,
+            string scope,
+            WindowEntry win,
+            string query,
+            bool interactiveOnly,
+            int maxDepth,
+            int maxNodes,
+            int maxTextLength,
+            int maxVisited,
+            bool recordSnapshot,
+            out List<RefEntry> outRefs)
+        {
             outRefs = new List<RefEntry>();
             List<object> nodeMaps = new List<object>();
             bool truncated = false;
             string qLower = (query ?? "").Trim().ToLowerInvariant();
             TreeWalker walker = TreeWalker.ControlViewWalker;
             int visitedCount = 0;
-            const int maxVisited = 3500;
+            if (maxTextLength < 40) maxTextLength = 40;
+            if (maxVisited < 100) maxVisited = 3500;
 
             Stack<KeyValuePair<AutomationElement, int>> stack = new Stack<KeyValuePair<AutomationElement, int>>();
             stack.Push(new KeyValuePair<AutomationElement, int>(root, 0));
@@ -955,9 +1064,9 @@ namespace GbxWindowsCua
                 {
                     AutomationElement.AutomationElementInformation cur = el.Current;
                     role = ControlTypeToRole(cur.ControlType);
-                    title = Truncate(cur.Name, 160);
+                    title = Truncate(cur.Name, maxTextLength);
                     autoId = Truncate(cur.AutomationId, 120);
-                    desc = Truncate(cur.HelpText, 160);
+                    desc = Truncate(cur.HelpText, maxTextLength);
                     if (desc.Length == 0 && autoId.Length > 0)
                     {
                         desc = autoId;
@@ -984,7 +1093,7 @@ namespace GbxWindowsCua
                         }
                         else
                         {
-                            val = Truncate(vp.Current.Value, 160);
+                            val = Truncate(vp.Current.Value, maxTextLength);
                         }
                     }
                     else if (role == "EditText" || role == "Document")
@@ -1144,7 +1253,9 @@ namespace GbxWindowsCua
             string query = GetString(p, "query", "");
             bool interactiveOnly = GetBool(p, "interactive_only", false);
             int maxDepth = ClampInt(GetInt(p, "max_depth", 14), 1, 30);
-            int maxNodes = ClampInt(GetInt(p, "max_nodes", 200), 1, 500);
+            int maxNodes = ClampInt(GetInt(p, "max_nodes", 200), 1, 1000);
+            int maxTextLength = ClampInt(GetInt(p, "max_text_length", 160), 40, 4000);
+            string targetRoleRoot = NormalizeRoleRoot(GetString(p, "role_root", ""), GetBool(p, "web_only", false));
             List<string> allowed = ParseAllowedAppsPolicy(p, true);
 
             AutomationElement root = null;
@@ -1193,8 +1304,71 @@ namespace GbxWindowsCua
                 }
             }
 
+            if (scope == "window" && targetRoleRoot.Length > 0)
+            {
+                AutomationElement matched = FindDescendantByRole(root, targetRoleRoot, 24, 6000);
+                if (matched == null)
+                {
+                    Dictionary<string, object> emptyRes = new Dictionary<string, object>();
+                    emptyRes["snapshot"] = _snapshotSeq;
+                    emptyRes["scope"] = scope;
+                    if (win != null)
+                    {
+                        emptyRes["window_id"] = win.WindowId;
+                        emptyRes["pid"] = win.Pid;
+                        emptyRes["app"] = win.App;
+                        emptyRes["bundle_id"] = win.BundleId;
+                        emptyRes["title"] = win.Title;
+                    }
+                    emptyRes["node_count"] = 0;
+                    emptyRes["truncated"] = false;
+                    emptyRes["nodes"] = new List<object>();
+                    emptyRes["role_root"] = targetRoleRoot;
+                    emptyRes["role_root_found"] = false;
+                    emptyRes["hint"] = "role_root '" + targetRoleRoot + "' not found in window; omit web_only/role_root to inspect the full window";
+                    return emptyRes;
+                }
+
+                int webVisited = maxNodes > 500 ? 15000 : 10000;
+                List<RefEntry> webRefs;
+                Dictionary<string, object> webRes = InspectElementTree(matched, scope, win, query, interactiveOnly, maxDepth, maxNodes, maxTextLength, webVisited, true, out webRefs);
+                webRes["role_root"] = targetRoleRoot;
+                webRes["role_root_found"] = true;
+                try
+                {
+                    System.Windows.Rect r = matched.Current.BoundingRectangle;
+                    if (!r.IsEmpty && !double.IsNaN(r.X) && !double.IsInfinity(r.X) && r.Width > 0 && r.Height > 0)
+                    {
+                        Dictionary<string, object> rb = new Dictionary<string, object>();
+                        rb["x"] = Math.Round(r.X, 1);
+                        rb["y"] = Math.Round(r.Y, 1);
+                        rb["width"] = Math.Round(r.Width, 1);
+                        rb["height"] = Math.Round(r.Height, 1);
+                        webRes["root_bounds"] = rb;
+                    }
+                    if (targetRoleRoot == "Document")
+                    {
+                        string docTitle = Truncate(matched.Current.Name, maxTextLength);
+                        if (docTitle.Length > 0) webRes["web_title"] = docTitle;
+                        object vpObj;
+                        if (matched.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                        {
+                            string v = (((ValuePattern)vpObj).Current.Value ?? "").Trim();
+                            string vl = v.ToLowerInvariant();
+                            if (vl.StartsWith("http://") || vl.StartsWith("https://") || vl.StartsWith("file://") || vl.StartsWith("about:"))
+                            {
+                                webRes["web_url"] = v;
+                            }
+                        }
+                    }
+                }
+                catch { }
+                return webRes;
+            }
+
+            int maxVisited = maxNodes > 500 ? 10000 : 3500;
             List<RefEntry> refs;
-            return InspectElementTree(root, scope, win, query, interactiveOnly, maxDepth, maxNodes, true, out refs);
+            return InspectElementTree(root, scope, win, query, interactiveOnly, maxDepth, maxNodes, maxTextLength, maxVisited, true, out refs);
         }
 
         private static bool IsBitmapMostlyBlank(Bitmap bmp)

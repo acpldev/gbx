@@ -279,6 +279,7 @@ func TestCUASchemaMatchesStrictDecodersAndHelperActions(t *testing.T) {
 		{"ui_inspect", func() any { return new(uiInspectArgs) }},
 		{"ui_screenshot", func() any { return new(uiScreenshotArgs) }},
 		{"ui_act", func() any { return new(uiActArgs) }},
+		{"browser_read_page", func() any { return new(browserReadPageArgs) }},
 	}
 	for _, tc := range checks {
 		td, ok := byName[tc.name]
@@ -500,5 +501,41 @@ func TestCUARetestFindingsPerCallBackgroundOnlyResizeOriginAndWindowIDPrecedence
 	lastScroll := rec.params[len(rec.params)-1]
 	if lastScroll["window_id"] != 101 || lastScroll["pid"] != 999 || lastScroll["coord_space"] != "screen" {
 		t.Fatalf("expected scroll to preserve window_id=101, pid=999, coord_space=screen, got %#v", lastScroll)
+	}
+}
+
+func TestUIInspectBrowserOptionsForwardingAndValidation(t *testing.T) {
+	rec := &recordingCUABackend{}
+	srv, err := New(Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		CUABackend:      rec,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	// Reject invalid browser/text/node bounds and conflicting root selectors.
+	badPayloads := []string{
+		`{"window_id":101,"max_depth":0}`,
+		`{"window_id":101,"max_nodes":0}`,
+		`{"window_id":101,"max_text_length":0}`,
+		`{"window_id":101,"max_text_length":-5}`,
+		`{"window_id":101,"subrole_root":"iOSContentGroup","web_only":true}`,
+		`{"window_id":101,"subrole_root":"iOSContentGroup","role_root":"AXWebArea"}`,
+	}
+	for _, raw := range badPayloads {
+		if _, err := srv.toolUIInspect(context.Background(), json.RawMessage(raw)); err == nil {
+			t.Errorf("toolUIInspect(%s) should have failed validation", raw)
+		}
+	}
+
+	// Valid browser-focused ui_inspect forwards web_only, role_root, max_text_length, and expanded max_nodes.
+	if _, err := srv.toolUIInspect(context.Background(), json.RawMessage(`{"window_id":101,"web_only":true,"role_root":"AXWebArea","max_text_length":1200,"max_nodes":800,"max_depth":20}`)); err != nil {
+		t.Fatalf("toolUIInspect with browser options failed: %v", err)
+	}
+	last := rec.params[len(rec.params)-1]
+	if last["web_only"] != true || last["role_root"] != "AXWebArea" || last["max_text_length"] != 1200 || last["max_nodes"] != 800 || last["max_depth"] != 20 {
+		t.Fatalf("unexpected forwarded inspect params: %#v", last)
 	}
 }

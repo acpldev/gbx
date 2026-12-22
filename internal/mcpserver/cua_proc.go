@@ -36,9 +36,11 @@ Supported ops:
   - "inspect":
       params: {scope?: "window"|"dock"|"menubar", window_id?, pid?, app?, query?,
                interactive_only?: false, include_menus?: false, max_depth?: 14, max_nodes?: 200,
-               max_visited?, subrole_root?, record_snapshot?: true, preserve_latest_refs?: false}
+               max_text_length?: 180, max_visited?, subrole_root?, role_root?, web_only?: false,
+               record_snapshot?: true, preserve_latest_refs?: false}
       result: {snapshot, scope?, window?, node_count, truncated, nodes: [UINode...],
-               subrole_root_found?, root_bounds?, menus?}
+               subrole_root_found?, role_root?, role_root_found?, root_bounds?,
+               web_url?, web_title?, hint?, menus?}
   - "screenshot":
       params: {window_id?, pid?, app?, full_screen?: false, annotate?: false,
                interactive_only?: true, query?, max_nodes?, region?: {x,y,width,height},

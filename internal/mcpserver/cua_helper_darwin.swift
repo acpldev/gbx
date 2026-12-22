@@ -979,6 +979,52 @@ final class CUAHelper {
         return keep
     }
 
+    private func normalizeRoleRoot(roleRoot: String, webOnly: Bool) -> String? {
+        let trimmed = roleRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            switch trimmed.lowercased() {
+            case "web", "webarea", "axwebarea", "document":
+                return "AXWebArea"
+            default:
+                return trimmed
+            }
+        }
+        return webOnly ? "AXWebArea" : nil
+    }
+
+    private func findDescendantByRole(_ root: AXUIElement, role targetRole: String, maxDepth: Int = 24, maxVisited: Int = 6000) -> AXUIElement? {
+        let want = targetRole.lowercased()
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var idx = 0
+        var visited = 0
+        var bestEl: AXUIElement?
+        var bestArea: Double = 0
+        var fallbackEl: AXUIElement?
+        while idx < queue.count && visited < maxVisited {
+            let (el, depth) = queue[idx]
+            idx += 1
+            visited += 1
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            if !role.isEmpty && role.lowercased() == want {
+                if let frame = axFrame(el), frame.width > 50, frame.height > 50 {
+                    let area = Double(frame.width * frame.height)
+                    if area > bestArea {
+                        bestArea = area
+                        bestEl = el
+                    }
+                } else if fallbackEl == nil {
+                    fallbackEl = el
+                }
+                continue
+            }
+            if depth >= maxDepth { continue }
+            for child in axChildren(el, role: role) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return bestEl ?? fallbackEl
+    }
+
     private func findDescendantBySubrole(_ root: AXUIElement, subrole: String, maxDepth: Int = 14) -> AXUIElement? {
         var queue: [(AXUIElement, Int)] = [(root, 0)]
         var idx = 0
@@ -1046,20 +1092,30 @@ final class CUAHelper {
         }
 
         let maxDepth = min(max(intParam(params["max_depth"]) ?? 14, 1), 30)
-        let maxNodes = min(max(intParam(params["max_nodes"]) ?? 200, 1), 500)
-        let maxVisited = min(max(intParam(params["max_visited"]) ?? 6000, 100), 12000)
-        let maxRawDepth = min(max(maxDepth * 3, 24), 48)
+        let maxNodes = min(max(intParam(params["max_nodes"]) ?? 200, 1), 1000)
+        let maxTextLength = min(max(intParam(params["max_text_length"]) ?? 180, 40), 4000)
         let interactiveOnly = (params["interactive_only"] as? Bool) ?? false
         let includeMenus = (params["include_menus"] as? Bool) ?? false
         let recordSnapshot = (params["record_snapshot"] as? Bool) ?? true
         let preserveLatestRefs = (params["preserve_latest_refs"] as? Bool) ?? false
         let query = ((params["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let subroleRoot = ((params["subrole_root"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let roleRootRaw = ((params["role_root"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let webOnly = (params["web_only"] as? Bool) ?? false
+        let targetRoleRoot = subroleRoot.isEmpty ? normalizeRoleRoot(roleRoot: roleRootRaw, webOnly: webOnly) : nil
+        let isWebRoot = (targetRoleRoot == "AXWebArea")
+        let defaultVisited = (isWebRoot || maxNodes > 500) ? 12000 : 6000
+        let maxVisited = min(max(intParam(params["max_visited"]) ?? defaultVisited, 100), 20000)
+        let maxRawDepth = isWebRoot ? min(max(maxDepth * 4, 36), 96) : min(max(maxDepth * 3, 24), 64)
 
         let winRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
         var walkRoot: AXUIElement = axWin
         var originRect = winRect
         var subroleRootFound: Bool?
+        var roleRootFound: Bool?
+        var roleRootBounds: CGRect?
+        var webURL: String?
+        var webTitle: String?
         if !subroleRoot.isEmpty {
             if let found = findDescendantBySubrole(axWin, subrole: subroleRoot) {
                 walkRoot = found
@@ -1069,6 +1125,23 @@ final class CUAHelper {
                 subroleRootFound = true
             } else {
                 subroleRootFound = false
+            }
+        } else if let rr = targetRoleRoot {
+            var found = findDescendantByRole(axWin, role: rr)
+            if found == nil && rr == "AXWebArea" {
+                usleep(120_000)
+                found = findDescendantByRole(axWin, role: rr)
+            }
+            if let el = found {
+                walkRoot = el
+                roleRootFound = true
+                roleRootBounds = axFrame(el)
+                if rr == "AXWebArea" {
+                    webURL = axURL(el, "AXURL")?.absoluteString
+                    webTitle = truncateText(axString(el, kAXTitleAttribute), limit: maxTextLength)
+                }
+            } else {
+                roleRootFound = false
             }
         }
 
@@ -1099,17 +1172,17 @@ final class CUAHelper {
             if let batch = axCopyMultiple(el, CUAHelper.nodeBatchAttrs), batch.count == 7 {
                 role = cfToString(batch[0]) ?? ""
                 subrole = cfToString(batch[1])
-                title = truncateText(cfToString(batch[2]))
-                desc = truncateText(cfToString(batch[3]))
-                placeholder = truncateText(cfToString(batch[4]))
+                title = truncateText(cfToString(batch[2]), limit: maxTextLength)
+                desc = truncateText(cfToString(batch[3]), limit: maxTextLength)
+                placeholder = truncateText(cfToString(batch[4]), limit: maxTextLength)
                 rawVal = cfToString(batch[5])
                 enabled = cfToBool(batch[6]) ?? true
             } else {
                 role = axString(el, kAXRoleAttribute) ?? ""
                 subrole = axString(el, kAXSubroleAttribute)
-                title = truncateText(axString(el, kAXTitleAttribute))
-                desc = truncateText(axString(el, kAXDescriptionAttribute))
-                placeholder = truncateText(axString(el, kAXPlaceholderValueAttribute))
+                title = truncateText(axString(el, kAXTitleAttribute), limit: maxTextLength)
+                desc = truncateText(axString(el, kAXDescriptionAttribute), limit: maxTextLength)
+                placeholder = truncateText(axString(el, kAXPlaceholderValueAttribute), limit: maxTextLength)
                 rawVal = axString(el, kAXValueAttribute)
                 enabled = axBool(el, kAXEnabledAttribute) ?? true
             }
@@ -1120,7 +1193,7 @@ final class CUAHelper {
             }
 
             let isSecure = (role == "AXSecureTextField" || subrole == "AXSecureTextField")
-            let val: String? = isSecure ? "[REDACTED]" : truncateText(rawVal)
+            let val: String? = isSecure ? "[REDACTED]" : truncateText(rawVal, limit: maxTextLength)
             let actions = nonEditableRoles.contains(role) ? [] : axActions(el)
             let editable = !isSecure && !nonEditableRoles.contains(role) && axIsSettable(el, kAXValueAttribute)
 
@@ -1209,7 +1282,7 @@ final class CUAHelper {
             }
         }
 
-        if subroleRootFound != false {
+        if subroleRootFound != false && roleRootFound != false {
             walk(walkRoot, semanticDepth: 0, rawDepth: 0, parentLabel: nil)
         }
 
@@ -1233,8 +1306,28 @@ final class CUAHelper {
                 ).toDict()
             }
         }
+        if let rr = targetRoleRoot {
+            result["role_root"] = rr
+            result["role_root_found"] = roleRootFound ?? false
+            if let f = roleRootBounds {
+                result["root_bounds"] = RectDTO(
+                    x: round1(Double(f.origin.x)),
+                    y: round1(Double(f.origin.y)),
+                    width: round1(Double(f.width)),
+                    height: round1(Double(f.height))
+                ).toDict()
+            }
+            if let u = webURL, !u.isEmpty {
+                result["web_url"] = u
+            }
+            if let t = webTitle, !t.isEmpty {
+                result["web_title"] = t
+            }
+        }
 
-        if nodes.isEmpty && query.isEmpty {
+        if roleRootFound == false, let rr = targetRoleRoot {
+            result["hint"] = "role_root '\(rr)' not found in window; window may not contain a web view or Accessibility tree is still loading -- omit web_only/role_root to inspect the full window"
+        } else if nodes.isEmpty && query.isEmpty {
             let webSupported = unlockedApps[appInstanceKey(for: win.pid)] ?? false
             result["hint"] = webSupported
                 ? "window exposed 0 Accessibility nodes; content may be custom-drawn -- use ui_screenshot and ui_act (background click for native controls or background=false for custom-drawn canvas; focus and cursor are restored automatically)"
@@ -3815,9 +3908,16 @@ final class CUAHelper {
         try assertCheck(virtualKeyCode(for: "capslock") == 57 && virtualKeyCode(for: "kp_enter") == 76, "vk_capslock_kp_enter")
         try assertCheck(resolveKeyCode(for: "a") != nil && resolveKeyCode(for: "v") != nil, "tis_resolve_av")
 
-        // 2. Truncation & blocklist / allowlist checks (including CoreServicesUIAgent).
+        // 2. Truncation, role_root normalization & blocklist / allowlist checks (including CoreServicesUIAgent).
         try assertCheck(truncateText("   ") == nil, "truncate_blank")
         try assertCheck(truncateText("abcdef", limit: 4) == "abcd...", "truncate_ellipsis")
+        let longText = String(repeating: "x", count: 500)
+        try assertCheck(truncateText(longText, limit: 600) == longText, "truncate_custom_limit_untruncated")
+        try assertCheck(normalizeRoleRoot(roleRoot: "web", webOnly: false) == "AXWebArea", "role_root_web_alias")
+        try assertCheck(normalizeRoleRoot(roleRoot: "Document", webOnly: false) == "AXWebArea", "role_root_document_alias")
+        try assertCheck(normalizeRoleRoot(roleRoot: "", webOnly: true) == "AXWebArea", "role_root_web_only")
+        try assertCheck(normalizeRoleRoot(roleRoot: "AXScrollArea", webOnly: false) == "AXScrollArea", "role_root_custom")
+        try assertCheck(normalizeRoleRoot(roleRoot: "", webOnly: false) == nil, "role_root_none")
         try assertCheck(isBlockedApp(appName: "CoreServicesUIAgent", bundleName: "", bundleID: ""), "block_coreservices_name")
         try assertCheck(isBlockedApp(appName: "", bundleName: "", bundleID: "com.apple.coreservices.uiagent"), "block_coreservices_bundle")
         try assertCheck(!isAppPermitted(appName: "Safari", bundleName: "Safari", bundleID: "com.apple.Safari", allowedApps: ["calculator"]), "allowlist_blocks_safari")

@@ -14,7 +14,7 @@ Automate macOS apps **without interrupting the person using the Mac**. Default t
 2. **Inspect Accessibility tree**:
    - Main app window: `ui_inspect(app="<AppName>", window_id=<id>)` (automatically unlocks Chromium/Electron `AXManualAccessibility`, redacts `AXSecureTextField`, and returns short refs `e1..eN`).
    - Menu bar extras / Dock icons: `ui_inspect(scope="menubar")` or `ui_inspect(scope="dock")`.
-   - Deep Electron/browser views: narrow with `subrole_root` or `query` before falling back to screenshots.
+   - Browser / Electron webpage views: pass `web_only=true` (or `role_root="AXWebArea"`) and `max_text_length=1000` / `max_nodes=500..1000` on `ui_inspect` to jump directly into the largest visible `AXWebArea`, skip browser chrome, and get `web_url` / `web_title` alongside clickable `sN:eM` handles. For full page text/markdown/HTML or listing tabs without Accessibility limits, call `browser_read_page` (uses macOS AppleScript in the background and automatically redacts password inputs).
 3. **Act in the background (default)**:
    - `ui_act` defaults to `background: true, activate: false`:
      - `click` / `press` resolve `AXPress` / `AXConfirm` / `AXPick` directly without moving the mouse.
