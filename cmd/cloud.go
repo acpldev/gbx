@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/acpldev/gbx/internal/cloudsync"
-	"github.com/charmbracelet/x/term"
+	"github.com/acpldev/gbx/internal/termutil"
 	"github.com/spf13/cobra"
 )
 
@@ -568,7 +568,7 @@ func confirmCloudRemoteDeletion(in io.Reader, errOut io.Writer, alias string, ye
 		return nil
 	}
 	file, ok := in.(*os.File)
-	if !ok || !term.IsTerminal(file.Fd()) {
+	if !ok || !termutil.IsTerminal(file.Fd()) {
 		return fmt.Errorf("--delete-remote requires --yes in a non-interactive session")
 	}
 	fmt.Fprintf(errOut, "Type the cloud remote alias %q to permanently delete its encrypted GBX data: ", alias)

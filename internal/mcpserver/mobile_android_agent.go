@@ -47,6 +47,7 @@ type execAndroidTouchClient struct {
 	stdin  io.WriteCloser
 	lines  <-chan androidAgentLine
 	done   <-chan struct{}
+	stop   chan struct{}
 	closed bool
 	width  int
 	height int
@@ -168,26 +169,32 @@ func startExecAndroidTouchClient(ctx context.Context, runner mobileCmdRunner, ad
 
 	lines := make(chan androidAgentLine, 8)
 	done := make(chan struct{})
-	go func() {
+	stop := make(chan struct{})
+	go func(stopCh <-chan struct{}) {
 		defer close(done)
 		br := bufio.NewReaderSize(stdout, 64<<10)
 		for {
 			line, rErr := br.ReadString('\n')
 			trimmed := strings.TrimRight(line, "\r\n")
 			if trimmed != "" || rErr != nil {
-				lines <- androidAgentLine{text: trimmed, err: rErr}
+				select {
+				case lines <- androidAgentLine{text: trimmed, err: rErr}:
+				case <-stopCh:
+					return
+				}
 			}
 			if rErr != nil {
 				return
 			}
 		}
-	}()
+	}(stop)
 
 	client := &execAndroidTouchClient{
 		cmd:   cmd,
 		stdin: stdin,
 		lines: lines,
 		done:  done,
+		stop:  stop,
 	}
 
 	// Wait for initial "READY <w> <h> <rot>" banner (skipping harmless ART warning lines).
@@ -281,22 +288,34 @@ func (c *execAndroidTouchClient) closeLocked() {
 		return
 	}
 	c.closed = true
+	if c.stop != nil {
+		close(c.stop)
+		c.stop = nil
+	}
 	if c.stdin != nil {
 		_, _ = io.WriteString(c.stdin, "QUIT\n")
 		_ = c.stdin.Close()
+		c.stdin = nil
 	}
 	if c.cmd != nil && c.cmd.Process != nil {
-		waitDone := make(chan struct{})
-		go func() {
-			_ = c.cmd.Wait()
-			close(waitDone)
-		}()
-		select {
-		case <-waitDone:
-		case <-time.After(400 * time.Millisecond):
+		if c.done != nil {
+			grace := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-c.done:
+				grace.Stop()
+			case <-grace.C:
+				_ = c.cmd.Process.Kill()
+				killWait := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-c.done:
+					killWait.Stop()
+				case <-killWait.C:
+				}
+			}
+		} else {
 			_ = c.cmd.Process.Kill()
-			<-waitDone
 		}
+		_ = c.cmd.Wait()
 	}
 }
 

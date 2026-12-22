@@ -1620,3 +1620,303 @@ func TestAndroidCLIFirstCoreVisualRefsAndApksim(t *testing.T) {
 		}
 	}
 }
+
+type mirroringCUABridge struct {
+	mu     sync.Mutex
+	frames [][]byte
+	seq    int
+	acts   []map[string]any
+	win    cuaWindowInfo
+}
+
+func (m *mirroringCUABridge) Call(_ context.Context, op string, params map[string]any) (json.RawMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch op {
+	case "list_windows":
+		b, _ := json.Marshal(map[string]any{
+			"accessibility":    true,
+			"screen_recording": true,
+			"windows":          []cuaWindowInfo{m.win},
+		})
+		return b, nil
+	case "screenshot":
+		idx := m.seq
+		m.seq++
+		if idx >= len(m.frames) {
+			idx = len(m.frames) - 1
+		}
+		raw := m.frames[idx]
+		b, _ := json.Marshal(map[string]any{
+			"image_width":  320,
+			"image_height": 160,
+			"scale_x":      1.0,
+			"scale_y":      1.0,
+			"mime_type":    "image/png",
+			"bytes":        len(raw),
+			"image_base64": base64.StdEncoding.EncodeToString(raw),
+		})
+		return b, nil
+	case "act":
+		m.acts = append(m.acts, params)
+		b, _ := json.Marshal(map[string]any{"action": params["action"], "method": "ok"})
+		return b, nil
+	default:
+		return []byte(`{}`), nil
+	}
+}
+
+func (m *mirroringCUABridge) Close() error { return nil }
+
+func encodePNG(t *testing.T, img image.Image) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestMobileMirroringPipelineTypeEdgeCasesAndTouchAgentStop(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	// 1. Physical iOS Mirroring fallback runs full finalizeScreenshotImage pipeline
+	// (detect_visual, grid, find_colors, save_temp) AND visual wait_for="change".
+	frame1 := encodePNG(t, makeButtonAndCircleFrame(640, 320))
+	frame2 := encodePNG(t, makeColorBlobFrame(640, 320, 140, 90, -1, -1))
+	mWin := cuaWindowInfo{
+		WindowID:   7701,
+		PID:        888,
+		App:        "iPhone Mirroring",
+		BundleName: "ScreenContinuity",
+		BundleID:   "com.apple.ScreenContinuity",
+		Title:      "iPhone Mirroring",
+		IsOnScreen: true,
+	}
+	mWin.Bounds.X = 100
+	mWin.Bounds.Y = 100
+	mWin.Bounds.Width = 320
+	mWin.Bounds.Height = 188
+
+	mBridge := &mirroringCUABridge{
+		frames: [][]byte{frame1, frame1, frame2},
+		win:    mWin,
+	}
+	physDev := MobileDevice{
+		DeviceID: "PHYS-MIRROR-1",
+		Platform: "ios",
+		Kind:     "physical",
+		Name:     "My iPhone",
+		State:    "connected",
+		Backend:  "devicectl",
+	}
+	failDevicectlRunner := &fakeMobileCmdRunner{
+		handler: func(_ []byte, _ string, _ ...string) ([]byte, []byte, error) {
+			return nil, []byte("devicectl screenshot unsupported"), errors.New("exit 1")
+		},
+	}
+	mb := newDefaultMobileBackend(mBridge, nil)
+	mb.runner = failDevicectlRunner
+	mb.mu.Lock()
+	mb.cachedList = MobileListResult{Capabilities: MobileCapabilities{}, Devices: []MobileDevice{physDev}}
+	mb.cachedListAt = time.Now()
+	mb.mu.Unlock()
+
+	mShot, err := mb.Screenshot(context.Background(), MobileScreenshotRequest{
+		DeviceID:     physDev.DeviceID,
+		Platform:     "ios",
+		MaxDim:       320,
+		Format:       "jpeg",
+		Grid:         true,
+		DetectVisual: true,
+		MinRound:     0.75,
+		SaveTemp:     true,
+		FindColors:   []MobileColorQuery{{Name: "coral_circle", Hex: "#FF5240", Tolerance: 25, MinArea: 20}},
+	})
+	if err != nil {
+		t.Fatalf("iOS Mirroring Screenshot failed: %v", err)
+	}
+	if mShot.Backend != "mirroring" || !mShot.Grid || mShot.MimeType != "image/jpeg" || mShot.SavedPath == "" {
+		t.Fatalf("expected mirroring backend with grid+jpeg+save_temp, got %+v", mShot)
+	}
+	if len(mShot.VisualElements) != 1 || mShot.VisualElements[0].Ref != "v1" || len(mShot.ColorMatches) != 1 {
+		t.Fatalf("expected detect_visual v1 and find_colors match on mirroring fallback, got visual=%+v colors=%+v", mShot.VisualElements, mShot.ColorMatches)
+	}
+
+	waitChange, err := mb.Act(context.Background(), MobileActRequest{
+		Action:    "wait",
+		DeviceID:  physDev.DeviceID,
+		WaitFor:   "change",
+		Threshold: 0.005,
+		PollMs:    20,
+		TimeoutMs: 1500,
+	})
+	if err != nil || waitChange.Method != "wait_visual_change" {
+		t.Fatalf("expected visual wait_for=change to succeed via iOS Mirroring fallback, got method=%q err=%v", waitChange.Method, err)
+	}
+
+	// 2. iOS HostWindow enter-only type(ref="e2", text="", clear=false, press_enter=true)
+	// must NOT call AX set_value with text="" (which would wipe existing field contents).
+	dhWin := cuaWindowInfo{
+		WindowID: 45038, PID: 1234, App: "Device Hub", BundleName: "DeviceHub", BundleID: "com.apple.dt.Devices",
+		Title: "iPhone 18 Pro Max", IsOnScreen: true,
+	}
+	dhWin.Bounds.Width = 300
+	dhWin.Bounds.Height = 600
+	cuaBridge := &fakeMobileCUABridge{windows: []cuaWindowInfo{dhWin}}
+	simBackend := newDefaultMobileBackend(cuaBridge, nil)
+	simBackend.rememberDeviceSize("SIM-ENTER", 300, 600)
+	simDev := MobileDevice{DeviceID: "SIM-ENTER", Platform: "ios", Kind: "simulator", Name: "iPhone 18 Pro Max", State: "booted", Backend: "simctl+devicehub"}
+	if _, err := simBackend.inspectIOSSimulatorHost(context.Background(), simDev, MobileCapabilities{}, "", false, 150); err != nil {
+		t.Fatalf("inspectIOSSimulatorHost: %v", err)
+	}
+	cuaBridge.params = nil
+	enterOnlyRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := simBackend.actIOSHostWindow(context.Background(), simDev, MobileCapabilities{}, "", MobileActRequest{
+		Action:     "type",
+		Ref:        "e2",
+		PressEnter: true,
+	}, &enterOnlyRes); err != nil {
+		t.Fatalf("actIOSHostWindow enter-only failed: %v", err)
+	}
+	if enterOnlyRes.Method != "host_window_enter" {
+		t.Fatalf("expected host_window_enter for enter-only submit, got %q", enterOnlyRes.Method)
+	}
+	for _, p := range cuaBridge.params {
+		if p["action"] == "set_value" {
+			t.Fatalf("enter-only type without clear must not invoke destructive set_value: %+v", p)
+		}
+	}
+	// Explicit clear=true with text="" IS allowed to use background ios_ax_set_value.
+	clearAXRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := simBackend.actIOSHostWindow(context.Background(), simDev, MobileCapabilities{}, "", MobileActRequest{
+		Action: "type",
+		Ref:    "e2",
+		Clear:  true,
+	}, &clearAXRes); err != nil || clearAXRes.Method != "ios_ax_set_value" {
+		t.Fatalf("expected ios_ax_set_value on explicit clear=true, got method=%q err=%v", clearAXRes.Method, err)
+	}
+
+	// 3. Android ADB fallback clear-only / enter-only Method reporting, plus IDB & WDA clear=true support.
+	adbRunner := &fakeMobileCmdRunner{}
+	ab := newDefaultMobileBackend(nil, nil)
+	ab.runner = adbRunner
+	ab.androidAgentFactory = func(_ context.Context, _, _ string) (androidTouchClient, error) {
+		return nil, errors.New("agent disabled")
+	}
+	androidDev := MobileDevice{DeviceID: "emulator-5554", Platform: "android", Kind: "emulator", State: "connected", Backend: "adb"}
+	androidCaps := MobileCapabilities{ADBPath: "/fake/adb"}
+
+	adbClearRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := ab.actAndroid(context.Background(), androidDev, androidCaps, MobileActRequest{Action: "type", Clear: true}, &adbClearRes); err != nil || adbClearRes.Method != "adb_clear" {
+		t.Fatalf("expected adb_clear, got method=%q err=%v", adbClearRes.Method, err)
+	}
+	adbEnterRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := ab.actAndroid(context.Background(), androidDev, androidCaps, MobileActRequest{Action: "type", PressEnter: true}, &adbEnterRes); err != nil || adbEnterRes.Method != "adb_keyevent_enter" {
+		t.Fatalf("expected adb_keyevent_enter, got method=%q err=%v", adbEnterRes.Method, err)
+	}
+
+	idbClearRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := ab.actIDB(context.Background(), MobileDevice{DeviceID: "SIM-1", Platform: "ios", Kind: "simulator"}, MobileCapabilities{}, "/fake/idb", MobileActRequest{
+		Action: "type",
+		Clear:  true,
+	}, &idbClearRes); err != nil || idbClearRes.Method != "idb_clear" {
+		t.Fatalf("expected idb_clear, got method=%q err=%v", idbClearRes.Method, err)
+	}
+
+	var wdaKeysPayload []string
+	wdaClearSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/session" {
+			_, _ = w.Write([]byte(`{"sessionId":"s1"}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/wda/keys") {
+			var body struct {
+				Value []string `json:"value"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			wdaKeysPayload = body.Value
+		}
+		_, _ = w.Write([]byte(`{"value":null}`))
+	}))
+	defer wdaClearSrv.Close()
+	wdaClearRes := MobileActResult{Action: "type", Detail: map[string]any{}}
+	if err := ab.actWDA(context.Background(), physDev, MobileCapabilities{WDAURL: wdaClearSrv.URL}, MobileActRequest{
+		Action: "type",
+		Clear:  true,
+	}, &wdaClearRes); err != nil || wdaClearRes.Method != "wda_clear" || len(wdaKeysPayload) < 16 || wdaKeysPayload[0] != "\b" {
+		t.Fatalf("expected wda_clear with backspace sequence, got method=%q len=%d err=%v", wdaClearRes.Method, len(wdaKeysPayload), err)
+	}
+
+	// 4. execAndroidTouchClient stdout flood on startup timeout / cancellation does not deadlock or race.
+	if FileSystemSupportsPosixScript() {
+		fakeADB := filepath.Join(t.TempDir(), "fake-adb.sh")
+		script := "#!/bin/sh\nexec yes \"W/art: noisy OEM warning line before READY\"\n"
+		if err := os.WriteFile(fakeADB, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		deployRunner := &fakeMobileCmdRunner{
+			handler: func(_ []byte, _ string, _ ...string) ([]byte, []byte, error) {
+				return []byte("READY\n"), nil, nil
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		doneCh := make(chan error, 1)
+		go func() {
+			_, sErr := startExecAndroidTouchClient(ctx, deployRunner, fakeADB, "SERIAL1")
+			doneCh <- sErr
+		}()
+		select {
+		case sErr := <-doneCh:
+			if sErr == nil {
+				t.Fatal("expected context deadline error from noisy fake adb")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("startExecAndroidTouchClient deadlocked on flooded stdout pipe during Close")
+		}
+	}
+}
+
+func FileSystemSupportsPosixScript() bool {
+	_, err := os.Stat("/bin/sh")
+	return err == nil
+}
+
+func TestEnrichDeveloperPathReadsPathsDAndShims(t *testing.T) {
+	if FileSystemSupportsPosixScript() {
+		tmp := t.TempDir()
+		goBin := filepath.Join(tmp, "custom-go", "bin")
+		miseShims := filepath.Join(tmp, ".local", "share", "mise", "shims")
+		if err := os.MkdirAll(goBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(miseShims, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pathsFile := filepath.Join(tmp, "paths")
+		pathsDir := filepath.Join(tmp, "paths.d")
+		if err := os.MkdirAll(pathsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pathsFile, []byte("/usr/bin\n/bin\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pathsDir, "go"), []byte(goBin+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("HOME", tmp)
+		extra := readEtcPathsDirs(pathsFile, pathsDir)
+		got := enrichDeveloperPathWithDirs("/usr/bin:/bin", extra)
+		if !strings.Contains(got, goBin) {
+			t.Fatalf("expected paths.d go dir %q in enriched PATH %q", goBin, got)
+		}
+		if !strings.Contains(got, miseShims) {
+			t.Fatalf("expected mise shims dir %q in enriched PATH %q", miseShims, got)
+		}
+	}
+}

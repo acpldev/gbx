@@ -10,7 +10,7 @@ import (
 	"github.com/acpldev/gbx/internal/config"
 	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/provider"
-	"github.com/charmbracelet/x/term"
+	"github.com/acpldev/gbx/internal/termutil"
 	"github.com/spf13/cobra"
 )
 
@@ -92,7 +92,7 @@ Examples:
 		// Without a terminal there is nobody to answer the prompt, so reporting
 		// the current language is the whole job. Writing a language chosen by
 		// an EOF is how `gbx lang` used to silently switch a shell to English.
-		if !term.IsTerminal(os.Stdin.Fd()) {
+		if !termutil.IsTerminal(os.Stdin.Fd()) {
 			warnIfLangEnvOverrides(out)
 			fmt.Fprintln(out, locale.T(
 				"未指定语言，配置未改动。用 `gbx lang zh` 或 `gbx lang en` 切换。",

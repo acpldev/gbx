@@ -2192,65 +2192,15 @@ func (b *defaultMobileBackend) Screenshot(ctx context.Context, req MobileScreens
 			rawPNG, err = b.captureDevicectlPNG(ctx, findXcrunPath(), dev.DeviceID)
 			if err == nil {
 				backendName = "devicectl"
-			} else if b.cua != nil && runtime.GOOS == "darwin" {
-				// Fallback to silent window capture of iPhone Mirroring (cropping 28pt titlebar to match resolveIOSCanvasRect).
-				win, werr := b.findMacWindow(ctx, []string{"com.apple.ScreenContinuity"}, "", false)
-				if werr != nil || win == nil {
-					return MobileScreenshotResult{}, fmt.Errorf("devicectl screenshot failed (%v) and iPhone Mirroring window is not visible", err)
+			} else if b.cua != nil {
+				// Fallback to silent window capture of iPhone Mirroring (cropping 28pt titlebar to match resolveIOSCanvasRect),
+				// routed through finalizeScreenshotImage so detect_visual, grid, find_colors, region, markers, and save_temp work.
+				mirrorImg, merr := b.captureIOSMirroringImage(ctx, err)
+				if merr != nil {
+					return MobileScreenshotResult{}, merr
 				}
-				const titlebar = 28.0
-				shotParams := map[string]any{
-					"window_id": win.WindowID,
-					"max_dim":   maxDim,
-					"format":    format,
-				}
-				if win.Bounds.Width > 0 && win.Bounds.Height > titlebar+100 {
-					shotParams["region"] = map[string]any{
-						"x":      0.0,
-						"y":      titlebar,
-						"width":  win.Bounds.Width,
-						"height": win.Bounds.Height - titlebar,
-					}
-				}
-				shotRaw, serr := b.cua.Call(ctx, "screenshot", shotParams)
-				if serr != nil {
-					return MobileScreenshotResult{}, serr
-				}
-				var wShot struct {
-					ImageWidth  int     `json:"image_width"`
-					ImageHeight int     `json:"image_height"`
-					ScaleX      float64 `json:"scale_x"`
-					ScaleY      float64 `json:"scale_y"`
-					MimeType    string  `json:"mime_type"`
-					Bytes       int     `json:"bytes"`
-					ImageBase64 string  `json:"image_base64"`
-				}
-				if uerr := json.Unmarshal(shotRaw, &wShot); uerr != nil {
-					return MobileScreenshotResult{}, uerr
-				}
-				devW := int(math.Round(float64(wShot.ImageWidth) * wShot.ScaleX))
-				devH := int(math.Round(float64(wShot.ImageHeight) * wShot.ScaleY))
-				b.rememberDeviceSize(dev.DeviceID, devW, devH)
-				b.rememberShot(dev.DeviceID, mobileShotMeta{
-					DeviceWidth: devW, DeviceHeight: devH,
-					ImageWidth: wShot.ImageWidth, ImageHeight: wShot.ImageHeight,
-					ScaleX: wShot.ScaleX, ScaleY: wShot.ScaleY,
-				})
-				return MobileScreenshotResult{
-					DeviceID:     dev.DeviceID,
-					Platform:     "ios",
-					Backend:      "mirroring",
-					DeviceWidth:  devW,
-					DeviceHeight: devH,
-					Orientation:  mobileOrientation(devW, devH),
-					ImageWidth:   wShot.ImageWidth,
-					ImageHeight:  wShot.ImageHeight,
-					ScaleX:       wShot.ScaleX,
-					ScaleY:       wShot.ScaleY,
-					MimeType:     wShot.MimeType,
-					Bytes:        wShot.Bytes,
-					ImageBase64:  wShot.ImageBase64,
-				}, nil
+				decodedImg = mirrorImg
+				backendName = "mirroring"
 			} else {
 				return MobileScreenshotResult{}, err
 			}
@@ -2421,6 +2371,11 @@ func (b *defaultMobileBackend) captureMobileImage(ctx context.Context, dev Mobil
 		default:
 			rawPNG, err = b.captureDevicectlPNG(ctx, findXcrunPath(), dev.DeviceID)
 			backendName = "devicectl"
+			if err != nil && b.cua != nil {
+				if mirrorImg, merr := b.captureIOSMirroringImage(ctx, err); merr == nil {
+					return mirrorImg, "mirroring", nil
+				}
+			}
 		}
 		if err != nil {
 			return nil, "", err
@@ -2433,6 +2388,52 @@ func (b *defaultMobileBackend) captureMobileImage(ctx context.Context, dev Mobil
 	default:
 		return nil, "", fmt.Errorf("unsupported mobile platform %q", dev.Platform)
 	}
+}
+
+func (b *defaultMobileBackend) captureIOSMirroringImage(ctx context.Context, devicectlErr error) (image.Image, error) {
+	win, werr := b.findMacWindow(ctx, []string{"com.apple.ScreenContinuity"}, "", false)
+	if werr != nil || win == nil {
+		if devicectlErr != nil {
+			return nil, fmt.Errorf("devicectl screenshot failed (%v) and iPhone Mirroring window is not visible", devicectlErr)
+		}
+		return nil, errors.New("iPhone Mirroring window is not visible")
+	}
+	const titlebar = 28.0
+	shotParams := map[string]any{
+		"window_id": win.WindowID,
+		"max_dim":   2048,
+		"format":    "png",
+	}
+	if win.Bounds.Width > 0 && win.Bounds.Height > titlebar+100 {
+		shotParams["region"] = map[string]any{
+			"x":      0.0,
+			"y":      titlebar,
+			"width":  win.Bounds.Width,
+			"height": win.Bounds.Height - titlebar,
+		}
+	}
+	shotRaw, serr := b.cua.Call(ctx, "screenshot", shotParams)
+	if serr != nil {
+		return nil, serr
+	}
+	var wShot struct {
+		ImageBase64 string `json:"image_base64"`
+	}
+	if uerr := json.Unmarshal(shotRaw, &wShot); uerr != nil {
+		return nil, uerr
+	}
+	if strings.TrimSpace(wShot.ImageBase64) == "" {
+		return nil, errors.New("iPhone Mirroring window screenshot returned empty image_base64")
+	}
+	rawBytes, derr := base64.StdEncoding.DecodeString(wShot.ImageBase64)
+	if derr != nil {
+		return nil, fmt.Errorf("decode iPhone Mirroring screenshot base64: %w", derr)
+	}
+	img, _, derr := image.Decode(bytes.NewReader(rawBytes))
+	if derr != nil {
+		return nil, fmt.Errorf("decode iPhone Mirroring screenshot image: %w", derr)
+	}
+	return img, nil
 }
 
 func (b *defaultMobileBackend) isRawScreencapBad(serial string) bool {
@@ -3675,6 +3676,9 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 				_, _ = runADB("shell", "input", "keyevent", "123")
 				_, _ = runADB("shell", "input", "keycombination", "113", "29")
 				_, _ = runADB("shell", "input", "keyevent", "67")
+				if req.Text == "" {
+					res.Method = "adb_clear"
+				}
 			}
 		}
 		if req.Text != "" {
@@ -3702,9 +3706,16 @@ func (b *defaultMobileBackend) actAndroid(ctx context.Context, dev MobileDevice,
 		if req.PressEnter {
 			if handled, err := runAgent("KEY 66", 4*time.Second); err != nil {
 				return err
-			} else if !handled {
+			} else if handled {
+				if res.Method == "" {
+					res.Method = "android_agent_enter"
+				}
+			} else {
 				if _, err := runADB("shell", "input", "keyevent", "66"); err != nil {
 					return err
+				}
+				if res.Method == "" {
+					res.Method = "adb_keyevent_enter"
 				}
 			}
 		}
@@ -4207,8 +4218,9 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 				return fmt.Errorf("refusing to type into secure password field %s", req.Ref)
 			}
 			entry = &e
-			// Try background AXSetValue first when editable & not clearing separately.
-			if e.AXRef != "" && e.Editable {
+			// Try background AXSetValue first when setting non-empty text or explicitly clearing.
+			// Skip set_value when text=="" && !clear (e.g. press_enter-only submit) so existing text is not wiped.
+			if e.AXRef != "" && e.Editable && (req.Text != "" || req.Clear) {
 				if _, axErr := b.cua.Call(ctx, "act", map[string]any{
 					"action":      "set_value",
 					"ref":         e.AXRef,
@@ -4276,6 +4288,9 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 			time.Sleep(40 * time.Millisecond)
 			_, _ = callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"backspace"}, "restore_focus": subRestore})
 			time.Sleep(40 * time.Millisecond)
+			if req.Text == "" {
+				res.Method = "host_window_clear"
+			}
 		}
 		if req.Text != "" {
 			if dev.Kind == "simulator" && xcrun != "" {
@@ -4321,6 +4336,9 @@ func (b *defaultMobileBackend) actIOSHostWindow(ctx context.Context, dev MobileD
 		if req.PressEnter {
 			time.Sleep(60 * time.Millisecond)
 			_, _ = callHostForeground(map[string]any{"action": "hotkey", "window_id": canvas.WindowID, "keys": []string{"enter"}, "restore_focus": subRestore})
+			if res.Method == "" {
+				res.Method = "host_window_enter"
+			}
 		}
 		if entry != nil {
 			res.Detail["ref"] = req.Ref
@@ -4552,6 +4570,19 @@ func (b *defaultMobileBackend) actIDB(ctx context.Context, dev MobileDevice, cap
 			}
 			time.Sleep(120 * time.Millisecond)
 		}
+		if req.Clear {
+			seq := make([]string, 0, 26)
+			seq = append(seq, "ui", "key-sequence")
+			for i := 0; i < 24; i++ {
+				seq = append(seq, "42")
+			}
+			if err := runIDB(seq...); err != nil {
+				return err
+			}
+			if req.Text == "" {
+				res.Method = "idb_clear"
+			}
+		}
 		if req.Text != "" {
 			if strings.HasPrefix(req.Text, "-") {
 				if err := runIDB("ui", "text", "--", req.Text); err != nil {
@@ -4560,11 +4591,17 @@ func (b *defaultMobileBackend) actIDB(ctx context.Context, dev MobileDevice, cap
 			} else if err := runIDB("ui", "text", req.Text); err != nil {
 				return err
 			}
+			res.Method = "idb_text"
 		}
 		if req.PressEnter {
 			_ = runIDB("ui", "key", "40")
+			if res.Method == "" {
+				res.Method = "idb_enter"
+			}
 		}
-		res.Method = "idb_text"
+		if res.Method == "" {
+			res.Method = "idb_text"
+		}
 	case "key":
 		switch strings.ToLower(strings.TrimSpace(req.Key)) {
 		case "home":
@@ -4768,7 +4805,12 @@ func (b *defaultMobileBackend) actWDA(ctx context.Context, dev MobileDevice, cap
 			}
 			time.Sleep(120 * time.Millisecond)
 		}
-		chars := make([]string, 0, len(req.Text)+1)
+		chars := make([]string, 0, len(req.Text)+33)
+		if req.Clear {
+			for i := 0; i < 32; i++ {
+				chars = append(chars, "\b")
+			}
+		}
 		for _, r := range req.Text {
 			chars = append(chars, string(r))
 		}
@@ -4780,7 +4822,11 @@ func (b *defaultMobileBackend) actWDA(ctx context.Context, dev MobileDevice, cap
 				return err
 			}
 		}
-		res.Method = "wda_keys"
+		if req.Clear && req.Text == "" && !req.PressEnter {
+			res.Method = "wda_clear"
+		} else {
+			res.Method = "wda_keys"
+		}
 	case "key":
 		switch strings.ToLower(strings.TrimSpace(req.Key)) {
 		case "home":

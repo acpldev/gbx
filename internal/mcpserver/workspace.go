@@ -438,12 +438,22 @@ func (wm *workspaceManager) RemoveDynamic(targetPath string) (bool, error) {
 	if r, rErr := filepath.EvalSymlinks(clean); rErr == nil {
 		realTarget = r
 	}
+	matchesTarget := func(candidate string) bool {
+		c := filepath.Clean(candidate)
+		if c == clean || c == realTarget {
+			return true
+		}
+		if r, rErr := filepath.EvalSymlinks(c); rErr == nil && r == realTarget {
+			return true
+		}
+		return false
+	}
 
 	removed := false
 	wm.mu.Lock()
 	filteredFixed := wm.dynamicFixed[:0]
 	for _, w := range wm.dynamicFixed {
-		if w.Path == clean || w.real == realTarget {
+		if w.Path == clean || w.real == realTarget || matchesTarget(w.Path) {
 			removed = true
 			continue
 		}
@@ -453,7 +463,7 @@ func (wm *workspaceManager) RemoveDynamic(targetPath string) (bool, error) {
 
 	filteredRoots := wm.dynamicRoots[:0]
 	for _, r := range wm.dynamicRoots {
-		if r == clean {
+		if matchesTarget(r) {
 			removed = true
 			continue
 		}
@@ -469,18 +479,19 @@ func (wm *workspaceManager) RemoveDynamic(targetPath string) (bool, error) {
 			NoFileTools:     cfg.NoFileTools,
 			ComputerUse:     cfg.ComputerUse,
 			ComputerUseOnly: cfg.ComputerUseOnly,
+			BackgroundOnly:  cfg.BackgroundOnly,
 			AllowedApps:     cfg.AllowedApps,
 		}
 		changed := false
 		for _, p := range cfg.Workspaces {
-			if filepath.Clean(p) == clean {
+			if matchesTarget(p) {
 				changed = true
 				continue
 			}
 			next.Workspaces = append(next.Workspaces, p)
 		}
 		for _, r := range cfg.WorkspaceRoots {
-			if filepath.Clean(r) == clean {
+			if matchesTarget(r) {
 				changed = true
 				continue
 			}
@@ -840,7 +851,9 @@ func (ws Workspace) checkedPath(rel string) (string, error) {
 var commonDeveloperBinDirs = []string{
 	"/opt/homebrew/bin",
 	"/opt/homebrew/sbin",
+	"/usr/local/go/bin",
 	"/usr/local/bin",
+	"/usr/local/sbin",
 }
 
 // commandEnv scrubs GBX_SERVE_* secrets and enriches minimal macOS GUI PATHs
@@ -876,6 +889,14 @@ func commandEnv(extra ...string) []string {
 }
 
 func enrichDeveloperPath(current string) string {
+	var extraSysDirs []string
+	if runtime.GOOS == "darwin" {
+		extraSysDirs = readEtcPathsDirs("/etc/paths", "/etc/paths.d")
+	}
+	return enrichDeveloperPathWithDirs(current, extraSysDirs)
+}
+
+func enrichDeveloperPathWithDirs(current string, extraSysDirs []string) string {
 	parts := filepath.SplitList(current)
 	seen := make(map[string]bool, len(parts))
 	for _, p := range parts {
@@ -886,10 +907,16 @@ func enrichDeveloperPath(current string) string {
 	var candidates []string
 	if runtime.GOOS != "windows" {
 		candidates = append(candidates, commonDeveloperBinDirs...)
+		candidates = append(candidates, extraSysDirs...)
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			candidates = append(candidates,
+				filepath.Join(home, ".local", "share", "mise", "shims"),
+				filepath.Join(home, ".asdf", "shims"),
+				filepath.Join(home, ".g", "go", "bin"),
 				filepath.Join(home, "go", "bin"),
 				filepath.Join(home, ".cargo", "bin"),
+				filepath.Join(home, ".bun", "bin"),
+				filepath.Join(home, ".volta", "bin"),
 				filepath.Join(home, ".local", "bin"),
 			)
 		}
@@ -905,4 +932,37 @@ func enrichDeveloperPath(current string) string {
 		}
 	}
 	return strings.Join(parts, string(filepath.ListSeparator))
+}
+
+// readEtcPathsDirs parses macOS path_helper files (/etc/paths and /etc/paths.d/*)
+// so PKG-installed toolchains such as /usr/local/go/bin (/etc/paths.d/go) are
+// discoverable even when gbx mcp-server is launched by a GUI host with minimal PATH.
+func readEtcPathsDirs(pathsFile, pathsDir string) []string {
+	var dirs []string
+	appendLines := func(filePath string) {
+		data, err := fsutil.ReadRegularFileLimited(filePath, 64<<10)
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if d := strings.TrimSpace(line); d != "" && filepath.IsAbs(d) {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	if pathsFile != "" {
+		appendLines(pathsFile)
+	}
+	if pathsDir != "" {
+		entries, err := os.ReadDir(pathsDir)
+		if err == nil {
+			for _, e := range entries {
+				if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+					continue
+				}
+				appendLines(filepath.Join(pathsDir, e.Name()))
+			}
+		}
+	}
+	return dirs
 }

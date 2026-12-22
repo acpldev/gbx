@@ -17,7 +17,7 @@ import (
 	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/provider"
 	"github.com/acpldev/gbx/internal/proxymanager"
-	"github.com/charmbracelet/x/term"
+	"github.com/acpldev/gbx/internal/termutil"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -29,7 +29,7 @@ var (
 	codexMenuPromptAction   = proxymanager.PromptMenuAction
 	codexIsInteractiveInput = func(r io.Reader) bool {
 		file, ok := r.(*os.File)
-		return ok && term.IsTerminal(file.Fd())
+		return ok && termutil.IsTerminal(file.Fd())
 	}
 	startCodexProxy = func(ctx context.Context, m *proxymanager.Manager, executable string, p provider.Provider) (*proxymanager.State, error) {
 		return m.Start(ctx, executable, p)

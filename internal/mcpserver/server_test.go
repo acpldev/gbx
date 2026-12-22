@@ -1103,3 +1103,49 @@ func assertNoFileWriteTools(t *testing.T, raw json.RawMessage) {
 		}
 	}
 }
+
+func TestWorkspaceRemovePreservesPersistedFlagsAndBackgroundOnly(t *testing.T) {
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	initGitRepo(t, repoA)
+	initGitRepo(t, repoB)
+	cfgPath := filepath.Join(t.TempDir(), "mcp.json")
+
+	if _, _, err := mcpserver.SavePersistedConfig(cfgPath, mcpserver.PersistedConfig{
+		Workspaces:        []string{repoA, repoB},
+		BatchOnly:         false,
+		NoFileTools:       true,
+		ComputerUse:       true,
+		BackgroundOnly:    true,
+		AllowedApps:       []string{"Simulator", "Calculator"},
+		NoFileToolsSet:    true,
+		ComputerUseSet:    true,
+		BackgroundOnlySet: true,
+		AllowedAppsSet:    true,
+	}, false); err != nil {
+		t.Fatalf("SavePersistedConfig: %v", err)
+	}
+
+	host := startTestServer(t, mcpserver.Config{ConfigPath: cfgPath}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}})
+	host.notify("notifications/initialized", nil)
+
+	rmOut, isErr := host.callTool("workspace_remove", map[string]any{"path": repoA})
+	if isErr || !strings.Contains(rmOut, `"removed": true`) {
+		t.Fatalf("workspace_remove failed: isErr=%v out=%s", isErr, rmOut)
+	}
+
+	reloaded, err := mcpserver.LoadPersistedConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadPersistedConfig after workspace_remove: %v", err)
+	}
+	if !reloaded.BackgroundOnly {
+		t.Fatalf("workspace_remove wiped persisted background_only guardrail: %+v", reloaded)
+	}
+	if !reloaded.ComputerUse || !reloaded.NoFileTools || len(reloaded.AllowedApps) != 2 {
+		t.Fatalf("workspace_remove corrupted persisted flags: %+v", reloaded)
+	}
+	if len(reloaded.Workspaces) != 1 || filepath.Base(reloaded.Workspaces[0]) != filepath.Base(repoB) {
+		t.Fatalf("expected only repoB remaining in persisted workspaces, got %+v", reloaded.Workspaces)
+	}
+}

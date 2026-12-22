@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/x/term"
+	"github.com/acpldev/gbx/internal/termutil"
 )
 
 // RepoReleasesBase is the base URL for gbx's GitHub release asset downloads.
@@ -331,7 +331,7 @@ func DownloadReleaseBinary(ctx context.Context, url, dest, wantSHA256 string) (e
 	progress := &DownloadProgress{
 		Reader: resp.Body,
 		Total:  resp.ContentLength,
-		IsTerm: term.IsTerminal(os.Stderr.Fd()),
+		IsTerm: termutil.IsTerminal(os.Stderr.Fd()),
 	}
 	digest := sha256.New()
 	archive, err := gzip.NewReader(io.TeeReader(progress, digest))
