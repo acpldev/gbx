@@ -531,8 +531,70 @@ function run(argv) {
     return aFront - bFront;
   });
 
+  const urlNeedle = String(req.url_contains || "").toLowerCase();
+  const titleNeedle = String(req.title_contains || "").toLowerCase();
+  const hasTabFilter = !!(urlNeedle || titleNeedle);
+  const scanAllRunning = !req.explicit && hasTabFilter && (req.list_tabs || req.tab_index === 0);
+
+  function collectMatchingTabs(winsObj, family) {
+    const out = [];
+    for (let wi = 0; wi < winsObj.list.length; wi++) {
+      const wObj = winsObj.list[wi];
+      if (req.window_index > 0 && wObj.windowIndex !== req.window_index) {
+        continue;
+      }
+      const activeIdx = getActiveTabIndex(wObj.win, wObj.tabs, family);
+      for (let ti = 0; ti < wObj.tabs.length; ti++) {
+        const t = wObj.tabs[ti];
+        const u = getTabURL(t);
+        const ttl = getTabTitle(t, family);
+        if (urlNeedle && u.toLowerCase().indexOf(urlNeedle) === -1) continue;
+        if (titleNeedle && ttl.toLowerCase().indexOf(titleNeedle) === -1) continue;
+        out.push({
+          window_index: wObj.windowIndex,
+          tab_index: ti + 1,
+          active: (ti + 1) === activeIdx,
+          title: ttl,
+          url: u
+        });
+      }
+    }
+    return out;
+  }
+
+  function findFirstMatchingTab(winsObj, family) {
+    for (let wi = 0; wi < winsObj.list.length; wi++) {
+      const wObj = winsObj.list[wi];
+      if (req.window_index > 0 && wObj.windowIndex !== req.window_index) {
+        continue;
+      }
+      const activeIdx = getActiveTabIndex(wObj.win, wObj.tabs, family);
+      const order = [];
+      if (activeIdx >= 1 && activeIdx <= wObj.tabs.length) {
+        order.push(activeIdx - 1);
+      }
+      for (let ti = 0; ti < wObj.tabs.length; ti++) {
+        if (ti !== activeIdx - 1) order.push(ti);
+      }
+      for (let oi = 0; oi < order.length; oi++) {
+        const ti = order[oi];
+        const t = wObj.tabs[ti];
+        const u = getTabURL(t);
+        const ttl = getTabTitle(t, family);
+        if (urlNeedle && u.toLowerCase().indexOf(urlNeedle) === -1) continue;
+        if (titleNeedle && ttl.toLowerCase().indexOf(titleNeedle) === -1) continue;
+        return { winObj: wObj, tab: t, tabIdx: ti + 1 };
+      }
+    }
+    return null;
+  }
+
   let selected = null;
   let selectedWins = null;
+  let matchedListTabs = null;
+  let matchedTabHit = null;
+  let firstOpen = null;
+  const checkedBrowsers = [];
   let lastAutoErr = null;
   for (let i = 0; i < runningCandidates.length; i++) {
     const cand = runningCandidates[i];
@@ -540,6 +602,30 @@ function run(argv) {
       const app = Application(cand.bundle_id);
       const collected = collectWindowsWithTabs(app, cand.family);
       if (collected.list.length > 0) {
+        checkedBrowsers.push(cand.app_name);
+        if (!firstOpen) {
+          firstOpen = { spec: cand, app: app, wins: collected };
+        }
+        if (scanAllRunning) {
+          if (req.list_tabs) {
+            const list = collectMatchingTabs(collected, cand.family);
+            if (list.length > 0) {
+              selected = { spec: cand, app: app };
+              selectedWins = collected;
+              matchedListTabs = list;
+              break;
+            }
+          } else {
+            const hit = findFirstMatchingTab(collected, cand.family);
+            if (hit) {
+              selected = { spec: cand, app: app };
+              selectedWins = collected;
+              matchedTabHit = hit;
+              break;
+            }
+          }
+          continue;
+        }
         selected = { spec: cand, app: app };
         selectedWins = collected;
         break;
@@ -562,6 +648,11 @@ function run(argv) {
     }
   }
 
+  if (!selected && firstOpen) {
+    selected = { spec: firstOpen.spec, app: firstOpen.app };
+    selectedWins = firstOpen.wins;
+  }
+
   if (!selected) {
     if (lastAutoErr) {
       return fail("automation_denied", lastAutoErr.browser, "", lastAutoErr.msg);
@@ -572,32 +663,9 @@ function run(argv) {
   const spec = selected.spec;
   const app = selected.app;
   const family = spec.family;
-  const urlNeedle = String(req.url_contains || "").toLowerCase();
-  const titleNeedle = String(req.title_contains || "").toLowerCase();
 
   if (req.list_tabs) {
-    const tabList = [];
-    for (let wi = 0; wi < selectedWins.list.length; wi++) {
-      const wObj = selectedWins.list[wi];
-      if (req.window_index > 0 && wObj.windowIndex !== req.window_index) {
-        continue;
-      }
-      const activeIdx = getActiveTabIndex(wObj.win, wObj.tabs, family);
-      for (let ti = 0; ti < wObj.tabs.length; ti++) {
-        const t = wObj.tabs[ti];
-        const u = getTabURL(t);
-        const ttl = getTabTitle(t, family);
-        if (urlNeedle && u.toLowerCase().indexOf(urlNeedle) === -1) continue;
-        if (titleNeedle && ttl.toLowerCase().indexOf(titleNeedle) === -1) continue;
-        tabList.push({
-          window_index: wObj.windowIndex,
-          tab_index: ti + 1,
-          active: (ti + 1) === activeIdx,
-          title: ttl,
-          url: u
-        });
-      }
-    }
+    const tabList = matchedListTabs !== null ? matchedListTabs : collectMatchingTabs(selectedWins, family);
     if (req.window_index > 0 && tabList.length === 0) {
       let foundWin = false;
       for (let wi = 0; wi < selectedWins.list.length; wi++) {
@@ -619,38 +687,15 @@ function run(argv) {
   let targetTab = null;
   let targetTabIdx = 0;
 
-  if ((urlNeedle || titleNeedle) && req.tab_index === 0) {
-    // Search matching tabs across open windows (or within explicit window_index),
-    // checking each window's active tab first so active tabs win ties.
-    for (let wi = 0; wi < selectedWins.list.length && !targetTab; wi++) {
-      const wObj = selectedWins.list[wi];
-      if (req.window_index > 0 && wObj.windowIndex !== req.window_index) {
-        continue;
-      }
-      const activeIdx = getActiveTabIndex(wObj.win, wObj.tabs, family);
-      const order = [];
-      if (activeIdx >= 1 && activeIdx <= wObj.tabs.length) {
-        order.push(activeIdx - 1);
-      }
-      for (let ti = 0; ti < wObj.tabs.length; ti++) {
-        if (ti !== activeIdx - 1) order.push(ti);
-      }
-      for (let oi = 0; oi < order.length; oi++) {
-        const ti = order[oi];
-        const t = wObj.tabs[ti];
-        const u = getTabURL(t);
-        const ttl = getTabTitle(t, family);
-        if (urlNeedle && u.toLowerCase().indexOf(urlNeedle) === -1) continue;
-        if (titleNeedle && ttl.toLowerCase().indexOf(titleNeedle) === -1) continue;
-        targetWinObj = wObj;
-        targetTab = t;
-        targetTabIdx = ti + 1;
-        break;
-      }
+  if (hasTabFilter && req.tab_index === 0) {
+    const hit = matchedTabHit || findFirstMatchingTab(selectedWins, family);
+    if (!hit) {
+      const scopeDesc = checkedBrowsers.length > 1 ? checkedBrowsers.join(", ") : spec.app_name;
+      return fail("tab_not_found", spec.app_name, "", "no tab in " + scopeDesc + " matched the requested url_contains/title_contains filter");
     }
-    if (!targetTab) {
-      return fail("tab_not_found", spec.app_name, "", "no tab in " + spec.app_name + " matched the requested url_contains/title_contains filter");
-    }
+    targetWinObj = hit.winObj;
+    targetTab = hit.tab;
+    targetTabIdx = hit.tabIdx;
   } else {
     if (req.window_index > 0) {
       for (let wi = 0; wi < selectedWins.list.length; wi++) {

@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/acpldev/gbx/internal/process"
 )
 
 //go:embed gbx_touch_agent.jar
@@ -151,6 +153,7 @@ func startExecAndroidTouchClient(ctx context.Context, runner mobileCmdRunner, ad
 
 	shellCmd := fmt.Sprintf("CLASSPATH=%s app_process / %s", singleQuotePOSIX(remote), androidTouchAgentClass)
 	cmd := exec.Command(adbPath, "-s", serial, "shell", shellCmd)
+	process.ConfigureGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -288,23 +291,26 @@ func (c *execAndroidTouchClient) closeLocked() {
 		return
 	}
 	c.closed = true
-	if c.stop != nil {
-		close(c.stop)
-		c.stop = nil
-	}
 	if c.stdin != nil {
 		_, _ = io.WriteString(c.stdin, "QUIT\n")
 		_ = c.stdin.Close()
 		c.stdin = nil
 	}
+	if c.stop != nil {
+		close(c.stop)
+		c.stop = nil
+	}
 	if c.cmd != nil && c.cmd.Process != nil {
+		// Wait for the stdout reader goroutine to stop before calling cmd.Wait()
+		// (required by os/exec.StdoutPipe). If the child stays silent and keeps
+		// stdout open, kill the process tree so ReadString receives EOF.
 		if c.done != nil {
-			grace := time.NewTimer(250 * time.Millisecond)
+			grace := time.NewTimer(200 * time.Millisecond)
 			select {
 			case <-c.done:
 				grace.Stop()
 			case <-grace.C:
-				_ = c.cmd.Process.Kill()
+				process.KillTree(c.cmd)
 				killWait := time.NewTimer(500 * time.Millisecond)
 				select {
 				case <-c.done:
@@ -312,10 +318,23 @@ func (c *execAndroidTouchClient) closeLocked() {
 				case <-killWait.C:
 				}
 			}
-		} else {
-			_ = c.cmd.Process.Kill()
 		}
-		_ = c.cmd.Wait()
+		// Closing c.stop may let the reader exit while a misbehaving child is
+		// still running (for example flooding stdout while ignoring QUIT). Bound
+		// cmd.Wait() with a short grace window and kill the process tree if needed.
+		waitDone := make(chan struct{})
+		go func() {
+			_ = c.cmd.Wait()
+			close(waitDone)
+		}()
+		waitGrace := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-waitDone:
+			waitGrace.Stop()
+		case <-waitGrace.C:
+			process.KillTree(c.cmd)
+			<-waitDone
+		}
 	}
 }
 

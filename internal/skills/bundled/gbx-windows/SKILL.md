@@ -1,43 +1,71 @@
 ---
 name: gbx-windows
-description: Automate Windows desktop applications, windows, and system workflows in the background using GBX's native Windows UI Automation Computer Use backend (ui_list_windows, ui_inspect, ui_screenshot, ui_act) alongside native PowerShell and winget CLIs.
+description: Use when inspecting or automating Windows desktop applications, windows, Taskbar/System Tray, Electron/browser panes, or Windows system workflows in the background using GBX Windows UI Automation ui_* MCP tools alongside PowerShell and winget. Do NOT trigger for macOS apps or macOS AppleScript browser_read_page (use gbx-macos or gbx-chrome), Android/iOS mobile devices (use gbx-android or gbx-ios), or local Git repo coding/builds (use gbx-local-coding).
 ---
 
 # GBX Windows Background-First Desktop Automation
 
 Automate Windows desktop applications cleanly using **GBX's built-in Windows UI Automation (`ui_*`) backend** (zero-dependency persistent .NET UIA helper compiled once with Windows' built-in `csc.exe`, background-first by default) paired with PowerShell / `winget` for non-GUI system tasks.
 
-## 1. Tool Routing Decision Tree
+## Core Principles & Applicability
 
-### A. App UI Inspection & Background Interaction (Use Unified GBX `ui_*` MCP Tools)
-1. **Discover windows & apps**: Call `ui_list_windows()` first to get exact `window_id` (HWND), `app` (process name), `bundle_id` (`<app>.exe`), `title`, DPI `display_scale`, and screen bounds.
-2. **Inspect UI Automation tree**:
-   - Target window: `ui_inspect(app="<AppName>", window_id=<id>)` (traverses Windows `TreeWalker.ControlViewWalker`, redacts `IsPassword` fields, and issues short refs `e1..eN`).
-   - Browser / Electron webpage views: pass `web_only=true` (or `role_root="Document"`) and optional `max_text_length=1000` / `max_nodes=500..1000` on `ui_inspect` to skip outer browser chrome, inspect the largest visible `Document` subtree directly, and read `web_url`/`web_title` when exposed.
-   - Taskbar / System Tray: `ui_inspect(scope="dock")` (Windows Taskbar `Shell_TrayWnd`) or `ui_inspect(scope="menubar")` (System Tray `TrayNotifyWnd`).
-3. **Act in the background (default)**:
-   - `ui_act` defaults to `background: true, activate: false`:
-     - `press` / `click` invoke Windows UIA `InvokePattern` → `TogglePattern` → `SelectionItemPattern` → `ExpandCollapsePattern` (and `AutomationElement.FromPoint` hit-testing for coordinates) without stealing focus or moving the physical mouse, falling back to client-targeted `PostMessage`.
-     - `set_value` / `type` use UIA `ValuePattern.SetValue` (full UTF-8/CJK without touching the clipboard) or window-targeted `WM_CHAR`.
-     - `menu` traverses UIA `MenuItem` hierarchies cleanly in the background.
-     - `scroll` uses UIA `ScrollPattern` or window-targeted `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`.
-     - `move_window`, `resize_window`, `minimize_window`, `unminimize_window` (`SW_SHOWNOACTIVATE`), and `close_window` (`WindowPattern.Close` / `WM_CLOSE`) stay in the background.
-4. **Silent background screenshots**: Call `ui_screenshot(window_id=<id>, annotate=true)` — captures via `PrintWindow(PW_RENDERFULLCONTENT)` even when the window is occluded behind other windows, with Set-of-Marks numbered `e1..eN` overlays and exact `scale_x`/`scale_y` for `coord_space="image"`.
+- **Discover first, act via UIA handles:** Call `ui_list_windows()` first for exact `window_id` (HWND), `app`, `bundle_id` (`<app>.exe`), `display_scale`, and `bounds`, then `ui_inspect` for generation-qualified handles (`s1:e1`, `s1:e2`, ...).
+- **Background-first by default:** `ui_act` defaults to `background: true, activate: false`, preferring UIA `InvokePattern` → `TogglePattern` → `SelectionItemPattern` → `ExpandCollapsePattern`, `ValuePattern.SetValue` / `WM_CHAR` (full UTF-8/CJK without touching the clipboard), `ScrollPattern` / `WM_MOUSEWHEEL`, and `WindowPattern` / `SW_SHOWNOACTIVATE`.
+- **Browser & Electron shortcut (`web_only=true`):** On Windows Chrome, Edge, Firefox, or Electron windows, pass `web_only=true` (or `role_root="Document"` / `"web"`) with `max_text_length=1000` and `max_nodes=500..1000` to skip outer browser chrome, inspect the largest visible `Document` subtree, and read `web_url` / `web_title` when exposed.
+- **Silent background capture & batching:** `ui_screenshot` uses `PrintWindow(PW_RENDERFULLCONTENT)` so occluded windows capture cleanly without stealing focus. Batch read steps in `read_batch` and action sequences in `run_batch`.
 
-### B. Foreground Fallback Etiquette
-- Pass `activate: true` / `background: false` or use `drag` only when a custom DirectX/OpenGL canvas ignores background UIA and `PostMessage`.
-- Keep `restore_focus: true` and `restore_cursor: true` (both default true) so GBX automatically restores the user's previous foreground window and mouse cursor afterward.
-- When `--background-only` (`GBX_CUA_BACKGROUND_ONLY=1`) is active, foreground activation, `drag`/`move`, clipboard `paste`, and multi-key foreground hotkeys are strictly blocked.
+## Workflow
 
-### C. System, Process & Package Tasks (Native PowerShell / `winget`)
-Use PowerShell (`-NoProfile`) directly for non-GUI operations:
-```powershell
-# Inspect processes, services, or packages
-Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object Id, ProcessName, MainWindowTitle
-winget list --name "Chrome"
+1. **Discover windows:** Call `ui_list_windows(app="<AppName>")` to get `window_id` (HWND) and check `--allow-app` / `--background-only` policy.
+2. **Inspect UI Automation tree:**
+   - Standard window: `ui_inspect(window_id=<hwnd>)`.
+   - Browser / Electron pane: `ui_inspect(window_id=<hwnd>, web_only=true, max_text_length=1000, max_nodes=500)`.
+   - Taskbar / System Tray: `ui_inspect(scope="dock")` (`Shell_TrayWnd`) or `ui_inspect(scope="menubar")` (`TrayNotifyWnd`).
+3. **Execute background actions:** Call `ui_act` with `ref="s1:e5"` and `window_id=<hwnd>` (`press`, `set_value`, `type`, `menu`, `scroll`, `hotkey`, `move_window`, `resize_window`, `minimize_window`, `unminimize_window`, `close_window`, `open_app`, `quit_app`, `wait`).
+4. **Verify visually if needed:** Call `ui_screenshot(window_id=<hwnd>, annotate=true)` for Set-of-Marks overlays and `coord_space="image"` mapping.
+5. **Use PowerShell (`-NoProfile`) / `winget` for non-GUI tasks:**
+   ```powershell
+   Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object Id, ProcessName, MainWindowTitle
+   winget list --accept-source-agreements
+   Start-Process notepad.exe -WindowStyle Minimized
+   ```
+
+## Tool Usage Guide
+
+| Tool | When | Key params / Notes |
+| :--- | :--- | :--- |
+| `ui_list_windows` | Always first for Windows apps | `app`, `include_offscreen`, `include_small`. Returns HWND `window_id`, `pid`, `bundle_id`, `bounds`, `display_scale`. |
+| `ui_inspect` | Inspect UIA tree or browser `Document` | `window_id`, `scope` (`window`\|`dock`\|`menubar`), `web_only=true`, `role_root` (`Document`\|`web`), `query`, `interactive_only`, `max_depth` (1–30), `max_nodes` (1–1000), `max_text_length` (40–4000). |
+| `ui_screenshot` | Silent `PrintWindow` capture | `window_id`, `annotate=true`, `region`, `max_dim`, `format` (`png`\|`jpeg`), `background_only`. |
+| `ui_act` | Background UIA / window actions | `action`, `ref` (`s1:e5`), `window_id`, `text`, `keys`, `menu_path`, `background`, `background_only`, `activate`, `restore_focus`, `restore_cursor`, `wait_for_query`, `inspect_after`, `screenshot_after`. |
+| `read_batch` / `run_batch` | Group reads or actions in one call | Up to 25 steps; `read_batch` is read-only. |
+
+## Scope Boundaries & Gotchas
+
+- **No AppleScript `browser_read_page` on Windows:** `browser_read_page` is macOS-only. On Windows browsers, use `ui_inspect(web_only=true, max_text_length=2000, max_nodes=1000)` for background reading/controls, or hand off to `gbx-chrome` (CDP / Playwright) for full DOM/Network control.
+- **Foreground fallback & `--background-only`:** Pass `activate: true` / `background: false` or `drag` only when a DirectX/OpenGL canvas ignores UIA and `PostMessage`. Keep `restore_focus: true` and `restore_cursor: true` (defaults). Under `--background-only` (`GBX_CUA_BACKGROUND_ONLY=1`) or per-call `background_only: true`, foreground activation, `drag`/`move`, clipboard `paste`, and multi-key foreground hotkeys are strictly blocked.
+- **Blocked sensitive Windows processes:** `consent.exe` (UAC), `CredentialUIBroker.exe`, `LogonUI.exe`, `LockApp.exe`, `SecHealthUI.exe`, `lsass.exe`, `winlogon.exe`, and `IsPassword` fields (`<redacted>`) are strictly blocked/redacted.
+
+## Examples
+
+### Example 1: Inspect a Windows Edge/Chrome Webpage in Background (`ui_inspect`)
+
+```json
+{
+  "app": "msedge",
+  "web_only": true,
+  "max_text_length": 1200,
+  "max_nodes": 600
+}
 ```
-- For browser tabs or Electron apps with DevTools enabled, prefer the **`gbx-chrome`** skill (CDP / Playwright) over GUI automation.
 
-## 2. Guardrails
-- Sensitive Windows authentication/security prompts (`consent.exe` UAC, `CredentialUIBroker.exe`, `LogonUI.exe`, `LockApp.exe`, `SecHealthUI.exe`, `lsass.exe`, `winlogon.exe`) are permanently blocked in both GBX and the helper.
-- Never attempt to bypass UAC, Windows Hello, BitLocker, or password prompts; pause and ask the user.
+### Example 2: Background Form Fill + Submit (`run_batch`)
+
+```json
+{
+  "steps": [
+    {"tool": "ui_act", "args_json": "{\"action\":\"set_value\",\"ref\":\"s1:e8\",\"text\":\"status check\"}"},
+    {"tool": "ui_act", "args_json": "{\"action\":\"press\",\"ref\":\"s1:e9\",\"screenshot_after\":true}"}
+  ]
+}
+```

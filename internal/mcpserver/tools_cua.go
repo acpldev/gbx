@@ -273,7 +273,7 @@ func (s *Server) registerCUATools() {
 
 	s.addTool(ToolDef{
 		Name:        "ui_inspect",
-		Description: "Inspect a macOS / Windows window's pruned Accessibility / UI Automation semantic tree (or scope='menubar' / scope='dock' for menu bar / system tray and Dock / Taskbar items) and assign generation-qualified handles (s1:e1, s1:e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields.",
+		Description: "Inspect a macOS / Windows window's pruned Accessibility / UI Automation semantic tree (or scope='menubar' / scope='dock' for menu bar / system tray and Dock / Taskbar items) and assign generation-qualified handles (s1:e1, s1:e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields. For browser/Electron pages, pass web_only=true (or role_root='AXWebArea'|'Document') and optional max_text_length (up to 4000) / max_nodes (up to 1000) to skip outer browser chrome and inspect web_url/web_title directly.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"scope": {
 				Type:        "string",
