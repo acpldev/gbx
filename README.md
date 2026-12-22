@@ -24,7 +24,7 @@
 | gbx（启动器、代理、WebUI） | MIT | [acpldev/gbx](https://github.com/acpldev/gbx) |
 | Grok Build agent | Apache-2.0 | [xai-org/grok-build](https://github.com/xai-org/grok-build)，固定在 [`third_party/grok-build/REVISION`](third_party/grok-build/REVISION) 记录的提交 |
 
-为什么这很重要：Grok Build 的开源仓库自 2026-09-29 起停留在 **1.0.45**，而官方通过 `x.ai/cli` 分发、并会自动更新的二进制已经到了 1.0.88 —— 这些新版本**没有公开源码**，你无法审计一个能读写你代码、执行 shell 命令的 agent 到底做了什么。
+为什么这很重要：Grok Build 的开源仓库自 2026-09-29 起停留在 **1.0.45**，而官方通过 `x.ai/cli` 分发、并会自动更新的二进制已经到了 1.0.116 —— 这些新版本**没有公开源码**，你无法审计一个能读写你代码、执行 shell 命令的 agent 到底做了什么。
 
 gbx 的做法：
 
@@ -196,7 +196,7 @@ gbx 采用 MIT。上游开源运行时（`xai-org/grok-build`）采用 Apache-2.
 | gbx (launcher, proxy, WebUI) | MIT | [acpldev/gbx](https://github.com/acpldev/gbx) |
 | Grok Build agent | Apache-2.0 | [xai-org/grok-build](https://github.com/xai-org/grok-build), pinned to the commit in [`third_party/grok-build/REVISION`](third_party/grok-build/REVISION) |
 
-Why it matters: the open-source Grok Build repository has stayed at **1.0.45** since 2026-09-29, while the official binary distributed through `x.ai/cli`, which updates itself, has reached 1.0.88. Those newer versions **have no published source**, so there is no way to audit what an agent that reads and writes your code and runs shell commands actually does.
+Why it matters: the open-source Grok Build repository has stayed at **1.0.45** since 2026-09-29, while the official binary distributed through `x.ai/cli`, which updates itself, has reached 1.0.116. Those newer versions **have no published source**, so there is no way to audit what an agent that reads and writes your code and runs shell commands actually does.
 
 What gbx does about it:
 
