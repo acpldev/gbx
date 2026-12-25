@@ -3697,6 +3697,7 @@ func TestBatch3MobileKeepAwakeAutoIMECoordSpaceAndPollAlignment(t *testing.T) {
 	// clear=true ADB fallback surfaces errors from keyevent 123 instead of swallowing them.
 	bNoAgent := newDefaultMobileBackend(nil, nil)
 	bNoAgent.runner = runner
+	bNoAgent.now = getNow
 	bNoAgent.androidAgentFactory = func(_ context.Context, _, _ string) (androidTouchClient, error) {
 		return nil, errors.New("agent unavailable")
 	}
