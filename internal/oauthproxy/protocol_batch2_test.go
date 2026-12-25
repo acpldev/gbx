@@ -172,6 +172,22 @@ func seedBatch2ModelsDevCache(t *testing.T, catalogJSON string) {
 }
 
 func TestBatch2AnthropicAdaptiveThinkingFallbackClampingAndScope(t *testing.T) {
+	seedBatch2ModelsDevCache(t, `{
+		"anthropic": {
+			"id": "anthropic",
+			"name": "Anthropic",
+			"api": "https://api.anthropic.com/v1",
+			"models": {
+				"claude-opus-4-7": {
+					"id": "claude-opus-4-7",
+					"name": "Claude Opus 4.7",
+					"reasoning": true,
+					"limit": {"context": 1000000, "output": 128000},
+					"reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}]
+				}
+			}
+		}
+	}`)
 	// 1. Adaptive model (claude-opus-4-7) emits thinking.type="adaptive" + output_config.effort.
 	svc := newAnthropicMessagesService("local-key", "https://api.anthropic.com/v1", nil, nil, "up-key", nil)
 	svc.modelsDevProvider = "anthropic"
