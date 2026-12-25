@@ -15,9 +15,12 @@ import (
 // decoded back into Responses by anthropic_messages_stream.go.
 
 const (
-	// anthropicDefaultMaxTokens applies when the client sets no output limit:
-	// Messages requires max_tokens.
+	// anthropicDefaultMaxTokens applies when neither the client nor model
+	// metadata sets an output limit: Messages requires max_tokens.
 	anthropicDefaultMaxTokens = 8192
+	// anthropicAdaptiveDefaultMaxTokens gives modern adaptive-thinking Claude
+	// models ample output headroom even when models.dev metadata is absent.
+	anthropicAdaptiveDefaultMaxTokens = 64000
 	// anthropicThinkingHeadroom keeps room for the answer after the thinking
 	// budget, which counts against max_tokens.
 	anthropicThinkingHeadroom = 4096
@@ -87,7 +90,14 @@ func convertResponsesToAnthropicMessagesWithOptions(raw []byte, opts anthropicCo
 
 	maxTokens := request.MaxOutputTokens
 	if maxTokens <= 0 {
-		maxTokens = anthropicDefaultMaxTokens
+		switch {
+		case opts.maxOutputTokens > 0:
+			maxTokens = opts.maxOutputTokens
+		case opts.adaptiveThinking || isKnownAnthropicAdaptiveModel(upstreamModel):
+			maxTokens = anthropicAdaptiveDefaultMaxTokens
+		default:
+			maxTokens = anthropicDefaultMaxTokens
+		}
 	}
 	if opts.maxOutputTokens > 0 && maxTokens > opts.maxOutputTokens {
 		maxTokens = opts.maxOutputTokens

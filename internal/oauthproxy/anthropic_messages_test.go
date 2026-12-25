@@ -297,3 +297,53 @@ func TestAnthropicConversionRules(t *testing.T) {
 		t.Fatalf("missing cache breakpoint: %s", user.Raw)
 	}
 }
+
+func TestAnthropicDefaultMaxTokensUsesModelCapacityInsteadOf8K(t *testing.T) {
+	// Known model capacity from catalog/models.dev must be used when the client omits max_output_tokens.
+	known, err := convertResponsesToAnthropicMessagesWithOptions(
+		[]byte(`{"model":"claude-opus-4-7","reasoning":{"effort":"max"},"input":"hi"}`),
+		anthropicConvertOptions{maxOutputTokens: 128000, adaptiveThinking: true, supportsThinkingKnown: true, supportsThinking: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(known.body, "max_tokens").Int(); got != 128000 {
+		t.Fatalf("known capacity max_tokens = %d, want 128000", got)
+	}
+
+	// Explicit client limit still overrides the default (while clamping to model capacity).
+	explicit, err := convertResponsesToAnthropicMessagesWithOptions(
+		[]byte(`{"model":"claude-opus-4-7","max_output_tokens":4096,"input":"hi"}`),
+		anthropicConvertOptions{maxOutputTokens: 128000},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(explicit.body, "max_tokens").Int(); got != 4096 {
+		t.Fatalf("explicit max_tokens = %d, want 4096", got)
+	}
+
+	// Known adaptive model offline (no models.dev metadata) gets adaptive default headroom rather than 8192.
+	offlineAdaptive, err := convertResponsesToAnthropicMessagesWithOptions(
+		[]byte(`{"model":"claude-opus-4-7","reasoning":{"effort":"high"},"input":"hi"}`),
+		anthropicConvertOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(offlineAdaptive.body, "max_tokens").Int(); got != anthropicAdaptiveDefaultMaxTokens {
+		t.Fatalf("offline adaptive max_tokens = %d, want %d", got, anthropicAdaptiveDefaultMaxTokens)
+	}
+
+	// Unknown legacy/custom model without metadata still falls back to anthropicDefaultMaxTokens.
+	unknown, err := convertResponsesToAnthropicMessagesWithOptions(
+		[]byte(`{"model":"claude-custom","input":"hi"}`),
+		anthropicConvertOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(unknown.body, "max_tokens").Int(); got != anthropicDefaultMaxTokens {
+		t.Fatalf("unknown model max_tokens = %d, want %d", got, anthropicDefaultMaxTokens)
+	}
+}

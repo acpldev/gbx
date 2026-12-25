@@ -196,6 +196,9 @@ func TestBatch2AnthropicAdaptiveThinkingFallbackClampingAndScope(t *testing.T) {
 	if g.Get("thinking.type").String() != "adaptive" || g.Get("output_config.effort").String() != "high" {
 		t.Fatalf("adaptive model did not emit adaptive thinking + output_config: %s", conv.body)
 	}
+	if g.Get("max_tokens").Int() != 128000 {
+		t.Fatalf("adaptive model max_tokens = %d, want model capacity 128000: %s", g.Get("max_tokens").Int(), conv.body)
+	}
 	if g.Get("metadata.user_id").String() != "uid-9" {
 		t.Fatalf("metadata.user_id missing: %s", conv.body)
 	}

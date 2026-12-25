@@ -31,6 +31,7 @@ type qoderConvertedRequest struct {
 	clientModel string
 	model       qoderModel
 	stream      bool
+	maxTokens   int
 	body        map[string]any
 	adapter     *adapterRequest
 	inputTokens int
@@ -88,8 +89,8 @@ func convertResponsesToQoderWithOptions(raw []byte, catalog []qoderModel, httpSe
 		}
 	}
 	maxTokens := request.MaxOutputTokens
-	if maxTokens <= 0 {
-		maxTokens = 32_768
+	if maxTokens <= 0 && model.MaxTokens > 0 {
+		maxTokens = model.MaxTokens
 	}
 	if model.MaxTokens > 0 && maxTokens > model.MaxTokens {
 		maxTokens = model.MaxTokens
@@ -105,13 +106,16 @@ func convertResponsesToQoderWithOptions(raw []byte, catalog []qoderModel, httpSe
 	if _, exists := modelConfig["is_reasoning"]; !exists {
 		modelConfig["is_reasoning"] = model.Reasoning
 	}
-	if _, exists := modelConfig["max_output_tokens"]; !exists {
-		modelConfig["max_output_tokens"] = maxTokens
+	if _, exists := modelConfig["max_output_tokens"]; !exists && model.MaxTokens > 0 {
+		modelConfig["max_output_tokens"] = model.MaxTokens
 	}
 	if _, exists := modelConfig["source"]; !exists {
 		modelConfig["source"] = model.Source
 	}
-	parameters := map[string]any{"max_tokens": maxTokens}
+	parameters := map[string]any{}
+	if maxTokens > 0 {
+		parameters["max_tokens"] = maxTokens
+	}
 	if request.Temperature != nil {
 		parameters["temperature"] = *request.Temperature
 	}
@@ -206,6 +210,7 @@ func convertResponsesToQoderWithOptions(raw []byte, catalog []qoderModel, httpSe
 		clientModel: request.Model,
 		model:       model,
 		stream:      request.Stream,
+		maxTokens:   maxTokens,
 		body:        body,
 		adapter:     &adapter,
 		inputTokens: adapter.inputTokens,
@@ -246,24 +251,29 @@ func validateQoderTurns(turns []conversationTurn) error {
 // as a secondary fallback when the live catalog's own IDs and display_name
 // values do not match directly.
 var qoderKnownAliases = map[string]string{
-	"kimik3.1pro":     "kmodel_latest",
-	"kimik3":          "kmodel_latest",
-	"kimik2.8preview": "kmodel",
-	"qwen4max":        "qmodel_latest",
-	"qwen3.8max":      "qmodel_38max",
-	"qwen3.8flash":    "qfmodel",
-	"qwen3.7max":      "qmodel_latest",
-	"qwen3.7plus":     "qmodel",
-	"glm5.4":          "gmodel_latest",
-	"glm5.3":          "gmodel",
-	"glm5.3flash":     "gfmodel",
-	"deepseekv4pro":   "dmodel",
-	"deepseekflash":   "dfmodel",
-	"deepseekv4flash": "dfmodel",
-	"minimaxm3":       "mmodel",
-	"sonus":           "smodel",
-	"cantus":          "cmodel",
-	"qoduck":          "lmodel",
+	"kimik3.2flash":    "kmodel",
+	"kimik3.1pro":      "kmodel_latest",
+	"kimik3":           "kmodel_latest",
+	"kimik2.8preview":  "kmodel",
+	"qwen4max":         "qmodel_latest",
+	"qwen3.8max":       "qmodel_38max",
+	"qwen3.8flash":     "qfmodel",
+	"qwen3.7max":       "qmodel_latest",
+	"qwen3.7plus":      "qmodel",
+	"step5":            "jmodel",
+	"glm5.4":           "gmodel_latest",
+	"glm5.3":           "gmodel",
+	"glm5.3flash":      "gfmodel",
+	"deepseekv4pro":    "dmodel",
+	"deepseekflash":    "dfmodel",
+	"deepseekv4flash":  "dfmodel",
+	"minimaxm4":        "mmodel_latest",
+	"minimaxm3.1flash": "mmodel",
+	"minimaxm3":        "mmodel",
+	"mimov2.6pro":      "xmodel",
+	"sonus":            "smodel",
+	"cantus":           "cmodel",
+	"qoduck":           "lmodel",
 }
 
 func qoderSelectModel(requested string, catalog []qoderModel) (qoderModel, bool) {
@@ -480,13 +490,11 @@ func qoderSynthesizeFallbackModel(id, name string) qoderModel {
 		ID:            id,
 		Name:          name,
 		ContextWindow: 200_000,
-		MaxTokens:     32_768,
 		Source:        "system",
 		Config: map[string]any{
-			"key":               id,
-			"display_name":      name,
-			"max_output_tokens": 32_768,
-			"source":            "system",
+			"key":          id,
+			"display_name": name,
+			"source":       "system",
 		},
 	}
 }

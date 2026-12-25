@@ -293,7 +293,9 @@ func (service *qoderService) handleResponses(writer http.ResponseWriter, request
 		if streamErr == nil {
 			service.recordUsage(converted.model, usage)
 			LogDebugEvent("request_complete", "component", "qoder", "request_id", requestID,
-				"model", converted.model.ID, "status", http.StatusOK, "stream", true, "duration", logDuration(started))
+				"model", converted.model.ID, "status", http.StatusOK, "stream", true,
+				"stop_reason", assembler.resolvedStopReason(), "output_tokens", usage.output,
+				"max_tokens", converted.maxTokens, "duration", logDuration(started))
 			return
 		}
 		if errors.Is(streamErr, context.Canceled) || requestCtx.Err() != nil {
@@ -345,7 +347,9 @@ func (service *qoderService) handleResponses(writer http.ResponseWriter, request
 	writer.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(writer).Encode(assembler.response())
 	LogDebugEvent("request_complete", "component", "qoder", "request_id", requestID,
-		"model", converted.model.ID, "status", http.StatusOK, "stream", false, "duration", logDuration(started))
+		"model", converted.model.ID, "status", http.StatusOK, "stream", false,
+		"stop_reason", assembler.resolvedStopReason(), "output_tokens", usage.output,
+		"max_tokens", converted.maxTokens, "duration", logDuration(started))
 }
 
 func (service *qoderService) recordUsage(model qoderModel, usage qoderStreamUsage) {
@@ -835,10 +839,10 @@ func qoderFallbackModels() []qoderModel {
 	for _, definition := range definitions {
 		models = append(models, qoderModel{
 			ID: definition.id, Name: definition.name, ContextWindow: definition.context,
-			MaxTokens: 32_768, Reasoning: definition.reasoning, Vision: definition.vision,
+			Reasoning: definition.reasoning, Vision: definition.vision,
 			Source: "system", Config: map[string]any{
 				"key": definition.id, "display_name": definition.name, "is_reasoning": definition.reasoning,
-				"max_output_tokens": 32_768, "source": "system",
+				"source": "system",
 			},
 		})
 	}

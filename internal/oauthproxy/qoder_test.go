@@ -810,3 +810,87 @@ func decodeQoderBody(encoded string) ([]byte, error) {
 	restored = append(restored, standardized[:a]...)
 	return base64.StdEncoding.DecodeString(string(restored))
 }
+
+func TestQoderOutputTokensAvoidsHardcoded32KCap(t *testing.T) {
+	catalog := []qoderModel{
+		{
+			ID: "kmodel", Name: "Kimi-K3.2-Flash", Reasoning: true, Source: "system",
+			Config: map[string]any{"key": "kmodel", "display_name": "Kimi-K3.2-Flash", "source": "system"},
+		},
+		{
+			ID: "qmodel_big", Name: "Qwen Big", MaxTokens: 65_536, Reasoning: true, Source: "system",
+			Config: map[string]any{"key": "qmodel_big", "display_name": "Qwen Big", "max_output_tokens": 65_536, "source": "system"},
+		},
+	}
+
+	// 1. Live catalog omits max_output_tokens and client omits max_output_tokens:
+	// do not fabricate 32768 in parameters or model_config.
+	conv, err := convertResponsesToQoder([]byte(`{"model":"kmodel","input":"hi"}`), catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := conv.body["parameters"].(map[string]any)
+	mc := conv.body["model_config"].(map[string]any)
+	if _, exists := params["max_tokens"]; exists {
+		t.Fatalf("unexpected fabricated parameters.max_tokens = %v", params["max_tokens"])
+	}
+	if _, exists := mc["max_output_tokens"]; exists {
+		t.Fatalf("unexpected fabricated model_config.max_output_tokens = %v", mc["max_output_tokens"])
+	}
+	if conv.maxTokens != 0 {
+		t.Fatalf("conv.maxTokens = %d, want 0", conv.maxTokens)
+	}
+
+	// 2. Live catalog omits max_output_tokens, client sends explicit large budget:
+	// pass through without clamping to 32768 and do not pollute model_config.
+	convExplicit, err := convertResponsesToQoder([]byte(`{"model":"kmodel","max_output_tokens":65536,"input":"hi"}`), catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paramsExplicit := convExplicit.body["parameters"].(map[string]any)
+	mcExplicit := convExplicit.body["model_config"].(map[string]any)
+	if paramsExplicit["max_tokens"] != 65536 {
+		t.Fatalf("explicit parameters.max_tokens = %v, want 65536", paramsExplicit["max_tokens"])
+	}
+	if _, exists := mcExplicit["max_output_tokens"]; exists {
+		t.Fatalf("client budget leaked into model_config.max_output_tokens = %v", mcExplicit["max_output_tokens"])
+	}
+
+	// 3. Catalog declares max_output_tokens > 32768 and client omits max_output_tokens:
+	// use the catalog's 65536 rather than truncating to 32768.
+	convCatalog, err := convertResponsesToQoder([]byte(`{"model":"qmodel_big","input":"hi"}`), catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paramsCatalog := convCatalog.body["parameters"].(map[string]any)
+	if paramsCatalog["max_tokens"] != 65536 {
+		t.Fatalf("catalog parameters.max_tokens = %v, want 65536", paramsCatalog["max_tokens"])
+	}
+
+	// 4. Client budget exceeding declared catalog capacity still clamps to catalog capacity.
+	convClamped, err := convertResponsesToQoder([]byte(`{"model":"qmodel_big","max_output_tokens":131072,"input":"hi"}`), catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if convClamped.body["parameters"].(map[string]any)["max_tokens"] != 65536 {
+		t.Fatalf("clamped parameters.max_tokens = %v, want 65536", convClamped.body["parameters"].(map[string]any)["max_tokens"])
+	}
+
+	// 5. Fallback / synthesized models must not impose a hardcoded 32768 cap.
+	fallback := qoderFallbackModels()
+	for _, m := range fallback {
+		if m.MaxTokens != 0 {
+			t.Fatalf("fallback model %q MaxTokens = %d, want 0", m.ID, m.MaxTokens)
+		}
+		if _, exists := m.Config["max_output_tokens"]; exists {
+			t.Fatalf("fallback model %q Config unexpectedly set max_output_tokens", m.ID)
+		}
+	}
+	synth := qoderSynthesizeFallbackModel("kmodel", "Kimi-K3.2-Flash")
+	if synth.MaxTokens != 0 {
+		t.Fatalf("synthesized model MaxTokens = %d, want 0", synth.MaxTokens)
+	}
+	if _, exists := synth.Config["max_output_tokens"]; exists {
+		t.Fatalf("synthesized model Config unexpectedly set max_output_tokens")
+	}
+}
