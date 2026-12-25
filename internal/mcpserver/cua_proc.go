@@ -57,15 +57,32 @@ Supported ops:
                full_screen?}
       result: {action, method, background, foreground_required?, occluded?, occluded_by?,
                ref_warning?, focus_restored?, inspect?, screenshot?, ...action-specific fields}
+  - "ocr_image":
+      params: {image_base64? | image_path?, languages?: ["zh-Hans", "en-US"], fast?: false}
+      result: {engine, width, height, items: [{text, confidence, box: [x,y,w,h]}]}
+      caller: mobile_backend.go (host native OCR on image bytes/path; does not target any app)
   - "selftest":
       params: {}
       result: {ok: true, checks: [...]}
 */
 
+const (
+	cuaCompileTimeout  = 90 * time.Second
+	cuaStopWaitTimeout = time.Second
+	cuaIdleTimeout     = 5 * time.Minute
+)
+
 // cuaGenerationProvider is optionally implemented by process-backed CUA backends
 // so Server can invalidate snapshot ref bookkeeping when the helper restarts.
 type cuaGenerationProvider interface {
 	Generation() uint64
+}
+
+// cuaPreparer is optionally implemented by compiled-helper CUA backends so
+// first-run compilation receives its own independent timeout budget before
+// policyCUABackend starts the per-op timeout clock.
+type cuaPreparer interface {
+	Prepare(ctx context.Context) error
 }
 
 type boundedTailBuffer struct {
@@ -131,6 +148,8 @@ func cuaOpTimeout(op string, params map[string]any) time.Duration {
 	switch strings.ToLower(strings.TrimSpace(op)) {
 	case "status", "selftest":
 		return 15 * time.Second
+	case "ocr_image":
+		return 20 * time.Second
 	case "list_windows":
 		return 25 * time.Second
 	case "inspect", "screenshot":
@@ -175,12 +194,24 @@ func paramInt(v any) (int, bool) {
 }
 
 func (p *policyCUABackend) Call(ctx context.Context, op string, params map[string]any) (json.RawMessage, error) {
+	if prep, ok := p.inner.(cuaPreparer); ok {
+		if err := prep.Prepare(ctx); err != nil {
+			return nil, err
+		}
+	}
+
 	merged := make(map[string]any, len(params)+2)
 	for k, v := range params {
 		merged[k] = v
 	}
 	// Always enforce server policy; never allow a sub-caller to omit or widen allowed_apps.
-	merged["allowed_apps"] = nonNilStrings(p.allowedApps)
+	// ocr_image operates purely on caller-supplied image bytes/path rather than any desktop app,
+	// so it is always permitted without requiring a target app in allowed_apps.
+	if strings.EqualFold(strings.TrimSpace(op), "ocr_image") {
+		merged["allowed_apps"] = []string{}
+	} else {
+		merged["allowed_apps"] = nonNilStrings(p.allowedApps)
+	}
 	if p.backgroundOnly {
 		merged["background_only"] = true
 	} else if _, exists := merged["background_only"]; !exists {
@@ -302,6 +333,93 @@ func (g *cuaRefGuard) IsBlocked(gen uint64, ref string) bool {
 		return false
 	}
 	return g.latestBare[trimmed]
+}
+
+// cuaWindowCache caches window metadata (window_id -> cuaWindowInfo) scoped to
+// the active helper generation so repeated ui_act / ui_screenshot / ui_inspect
+// calls with an explicit window_id enforce --allow-app and sensitive-app blocks
+// in O(1) memory without issuing a redundant full list_windows IPC before every op.
+type cuaWindowCache struct {
+	mu         sync.Mutex
+	generation uint64
+	byID       map[int]cuaWindowInfo
+}
+
+func (c *cuaWindowCache) resetIfNeededLocked(gen uint64) {
+	if c.byID == nil || c.generation != gen {
+		c.generation = gen
+		c.byID = make(map[int]cuaWindowInfo, 32)
+	}
+}
+
+func (c *cuaWindowCache) RecordAll(gen uint64, wins []cuaWindowInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetIfNeededLocked(gen)
+	if len(c.byID)+len(wins) > 512 {
+		c.byID = make(map[int]cuaWindowInfo, len(wins)+16)
+	}
+	for _, w := range wins {
+		if w.WindowID > 0 {
+			c.byID[w.WindowID] = w
+		}
+	}
+}
+
+func (c *cuaWindowCache) RecordOne(gen uint64, w cuaWindowInfo) {
+	if w.WindowID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetIfNeededLocked(gen)
+	if len(c.byID) >= 512 {
+		c.byID = make(map[int]cuaWindowInfo, 32)
+	}
+	c.byID[w.WindowID] = w
+}
+
+func (c *cuaWindowCache) Lookup(gen uint64, windowID int) (cuaWindowInfo, bool) {
+	if windowID <= 0 {
+		return cuaWindowInfo{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byID == nil || c.generation != gen {
+		return cuaWindowInfo{}, false
+	}
+	w, ok := c.byID[windowID]
+	return w, ok
+}
+
+func (c *cuaWindowCache) Evict(gen uint64, windowID int) {
+	if windowID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byID != nil && c.generation == gen {
+		delete(c.byID, windowID)
+	}
+}
+
+func (c *cuaWindowCache) EvictApp(gen uint64, app string) {
+	want := strings.ToLower(strings.TrimSpace(app))
+	if want == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byID == nil || c.generation != gen {
+		return
+	}
+	for id, w := range c.byID {
+		if strings.ToLower(strings.TrimSpace(w.App)) == want ||
+			strings.ToLower(strings.TrimSpace(w.BundleName)) == want ||
+			strings.ToLower(strings.TrimSpace(w.BundleID)) == want {
+			delete(c.byID, id)
+		}
+	}
 }
 
 // acquireCompileLock coordinates cross-process compilation of a cached helper binary

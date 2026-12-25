@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -292,6 +293,11 @@ func parseAndroidCLILayoutJSON(data []byte, query string, interactiveOnly bool, 
 		isInteractive := clickable || editable || scrollable || checkable || longClickable || (focusable && (text != "" || desc != ""))
 		hasContent := text != "" || desc != "" || resID != ""
 		keep := hasBox && !n.Hidden && (!androidContainerClasses[role] || isInteractive || hasContent)
+		// Mini-program / WebView canvases emit anonymous filler boxes (no class/role, no text,
+		// no interactions); dropping them keeps sparse-canvas detection honest.
+		if role == "" && !isInteractive && !hasContent {
+			keep = false
+		}
 		if interactiveOnly {
 			keep = hasBox && !n.Hidden && isInteractive
 		}
@@ -403,7 +409,7 @@ func (b *defaultMobileBackend) inspectAndroidWithCLI(ctx context.Context, dev Mo
 
 	hint := ""
 	if query == "" && isSparseCanvasNodes(nodes) {
-		hint = "Sparse Accessibility tree (likely a WebView, Flutter/Unity canvas, or mini-game). Prefer mobile_screenshot(detect_visual=true) to auto-label clickable visual refs (v1, v2...) or mobile_screenshot(grid=true, format='jpeg') with stateful mobile_act actions (touch_down, touch_move with dx/dy, touch_up, touch_path)."
+		hint = "Sparse Accessibility tree (likely a WebView, Flutter/Unity canvas, or mini-game). Prefer mobile_screenshot(detect_visual=true) to auto-label clickable visual refs (v1, v2...) or mobile_screenshot(grid=true, format='jpeg') with stateful mobile_act actions (touch_down, touch_move with dx/dy, touch_up, touch_path), or mobile_inspect(ocr_fallback=true) / mobile_screenshot(ocr=true) for host-OCR text boxes (t1, t2...) usable via mobile_act(ref='t1') or mobile_act(action='tap', ocr_text='...')."
 	}
 	return MobileInspectResult{
 		Snapshot:     snapID,
@@ -585,7 +591,118 @@ func (b *defaultMobileBackend) actAndroidWithCLI(ctx context.Context, dev Mobile
 
 // ── Android CLI Visual CV Capture (`android screen capture --annotate`) ──────
 
-var reResolvedCoordPair = regexp.MustCompile(`^\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*$`)
+var (
+	reResolvedCoordPair  = regexp.MustCompile(`^\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*$`)
+	reAndroidCLILabelRef = regexp.MustCompile(`#(\d+)`)
+)
+
+// firstInvalidAndroidCLILabel extracts the single rejected "#N" label from Android CLI
+// diagnostics. Returns 0 when the message is ambiguous (e.g. echoes the whole query).
+func firstInvalidAndroidCLILabel(diag string, maxLabels int) int {
+	seen := map[int]bool{}
+	for _, m := range reAndroidCLILabelRef.FindAllStringSubmatch(diag, -1) {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 1 && n <= maxLabels {
+			seen[n] = true
+		}
+	}
+	if len(seen) != 1 {
+		return 0
+	}
+	for n := range seen {
+		return n
+	}
+	return 0
+}
+
+// androidCLIProbeSizes returns up to k ascending, evenly spaced label counts covering [lo, hi].
+func androidCLIProbeSizes(lo, hi, k int) []int {
+	if hi < lo || k <= 0 {
+		return nil
+	}
+	span := hi - lo + 1
+	if span <= k {
+		out := make([]int, 0, span)
+		for n := lo; n <= hi; n++ {
+			out = append(out, n)
+		}
+		return out
+	}
+	out := make([]int, 0, k)
+	for i := 1; i <= k; i++ {
+		n := lo - 1 + (i*span+k-1)/k
+		if len(out) == 0 || out[len(out)-1] != n {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func parseAndroidCLIResolvedLabels(resolved string) []MobileVisualElement {
+	parts := strings.Split(resolved, "|")
+	var elems []MobileVisualElement
+	for i, part := range parts {
+		m := reResolvedCoordPair.FindStringSubmatch(part)
+		if len(m) != 3 {
+			continue
+		}
+		x, err1 := strconv.ParseFloat(m[1], 64)
+		y, err2 := strconv.ParseFloat(m[2], 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		// Keep handle numbering aligned with Android CLI badge numbering (#N -> vN).
+		elems = append(elems, MobileVisualElement{
+			Ref: "v" + strconv.Itoa(i+1),
+			X:   math.Round(x*10) / 10,
+			Y:   math.Round(y*10) / 10,
+		})
+	}
+	return elems
+}
+
+// refineAndroidCLIVisualBoxes attaches real bounding boxes to center-only Android CLI CV
+// labels by matching them against pure-Go edge-detected boxes on the clean frame.
+func refineAndroidCLIVisualBoxes(clean image.Image, elems []MobileVisualElement) []MobileVisualElement {
+	if clean == nil || len(elems) == 0 {
+		return elems
+	}
+	bnds := clean.Bounds()
+	w, h := float64(bnds.Dx()), float64(bnds.Dy())
+	if w <= 0 || h <= 0 {
+		return elems
+	}
+	cands := detectVisualBoxes(clean, nil, 0, 80, mobileShotMeta{})
+	maxArea := w * h * 0.25
+	out := make([]MobileVisualElement, len(elems))
+	for i, el := range elems {
+		if el.Box[2] <= 0 || el.Box[3] <= 0 {
+			bestArea := math.MaxFloat64
+			for _, c := range cands {
+				bx := c.Box
+				area := bx[2] * bx[3]
+				if area <= 0 || area > maxArea || area >= bestArea {
+					continue
+				}
+				if el.X >= bx[0] && el.X <= bx[0]+bx[2] && el.Y >= bx[1] && el.Y <= bx[1]+bx[3] {
+					bestArea = area
+					el.Box = bx
+					el.Roundness = c.Roundness
+				}
+			}
+			if el.Box[2] <= 0 || el.Box[3] <= 0 {
+				const half = 24.0
+				x0 := math.Max(0, el.X-half)
+				y0 := math.Max(0, el.Y-half)
+				x1 := math.Min(w, el.X+half)
+				y1 := math.Min(h, el.Y+half)
+				el.Box = [4]float64{x0, y0, math.Max(1, x1-x0), math.Max(1, y1-y0)}
+			}
+			el.Area = int(math.Round(el.Box[2] * el.Box[3]))
+		}
+		out[i] = el
+	}
+	return out
+}
 
 func (b *defaultMobileBackend) captureAndroidCLIVisualAnnotated(ctx context.Context, dev MobileDevice, cliPath string, minRound float64) (image.Image, []MobileVisualElement, error) {
 	if cliPath == "" {
@@ -627,65 +744,74 @@ func (b *defaultMobileBackend) resolveAndroidCLIVisualLabels(ctx context.Context
 	if maxLabels <= 0 {
 		maxLabels = 60
 	}
-	resolveBatch := func(n int) (string, error) {
+	resolveBatch := func(n int) (string, string, error) {
 		tokens := make([]string, n)
 		for i := 1; i <= n; i++ {
 			tokens[i-1] = "#" + strconv.Itoa(i)
 		}
 		rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
-		out, _, err := b.runner.Run(rCtx, nil, cliPath, "screen", "resolve", "--screenshot="+pngPath, "--string="+strings.Join(tokens, "|"))
+		out, stderr, err := b.runner.Run(rCtx, nil, cliPath, "screen", "resolve", "--screenshot="+pngPath, "--string="+strings.Join(tokens, "|"))
 		if err != nil {
-			return "", err
+			return "", strings.TrimSpace(string(stderr) + "\n" + string(out)), err
 		}
-		return strings.TrimSpace(string(out)), nil
+		return strings.TrimSpace(string(out)), "", nil
 	}
 
-	resolvedStr, err := resolveBatch(maxLabels)
-	if err != nil {
-		// Some Android CLI builds exit non-zero if any #N exceeds the detected label count;
-		// binary-search the highest valid label count in O(log N) (~6 calls).
-		lo, hi, best := 1, maxLabels, 0
-		for lo <= hi {
-			mid := (lo + hi) / 2
-			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			out, _, perr := b.runner.Run(probeCtx, nil, cliPath, "screen", "resolve", "--screenshot="+pngPath, "--string=#"+strconv.Itoa(mid))
-			cancel()
-			if perr == nil && reResolvedCoordPair.MatchString(strings.TrimSpace(string(out))) {
-				best = mid
-				lo = mid + 1
-			} else {
-				hi = mid - 1
+	resolvedStr, diag, err := resolveBatch(maxLabels)
+	if err == nil {
+		return parseAndroidCLIResolvedLabels(resolvedStr)
+	}
+
+	// Some Android CLI builds exit non-zero if any #N exceeds the detected label count.
+	// 1. Trust an unambiguous "#N" diagnostic and retry once with labels #1..#N-1.
+	if n := firstInvalidAndroidCLILabel(diag, maxLabels); n > 0 {
+		if n == 1 {
+			return nil
+		}
+		if out, _, rerr := resolveBatch(n - 1); rerr == nil {
+			return parseAndroidCLIResolvedLabels(out)
+		}
+	}
+
+	// 2. Bounded parallel probing (<= 3 concurrent rounds of <= 8 processes) instead of a
+	// serial binary search that spawned 6-8 sequential `android screen resolve` processes.
+	// A batch of #1..#k succeeds iff k <= label count, so each round narrows [lo, hi].
+	lo, hi := 1, maxLabels
+	best, bestOut := 0, ""
+	for round := 0; round < 3 && lo <= hi && ctx.Err() == nil; round++ {
+		sizes := androidCLIProbeSizes(lo, hi, 8)
+		type probeResult struct {
+			ok  bool
+			out string
+		}
+		results := make([]probeResult, len(sizes))
+		var wg sync.WaitGroup
+		for i, n := range sizes {
+			wg.Add(1)
+			go func(i, n int) {
+				defer wg.Done()
+				out, _, perr := resolveBatch(n)
+				results[i] = probeResult{ok: perr == nil && out != "", out: out}
+			}(i, n)
+		}
+		wg.Wait()
+		newLo, newHi := lo, hi
+		for i, n := range sizes {
+			if results[i].ok {
+				best, bestOut = n, results[i].out
+				newLo = n + 1
+				continue
 			}
+			newHi = n - 1
+			break
 		}
-		if best == 0 {
-			return nil
-		}
-		resolvedStr, err = resolveBatch(best)
-		if err != nil {
-			return nil
-		}
+		lo, hi = newLo, newHi
 	}
-
-	parts := strings.Split(resolvedStr, "|")
-	var elems []MobileVisualElement
-	for i, part := range parts {
-		m := reResolvedCoordPair.FindStringSubmatch(part)
-		if len(m) != 3 {
-			continue
-		}
-		x, err1 := strconv.ParseFloat(m[1], 64)
-		y, err2 := strconv.ParseFloat(m[2], 64)
-		if err1 != nil || err2 != nil {
-			continue
-		}
-		elems = append(elems, MobileVisualElement{
-			Ref: "v" + strconv.Itoa(i+1),
-			X:   math.Round(x*10) / 10,
-			Y:   math.Round(y*10) / 10,
-		})
+	if best == 0 {
+		return nil
 	}
-	return elems
+	return parseAndroidCLIResolvedLabels(bestOut)
 }
 
 // mergeVisualRefs registers detected visual elements (v1, v2...) into latestRefs

@@ -16,6 +16,9 @@ const (
 	grokComputerUseServerName = "gbx-computer-use"
 	envNoComputerUse          = "GBX_NO_COMPUTER_USE"
 	envCUABackgroundOnly      = "GBX_CUA_BACKGROUND_ONLY"
+	envMCPServeURL            = "GBX_MCP_SERVE_URL"
+	envMCPServeToken          = "GBX_MCP_SERVE_TOKEN"
+	envMCPServeSocket         = "GBX_MCP_SERVE_SOCKET"
 )
 
 // computerUseAutoBinary is overridden in unit tests so tests do not skip

@@ -1,7 +1,10 @@
 package com.acpldev.gbx;
 
 import android.content.ClipData;
+import android.content.ClipDescription;
+import android.os.Build;
 import android.os.IBinder;
+import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.view.InputDevice;
@@ -33,6 +36,8 @@ import java.util.Map;
  */
 public final class GbxTouchAgent {
     private static final int INJECT_MODE_ASYNC = 0;
+    private static final int INJECT_MODE_WAIT_FOR_FINISH = 2;
+    private static final String EXTRA_IS_SENSITIVE_KEY = "android.content.extra.IS_SENSITIVE";
     private static final int FRAME_STEP_MS = 10; // ~100Hz smooth interpolation
 
     private static final class PointerState {
@@ -121,6 +126,10 @@ public final class GbxTouchAgent {
     }
 
     private void injectEvent(InputEvent ev) throws Exception {
+        injectEvent(ev, INJECT_MODE_ASYNC);
+    }
+
+    private void injectEvent(InputEvent ev, int mode) throws Exception {
         if (setDisplayIdMethod != null && ev instanceof MotionEvent) {
             try {
                 setDisplayIdMethod.invoke(ev, 0);
@@ -128,12 +137,16 @@ public final class GbxTouchAgent {
             }
         }
         try {
-            Object ok = injectMethod.invoke(inputManager, ev, INJECT_MODE_ASYNC);
+            Object ok = injectMethod.invoke(inputManager, ev, mode);
             if (ok instanceof Boolean && !((Boolean) ok).booleanValue()) {
                 throw new IllegalStateException("injectInputEvent returned false");
             }
         } catch (java.lang.reflect.InvocationTargetException ite) {
             Throwable cause = ite.getCause();
+            if (mode != INJECT_MODE_ASYNC && cause instanceof IllegalArgumentException) {
+                injectEvent(ev, INJECT_MODE_ASYNC);
+                return;
+            }
             if (cause instanceof Exception) {
                 throw (Exception) cause;
             }
@@ -183,8 +196,11 @@ public final class GbxTouchAgent {
                 InputDevice.SOURCE_TOUCHSCREEN,
                 0
         );
+        int mode = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+                ? INJECT_MODE_WAIT_FOR_FINISH
+                : INJECT_MODE_ASYNC;
         try {
-            injectEvent(ev);
+            injectEvent(ev, mode);
         } finally {
             ev.recycle();
         }
@@ -380,14 +396,50 @@ public final class GbxTouchAgent {
     }
 
     private void sendKeyCombo(int metaState, int keyCode) throws Exception {
+        boolean withCtrl = (metaState & (KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON)) != 0;
+        boolean withShift = (metaState & (KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON)) != 0;
+        boolean withAlt = (metaState & (KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON)) != 0;
+        long base = SystemClock.uptimeMillis();
+        int activeMeta = 0;
+        if (withCtrl) {
+            activeMeta |= KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+            injectEvent(new KeyEvent(base, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CTRL_LEFT, 0,
+                    activeMeta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), INJECT_MODE_WAIT_FOR_FINISH);
+        }
+        if (withShift) {
+            activeMeta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+            injectEvent(new KeyEvent(base, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0,
+                    activeMeta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), INJECT_MODE_WAIT_FOR_FINISH);
+        }
+        if (withAlt) {
+            activeMeta |= KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON;
+            injectEvent(new KeyEvent(base, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ALT_LEFT, 0,
+                    activeMeta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), INJECT_MODE_WAIT_FOR_FINISH);
+        }
+        int effMeta = metaState | activeMeta;
         long now = SystemClock.uptimeMillis();
-        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState,
+        KeyEvent down = new KeyEvent(base, now, KeyEvent.ACTION_DOWN, keyCode, 0, effMeta,
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        KeyEvent up = new KeyEvent(now, now + 10, KeyEvent.ACTION_UP, keyCode, 0, metaState,
-                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        injectEvent(down);
+        injectEvent(down, INJECT_MODE_WAIT_FOR_FINISH);
         SystemClock.sleep(15);
-        injectEvent(up);
+        KeyEvent up = new KeyEvent(base, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0, effMeta,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        injectEvent(up, INJECT_MODE_WAIT_FOR_FINISH);
+        if (withAlt) {
+            activeMeta &= ~(KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON);
+            injectEvent(new KeyEvent(base, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ALT_LEFT, 0,
+                    activeMeta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), INJECT_MODE_WAIT_FOR_FINISH);
+        }
+        if (withShift) {
+            activeMeta &= ~(KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON);
+            injectEvent(new KeyEvent(base, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0,
+                    activeMeta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), INJECT_MODE_WAIT_FOR_FINISH);
+        }
+        if (withCtrl) {
+            activeMeta &= ~(KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+            injectEvent(new KeyEvent(base, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CTRL_LEFT, 0,
+                    activeMeta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), INJECT_MODE_WAIT_FOR_FINISH);
+        }
     }
 
     private void typeTextB64(String b64) throws Exception {
@@ -403,8 +455,30 @@ public final class GbxTouchAgent {
             KeyEvent stamped = new KeyEvent(now, now, ev.getAction(), ev.getKeyCode(),
                     ev.getRepeatCount(), ev.getMetaState(), ev.getDeviceId(), ev.getScanCode(),
                     ev.getFlags(), InputDevice.SOURCE_KEYBOARD);
-            injectEvent(stamped);
+            injectEvent(stamped, INJECT_MODE_WAIT_FOR_FINISH);
             SystemClock.sleep(4);
+        }
+    }
+
+    /**
+     * Marks the clip as sensitive (ClipDescription.EXTRA_IS_SENSITIVE, API 33+) so
+     * Android 13+ suppresses the clipboard preview overlay / "Copied" toast. The key
+     * is a string literal so the agent compiles against any android.jar and stays a
+     * no-op on API 24-32.
+     */
+    private static void markClipSensitive(ClipData clip) {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        try {
+            ClipDescription desc = clip.getDescription();
+            if (desc != null) {
+                PersistableBundle extras = new PersistableBundle();
+                extras.putBoolean(EXTRA_IS_SENSITIVE_KEY, true);
+                desc.setExtras(extras);
+            }
+        } catch (Throwable ignored) {
+            // Best effort: a failure here must never block the paste itself.
         }
     }
 
@@ -421,6 +495,7 @@ public final class GbxTouchAgent {
             throw new IllegalStateException("IClipboard interface unavailable");
         }
         ClipData clip = ClipData.newPlainText("gbx", text);
+        markClipSensitive(clip);
         Method target = null;
         for (Method m : clipboard.getClass().getMethods()) {
             if (!"setPrimaryClip".equals(m.getName())) {
@@ -466,6 +541,7 @@ public final class GbxTouchAgent {
         SystemClock.sleep(30);
         // KEYCODE_PASTE = 279 works across Android 7-16 without touching modifier keys.
         sendKey(279);
+        SystemClock.sleep(40);
     }
 
     private String handleLine(String line) throws Exception {

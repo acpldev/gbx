@@ -176,6 +176,18 @@ func applyComputerUseEnv(env []string, disable bool) []string {
 	return append(out, "GBX_NO_COMPUTER_USE=1")
 }
 
+func scrubMCPServeEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.HasPrefix(strings.ToUpper(key), "GBX_MCP_SERVE_") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // DefaultLauncher prepares Grok Build over ACP stdio with the conversation's
 // selected provider, model, effort and permission mode. It never writes
 // ~/.gbx/config.yaml.
@@ -207,7 +219,7 @@ func defaultLauncherWithPool(ctx context.Context, spec LaunchSpec, pool *runtime
 		}
 		args := buildArgs(spec)
 		cmd := process.Command(grokPath, args...)
-		cmd.Env = applyComputerUseEnv(applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(groklaunch.NativeBrowserEnv(os.Environ(), mode)), spec.Workspace, sandbox), spec.DisableComputerUse)
+		cmd.Env = scrubMCPServeEnv(applyComputerUseEnv(applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(groklaunch.NativeBrowserEnv(os.Environ(), mode)), spec.Workspace, sandbox), spec.DisableComputerUse))
 		return cmd, func() {}, nil
 	}
 	p, ok := cfg.Providers[name]
@@ -269,7 +281,7 @@ func defaultLauncherWithPool(ctx context.Context, spec LaunchSpec, pool *runtime
 	}
 	args := buildArgs(spec)
 	cmd := launch.Command(args...)
-	cmd.Env = applyComputerUseEnv(applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(cmd.Env), spec.Workspace, sandbox), spec.DisableComputerUse)
+	cmd.Env = scrubMCPServeEnv(applyComputerUseEnv(applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(cmd.Env), spec.Workspace, sandbox), spec.DisableComputerUse))
 	cleanup := launch.Close
 	if release != nil {
 		cleanup = func() {

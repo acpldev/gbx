@@ -25,6 +25,7 @@ import (
 
 	"github.com/acpldev/gbx/internal/config"
 	"github.com/acpldev/gbx/internal/groklaunch"
+	"github.com/acpldev/gbx/internal/mcpserver"
 	"github.com/acpldev/gbx/internal/oauthproxy"
 	"github.com/acpldev/gbx/internal/provider"
 	acp "github.com/coder/acp-go-sdk"
@@ -76,6 +77,13 @@ type Config struct {
 	Version string
 	// Launch overrides the process launcher (tests).
 	Launch LaunchFunc
+	// MCPWorktreeDir overrides the base directory for managed MCP worktrees (tests).
+	MCPWorktreeDir string
+	// MCPCUABackend, MCPBrowserPageBackend, and MCPMobileBackend override the
+	// in-process computer-use backends for POST /api/mcp/cua (tests).
+	MCPCUABackend         mcpserver.CUABackend
+	MCPBrowserPageBackend mcpserver.BrowserPageBackend
+	MCPMobileBackend      mcpserver.MobileBackend
 	// SelfBinary is the gbx executable; subscription logins run `gbx oauth`.
 	SelfBinary string
 	// LatestVersion names the newest gbx release, for the update notice.
@@ -161,7 +169,16 @@ type Server struct {
 	index     []byte
 	indexETag string
 	// closing is set by Close; no turn starts after it.
-	closing atomic.Bool
+	closing               atomic.Bool
+	mcpExecSem            chan struct{}
+	mcpWorktreeRootFunc   func() (string, error)
+	mcpCUASem             chan struct{}
+	mcpCUAMu              sync.Mutex
+	mcpCUAServers         map[string]*mcpserver.Server
+	mcpCUAOrder           []string
+	mcpCUABackend         mcpserver.CUABackend
+	mcpBrowserPageBackend mcpserver.BrowserPageBackend
+	mcpMobileBackend      mcpserver.MobileBackend
 }
 
 type metaDefaults struct {
@@ -296,7 +313,13 @@ func New(cfg Config) (*Server, error) {
 		basePath:                  basePath,
 		index:                     index,
 		indexETag:                 contentETag(index),
+		mcpExecSem:                make(chan struct{}, maxMCPExecConcurrency),
+		mcpCUASem:                 make(chan struct{}, maxMCPCUAConcurrency),
+		mcpCUABackend:             cfg.MCPCUABackend,
+		mcpBrowserPageBackend:     cfg.MCPBrowserPageBackend,
+		mcpMobileBackend:          cfg.MCPMobileBackend,
 	}
+	server.initMCPBridge(cfg)
 	runner.OnRuntimeCatalog = server.recordProviderCatalog
 	defProvider := strings.TrimSpace(cfg.DefaultProvider)
 	// Turns ask before tools as the terminal would, unless gbx's bypass mode
@@ -388,6 +411,7 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	s.logins.mu.Unlock()
 	s.closeTerminals()
+	s.closeMCPCUA()
 	defer func() {
 		if s.runtimePool != nil {
 			s.runtimePool.Close()
@@ -437,6 +461,8 @@ func (s *Server) Handler() http.Handler {
 	handleFunc("/api/memory", s.authenticated(s.handleMemory))
 	handleFunc("/api/cloud", s.authenticated(s.handleCloud))
 	handleFunc("/api/cloud/", s.authenticated(s.handleCloud))
+	handleFunc("/api/mcp/exec", s.authenticated(s.handleMCPExec))
+	handleFunc("/api/mcp/cua", s.authenticated(s.handleMCPCUA))
 	// A share link carries its own token instead of the server's.
 	handleFunc("/api/share/", s.handleShared)
 	// The terminal authenticates itself: its stream also takes ?token=.
@@ -1395,6 +1421,8 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"defaultModel":          defaultModel,
 		"defaultEffort":         s.defaults.Effort,
 		"defaultEffortLevels":   oauthproxy.DefaultNativeGrokEffortLevels(),
+		"mcpExec":               true,
+		"mcpCUA":                s.computerUse,
 	})
 }
 

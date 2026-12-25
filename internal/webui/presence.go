@@ -19,6 +19,7 @@ const (
 type presenceTracker struct {
 	mu            sync.Mutex
 	active        int
+	leases        int
 	everConnected bool
 	grace         time.Duration
 	heartbeat     time.Duration
@@ -56,7 +57,36 @@ func (p *presenceTracker) connect() func() {
 			if p.active > 0 {
 				p.active--
 			}
-			if p.active == 0 && p.everConnected && p.grace > 0 && p.onAutoExit != nil && !p.closed && !p.fired {
+			if p.active == 0 && p.leases == 0 && p.everConnected && p.grace > 0 && p.onAutoExit != nil && !p.closed && !p.fired {
+				if p.timer != nil {
+					p.timer.Stop()
+				}
+				p.timer = time.AfterFunc(p.grace, p.fire)
+			}
+			p.mu.Unlock()
+		})
+	}
+}
+
+// acquireLease prevents auto-exit while a non-browser workload (such as a
+// forwarded MCP grok-agent task) is in flight without inflating tab counts.
+func (p *presenceTracker) acquireLease() func() {
+	p.mu.Lock()
+	p.leases++
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	p.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			if p.leases > 0 {
+				p.leases--
+			}
+			if p.active == 0 && p.leases == 0 && p.everConnected && p.grace > 0 && p.onAutoExit != nil && !p.closed && !p.fired {
 				if p.timer != nil {
 					p.timer.Stop()
 				}
@@ -69,7 +99,7 @@ func (p *presenceTracker) connect() func() {
 
 func (p *presenceTracker) fire() {
 	p.mu.Lock()
-	if p.closed || p.fired || p.active > 0 || !p.everConnected || p.onAutoExit == nil {
+	if p.closed || p.fired || p.active > 0 || p.leases > 0 || !p.everConnected || p.onAutoExit == nil {
 		p.timer = nil
 		p.mu.Unlock()
 		return

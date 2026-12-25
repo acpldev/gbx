@@ -869,7 +869,7 @@ func commandEnv(extra ...string) []string {
 			continue
 		}
 		upper := strings.ToUpper(key)
-		if strings.HasPrefix(upper, "GBX_SERVE_") {
+		if strings.HasPrefix(upper, "GBX_SERVE_") || strings.HasPrefix(upper, "GBX_MCP_SERVE_") {
 			continue
 		}
 		if upper == "PATH" {

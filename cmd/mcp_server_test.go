@@ -278,6 +278,76 @@ func TestMCPServerDoesNotBreakGrokMCPForwarding(t *testing.T) {
 	}
 }
 
+func TestMCPServerQuietAndLogFileFlags(t *testing.T) {
+	emptyHome := t.TempDir()
+	t.Setenv("HOME", emptyHome)
+	t.Setenv("USERPROFILE", emptyHome)
+
+	repo := t.TempDir()
+	reqLines := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	// 1. --quiet suppresses stderr diagnostic logging completely.
+	var quietOut, quietErr syncBuffer
+	quietCmd := newMCPServerCommand()
+	quietCmd.SetIn(strings.NewReader(reqLines))
+	quietCmd.SetOut(&quietOut)
+	quietCmd.SetErr(&quietErr)
+	quietCmd.SetArgs([]string{"--workspace", repo, "--lock-workspaces", "--quiet"})
+	if err := quietCmd.Execute(); err != nil {
+		t.Fatalf("mcp-server --quiet failed: %v", err)
+	}
+	assertPureJSONRPCLines(t, quietOut.String(), repo)
+	if quietErr.String() != "" {
+		t.Fatalf("expected empty stderr with --quiet, got:\n%s", quietErr.String())
+	}
+
+	// 2. --log-file writes async logs to the requested path and leaves stderr empty.
+	logPath := filepath.Join(t.TempDir(), "mcp-logs", "server.log")
+	var fileOut, fileErr syncBuffer
+	fileCmd := newMCPServerCommand()
+	fileCmd.SetIn(strings.NewReader(reqLines))
+	fileCmd.SetOut(&fileOut)
+	fileCmd.SetErr(&fileErr)
+	fileCmd.SetArgs([]string{"--workspace", repo, "--lock-workspaces", "--log-file", logPath})
+	if err := fileCmd.Execute(); err != nil {
+		t.Fatalf("mcp-server --log-file failed: %v", err)
+	}
+	assertPureJSONRPCLines(t, fileOut.String(), repo)
+	if fileErr.String() != "" {
+		t.Fatalf("expected empty stderr with --log-file, got:\n%s", fileErr.String())
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("expected --log-file %q to be written: %v", logPath, err)
+	}
+	logText := string(logBytes)
+	if !strings.Contains(logText, "[gbx-mcp] ready") || !strings.Contains(logText, "tools/call workspace_list ok") {
+		t.Fatalf("expected MCP lifecycle entries in --log-file, got:\n%s", logText)
+	}
+
+	// 3. --quiet takes precedence over --log-file and does not create the log file.
+	suppressedLogPath := filepath.Join(t.TempDir(), "should-not-exist.log")
+	var bothOut, bothErr syncBuffer
+	bothCmd := newMCPServerCommand()
+	bothCmd.SetIn(strings.NewReader(reqLines))
+	bothCmd.SetOut(&bothOut)
+	bothCmd.SetErr(&bothErr)
+	bothCmd.SetArgs([]string{"--workspace", repo, "--lock-workspaces", "--quiet", "--log-file", suppressedLogPath})
+	if err := bothCmd.Execute(); err != nil {
+		t.Fatalf("mcp-server --quiet --log-file failed: %v", err)
+	}
+	assertPureJSONRPCLines(t, bothOut.String(), repo)
+	if bothErr.String() != "" {
+		t.Fatalf("expected empty stderr with --quiet --log-file, got:\n%s", bothErr.String())
+	}
+	if _, err := os.Stat(suppressedLogPath); !os.IsNotExist(err) {
+		t.Fatalf("expected --quiet to prevent creating %q, stat err=%v", suppressedLogPath, err)
+	}
+}
+
 func assertPureJSONRPCLines(t *testing.T, rawOut, expectedRepo string) {
 	t.Helper()
 	lines := strings.Split(strings.TrimSpace(rawOut), "\n")

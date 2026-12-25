@@ -3,10 +3,12 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import CoreText
+import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
+import Vision
 
 struct RectDTO {
     var x: Double
@@ -56,11 +58,13 @@ struct WindowDTO {
     var frontmost: Bool
     var is_on_screen: Bool
     var layer: Int
+    var z_order: Int?
+    var occluded_by: TopWindowHit?
     var bounds: RectDTO
     var display_scale: Double
 
     func toDict() -> [String: Any] {
-        [
+        var d: [String: Any] = [
             "window_id": window_id,
             "pid": Int(pid),
             "app": app,
@@ -73,6 +77,9 @@ struct WindowDTO {
             "bounds": bounds.toDict(),
             "display_scale": display_scale
         ]
+        if let z_order { d["z_order"] = z_order }
+        if let occluded_by { d["occluded_by"] = occluded_by.toDict() }
+        return d
     }
 }
 
@@ -153,6 +160,8 @@ struct TopWindowHit {
     let appName: String
     let bundleName: String
     let bundleID: String
+    let bounds: CGRect
+    let layer: Int
 
     func toDict() -> [String: Any] {
         [
@@ -163,6 +172,15 @@ struct TopWindowHit {
         ]
     }
 }
+
+private typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+
+private let axUIElementGetWindowSym: AXUIElementGetWindowFn? = {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else {
+        return nil
+    }
+    return unsafeBitCast(sym, to: AXUIElementGetWindowFn.self)
+}()
 
 final class LockedBox<T>: @unchecked Sendable {
     private let lock = NSLock()
@@ -230,7 +248,7 @@ final class CUAHelper {
         "move_window", "resize_window", "minimize_window", "unminimize_window", "close_window",
         "open_app", "quit_app",
         "click", "double_click", "right_click", "move", "drag", "scroll",
-        "type", "hotkey", "wait"
+        "type", "hotkey", "key", "wait"
     ]
 
     private static let ansiKeyCodeMap: [String: CGKeyCode] = [
@@ -379,29 +397,80 @@ final class CUAHelper {
         }
     }
 
+    private func handleRequestLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return
+        }
+        pumpMainRunLoop()
+        guard let data = trimmed.data(using: .utf8),
+              let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let op = req["op"] as? String
+        else {
+            emitError("invalid JSON request")
+            return
+        }
+        let params = (req["params"] as? [String: Any]) ?? [:]
+        do {
+            let result = try dispatch(op: op, params: params)
+            emitOK(result)
+        } catch let err as HelperError {
+            emitError(err.message)
+        } catch {
+            emitError(error.localizedDescription)
+        }
+    }
+
     func run() {
-        while let line = readLine(strippingNewline: true) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                continue
+        // Keep the main thread pumping CFRunLoop while a dedicated background thread
+        // blocks on stdin readLine(). Blocking the main thread directly in readLine()
+        // prevents DispatchQueue.main and CFRunLoop sources (AppKit, NSWorkspace,
+        // CoreGraphics, XPC callbacks) from draining while idle, causing unbounded
+        // memory growth in long-lived helpers.
+        guard let mainRL = CFRunLoopGetMain() else {
+            while let line = readLine(strippingNewline: true) {
+                autoreleasepool {
+                    self.handleRequestLine(line)
+                }
             }
-            pumpMainRunLoop()
-            guard let data = trimmed.data(using: .utf8),
-                  let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let op = req["op"] as? String
-            else {
-                emitError("invalid JSON request")
-                continue
+            return
+        }
+        var sourceCtx = CFRunLoopSourceContext()
+        let keepAliveSource = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &sourceCtx)
+        if let keepAliveSource {
+            CFRunLoopAddSource(mainRL, keepAliveSource, .defaultMode)
+        }
+
+        let shouldExit = LockedBox<Bool>(false)
+        let reader = Thread { [self] in
+            while let line = readLine(strippingNewline: true) {
+                autoreleasepool {
+                    DispatchQueue.main.sync {
+                        autoreleasepool {
+                            self.handleRequestLine(line)
+                        }
+                    }
+                }
             }
-            let params = (req["params"] as? [String: Any]) ?? [:]
-            do {
-                let result = try dispatch(op: op, params: params)
-                emitOK(result)
-            } catch let err as HelperError {
-                emitError(err.message)
-            } catch {
-                emitError(error.localizedDescription)
+            // Deliver exit transition through the main queue so it cannot race
+            // ahead of main entering CFRunLoopRunInMode.
+            DispatchQueue.main.async {
+                shouldExit.set(true)
+                CFRunLoopStop(mainRL)
             }
+        }
+        reader.name = "gbx.cua.stdin-reader"
+        reader.start()
+
+        while !shouldExit.get() {
+            autoreleasepool {
+                _ = CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 5.0, true)
+            }
+        }
+
+        if let keepAliveSource {
+            CFRunLoopRemoveSource(mainRL, keepAliveSource, .defaultMode)
+            CFRunLoopSourceInvalidate(keepAliveSource)
         }
     }
 
@@ -443,6 +512,8 @@ final class CUAHelper {
             return try opScreenshot(params: params)
         case "act":
             return try opAct(params: params)
+        case "ocr_image":
+            return try opOCRImage(params: params)
         case "selftest":
             return try opSelfTest()
         default:
@@ -484,30 +555,151 @@ final class CUAHelper {
         return displays.first?.scale ?? 1.0
     }
 
+    private func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        if let b = dict["CGSSessionScreenIsLocked"] as? Bool {
+            return b
+        }
+        if let n = dict["CGSSessionScreenIsLocked"] as? NSNumber {
+            return n.boolValue
+        }
+        return false
+    }
+
+    private func frontmostAppInfoDict() -> [String: Any] {
+        pumpMainRunLoop()
+        guard let f = NSWorkspace.shared.frontmostApplication else {
+            return [:]
+        }
+        return [
+            "app": f.localizedName ?? "",
+            "bundle_id": f.bundleIdentifier ?? "",
+            "pid": Int(f.processIdentifier)
+        ]
+    }
+
     private func opStatus() -> [String: Any] {
         let displays = allDisplays()
-        let front = NSWorkspace.shared.frontmostApplication
-        var frontInfo: [String: Any] = [:]
-        if let f = front {
-            frontInfo = [
-                "app": f.localizedName ?? "",
-                "bundle_id": f.bundleIdentifier ?? "",
-                "pid": Int(f.processIdentifier)
-            ]
-        }
         return [
             "accessibility": AXIsProcessTrusted(),
             "screen_recording": CGPreflightScreenCaptureAccess(),
-            "frontmost_app": frontInfo,
+            "screen_locked": isScreenLocked(),
+            "helper_pid": Int(getpid()),
+            "frontmost_app": frontmostAppInfoDict(),
             "displays": displays.map { $0.toDict() }
         ]
     }
 
     // MARK: - Window Discovery
 
-    private func windowDTOFromCGInfo(_ info: [String: Any], displays: [DisplayDTO], frontPID: pid_t, appCache: inout [pid_t: NSRunningApplication], includeSmall: Bool) -> WindowDTO? {
+    private func visibleSamplePoint(for rect: CGRect, displays: [DisplayDTO]) -> CGPoint {
+        var bestInter: CGRect?
+        var bestArea: Double = 0
+        for d in displays {
+            let dRect = CGRect(x: d.x, y: d.y, width: d.width, height: d.height)
+            let inter = rect.intersection(dRect)
+            if !inter.isNull && inter.width >= 2 && inter.height >= 2 {
+                let area = Double(inter.width * inter.height)
+                if area > bestArea {
+                    bestArea = area
+                    bestInter = inter
+                }
+            }
+        }
+        if let inter = bestInter {
+            return CGPoint(x: inter.midX, y: inter.midY)
+        }
+        return CGPoint(x: rect.midX, y: rect.midY)
+    }
+
+    private func topWindowHitFromCGInfo(_ info: [String: Any], appCache: inout [pid_t: NSRunningApplication]) -> TopWindowHit? {
         let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
-        if layer != 0 {
+        if layer < 0 { return nil }
+        let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+        if alpha <= 0.01 { return nil }
+        guard let wid = info[kCGWindowNumber as String] as? Int,
+              let pidNum = info[kCGWindowOwnerPID as String] as? Int32,
+              let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+              rect.width >= 4, rect.height >= 4
+        else {
+            return nil
+        }
+        let running: NSRunningApplication?
+        if let cached = appCache[pidNum] {
+            running = cached
+        } else {
+            let r = NSRunningApplication(processIdentifier: pidNum)
+            if let r { appCache[pidNum] = r }
+            running = r
+        }
+        let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? running?.localizedName ?? ""
+        let bundleID = running?.bundleIdentifier ?? ""
+        if ownerName == "Window Server" || bundleID.lowercased() == "com.apple.windowserver" {
+            return nil
+        }
+        let bundleName = running?.bundleURL?.deletingPathExtension().lastPathComponent ?? ownerName
+        return TopWindowHit(
+            windowID: wid,
+            pid: pidNum,
+            appName: ownerName,
+            bundleName: bundleName,
+            bundleID: bundleID,
+            bounds: rect,
+            layer: layer
+        )
+    }
+
+    private func findOccludingWindowInStack(
+        targetWindowID: Int,
+        targetPID: pid_t,
+        targetBounds: CGRect,
+        targetStackIndex: Int,
+        at samplePt: CGPoint,
+        visibleStack: [TopWindowHit],
+        isRelatedProcess: (pid_t, pid_t) -> Bool
+    ) -> TopWindowHit? {
+        guard targetStackIndex > 0 else { return nil }
+        for i in 0..<targetStackIndex {
+            let upper = visibleStack[i]
+            if !upper.bounds.contains(samplePt) {
+                continue
+            }
+            if isSameLogicalWindowTarget(
+                targetPID: targetPID,
+                targetWindowID: targetWindowID,
+                targetBounds: targetBounds,
+                topWindowID: upper.windowID,
+                topPID: upper.pid,
+                topBounds: upper.bounds,
+                explicitPID: nil,
+                candidatePIDs: [],
+                isRelatedProcess: isRelatedProcess
+            ) {
+                continue
+            }
+            return upper
+        }
+        return nil
+    }
+
+    private func windowDTOFromCGInfo(
+        _ info: [String: Any],
+        displays: [DisplayDTO],
+        frontPID: pid_t,
+        appCache: inout [pid_t: NSRunningApplication],
+        includeSmall: Bool,
+        includeFloating: Bool = false,
+        fromOnScreenQuery: Bool = false
+    ) -> WindowDTO? {
+        let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+        if includeFloating {
+            if layer < 0 { return nil }
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            if layer > 0 && alpha <= 0.01 { return nil }
+        } else if layer != 0 {
             return nil
         }
         guard let wid = info[kCGWindowNumber as String] as? Int,
@@ -531,8 +723,11 @@ final class CUAHelper {
         let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? running?.localizedName ?? ""
         let bundleName = running?.bundleURL?.deletingPathExtension().lastPathComponent ?? ownerName
         let bundleID = running?.bundleIdentifier ?? ""
+        if ownerName == "Window Server" || bundleID.lowercased() == "com.apple.windowserver" {
+            return nil
+        }
         let title = (info[kCGWindowName as String] as? String) ?? ""
-        let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? fromOnScreenQuery
 
         return WindowDTO(
             window_id: wid,
@@ -544,6 +739,8 @@ final class CUAHelper {
             frontmost: pidNum == frontPID,
             is_on_screen: onScreen,
             layer: layer,
+            z_order: nil,
+            occluded_by: nil,
             bounds: RectDTO(x: Double(rect.origin.x), y: Double(rect.origin.y), width: Double(rect.width), height: Double(rect.height)),
             display_scale: displayScale(for: rect, displays: displays)
         )
@@ -559,14 +756,18 @@ final class CUAHelper {
         let displays = allDisplays()
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         var appCache: [pid_t: NSRunningApplication] = [:]
-        return windowDTOFromCGInfo(info, displays: displays, frontPID: frontPID, appCache: &appCache, includeSmall: true)
+        return windowDTOFromCGInfo(info, displays: displays, frontPID: frontPID, appCache: &appCache, includeSmall: true, includeFloating: true)
     }
 
-    private func queryWindows(includeOffscreen: Bool, includeSmall: Bool, appFilter: String) -> [WindowDTO] {
-        let opts: CGWindowListOption = includeOffscreen
-            ? [.excludeDesktopElements]
-            : [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let rawList = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+    private func queryWindows(includeOffscreen: Bool, includeSmall: Bool, includeFloating: Bool = false, appFilter: String) -> [WindowDTO] {
+        let onScreenRaw = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+        let rawList: [[String: Any]]
+        if includeOffscreen {
+            rawList = (CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+        } else {
+            rawList = onScreenRaw
+        }
+        if rawList.isEmpty {
             return []
         }
         let displays = allDisplays()
@@ -574,11 +775,57 @@ final class CUAHelper {
         let filterLower = appFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         var appCache: [pid_t: NSRunningApplication] = [:]
+        var visibleStack: [TopWindowHit] = []
+        var stackIndexByWID: [Int: Int] = [:]
+        var zOrderByWID: [Int: Int] = [:]
+        var nextZ = 0
+
+        for info in onScreenRaw {
+            guard let hit = topWindowHitFromCGInfo(info, appCache: &appCache) else {
+                continue
+            }
+            if stackIndexByWID[hit.windowID] == nil {
+                stackIndexByWID[hit.windowID] = visibleStack.count
+                visibleStack.append(hit)
+                if includeSmall || (hit.bounds.width >= 30 && hit.bounds.height >= 30) {
+                    zOrderByWID[hit.windowID] = nextZ
+                    nextZ += 1
+                }
+            }
+        }
+
         var out: [WindowDTO] = []
 
         for info in rawList {
-            guard let dto = windowDTOFromCGInfo(info, displays: displays, frontPID: frontPID, appCache: &appCache, includeSmall: includeSmall) else {
+            guard var dto = windowDTOFromCGInfo(
+                info,
+                displays: displays,
+                frontPID: frontPID,
+                appCache: &appCache,
+                includeSmall: includeSmall,
+                includeFloating: includeFloating,
+                fromOnScreenQuery: !includeOffscreen
+            ) else {
                 continue
+            }
+            if let z = zOrderByWID[dto.window_id] {
+                dto.z_order = z
+            } else {
+                dto.z_order = nextZ
+                nextZ += 1
+            }
+            if let stackIdx = stackIndexByWID[dto.window_id] {
+                let rect = CGRect(x: dto.bounds.x, y: dto.bounds.y, width: dto.bounds.width, height: dto.bounds.height)
+                let samplePt = visibleSamplePoint(for: rect, displays: displays)
+                dto.occluded_by = findOccludingWindowInStack(
+                    targetWindowID: dto.window_id,
+                    targetPID: dto.pid,
+                    targetBounds: rect,
+                    targetStackIndex: stackIdx,
+                    at: samplePt,
+                    visibleStack: visibleStack,
+                    isRelatedProcess: areProcessesRelated
+                )
             }
             if !filterLower.isEmpty {
                 let matchName = dto.app.lowercased().contains(filterLower)
@@ -597,24 +844,42 @@ final class CUAHelper {
     private func opListWindows(params: [String: Any]) -> [String: Any] {
         let includeOffscreen = (params["include_offscreen"] as? Bool) ?? false
         let includeSmall = (params["include_small"] as? Bool) ?? false
+        let includeFloating = (params["include_floating"] as? Bool) ?? false
         let appFilter = (params["app"] as? String) ?? ""
         let allowedApps = (try? parseAllowedAppsPolicy(params, required: false)) ?? []
-        let windows = queryWindows(includeOffscreen: includeOffscreen, includeSmall: includeSmall, appFilter: appFilter)
+        let windows = queryWindows(includeOffscreen: includeOffscreen, includeSmall: includeSmall, includeFloating: includeFloating, appFilter: appFilter)
             .filter { isAppPermitted(appName: $0.app, bundleName: $0.bundle_name, bundleID: $0.bundle_id, allowedApps: allowedApps) }
         return [
             "accessibility": AXIsProcessTrusted(),
             "screen_recording": CGPreflightScreenCaptureAccess(),
+            "screen_locked": isScreenLocked(),
+            "helper_pid": Int(getpid()),
+            "frontmost_app": frontmostAppInfoDict(),
             "windows": windows.map { $0.toDict() }
         ]
     }
 
+    private func windowMatchesTitleFilter(_ w: WindowDTO, titleExact: String, titleSub: String) -> Bool {
+        if !titleExact.isEmpty && w.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != titleExact.lowercased() {
+            return false
+        }
+        if !titleSub.isEmpty && !w.title.lowercased().contains(titleSub.lowercased()) {
+            return false
+        }
+        return true
+    }
+
     private func resolveTargetWindow(params: [String: Any], allowedApps: [String]) throws -> WindowDTO {
+        let titleExact = ((params["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleSub = ((params["title_contains"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTitleFilter = !titleExact.isEmpty || !titleSub.isEmpty
+
         if let wid = intParam(params["window_id"]), wid > 0 {
             if let found = queryWindowByID(wid) {
                 try ensureAppPermitted(appName: found.app, bundleName: found.bundle_name, bundleID: found.bundle_id, allowedApps: allowedApps)
                 return found
             }
-            let all = queryWindows(includeOffscreen: true, includeSmall: true, appFilter: "")
+            let all = queryWindows(includeOffscreen: true, includeSmall: true, includeFloating: true, appFilter: "")
             if let found = all.first(where: { $0.window_id == wid }) {
                 try ensureAppPermitted(appName: found.app, bundleName: found.bundle_name, bundleID: found.bundle_id, allowedApps: allowedApps)
                 return found
@@ -624,7 +889,8 @@ final class CUAHelper {
 
         let all = queryWindows(includeOffscreen: true, includeSmall: false, appFilter: "")
         if let pid = intParam(params["pid"]), pid > 0 {
-            if let found = all.first(where: { $0.pid == Int32(pid) && $0.is_on_screen }) ?? all.first(where: { $0.pid == Int32(pid) }) {
+            let pidWins = all.filter { $0.pid == Int32(pid) && (!hasTitleFilter || windowMatchesTitleFilter($0, titleExact: titleExact, titleSub: titleSub)) }
+            if let found = pidWins.first(where: { $0.is_on_screen }) ?? pidWins.first {
                 try ensureAppPermitted(appName: found.app, bundleName: found.bundle_name, bundleID: found.bundle_id, allowedApps: allowedApps)
                 return found
             }
@@ -632,17 +898,37 @@ final class CUAHelper {
         }
         if let app = (params["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
             let lower = app.lowercased()
-            let exact = all.filter { $0.app.lowercased() == lower || $0.bundle_name.lowercased() == lower || $0.bundle_id.lowercased() == lower }
+            let exact = all.filter {
+                ($0.app.lowercased() == lower || $0.bundle_name.lowercased() == lower || $0.bundle_id.lowercased() == lower)
+                    && (!hasTitleFilter || windowMatchesTitleFilter($0, titleExact: titleExact, titleSub: titleSub))
+            }
             if let w = exact.first(where: { $0.is_on_screen }) ?? exact.first {
                 try ensureAppPermitted(appName: w.app, bundleName: w.bundle_name, bundleID: w.bundle_id, allowedApps: allowedApps)
                 return w
             }
-            let partial = all.filter { $0.app.lowercased().contains(lower) || $0.bundle_name.lowercased().contains(lower) || $0.bundle_id.lowercased().contains(lower) }
+            let partial = all.filter {
+                ($0.app.lowercased().contains(lower) || $0.bundle_name.lowercased().contains(lower) || $0.bundle_id.lowercased().contains(lower))
+                    && (!hasTitleFilter || windowMatchesTitleFilter($0, titleExact: titleExact, titleSub: titleSub))
+            }
             if let w = partial.first(where: { $0.is_on_screen }) ?? partial.first {
                 try ensureAppPermitted(appName: w.app, bundleName: w.bundle_name, bundleID: w.bundle_id, allowedApps: allowedApps)
                 return w
             }
             throw HelperError(message: "no window found matching app \(app)")
+        }
+        if hasTitleFilter {
+            let matched = all.filter { windowMatchesTitleFilter($0, titleExact: titleExact, titleSub: titleSub) }
+            let permittedMatched = matched.filter {
+                isAppPermitted(appName: $0.app, bundleName: $0.bundle_name, bundleID: $0.bundle_id, allowedApps: allowedApps)
+            }
+            if let w = permittedMatched.first(where: { $0.is_on_screen }) ?? permittedMatched.first {
+                return w
+            }
+            if let blocked = matched.first {
+                try ensureAppPermitted(appName: blocked.app, bundleName: blocked.bundle_name, bundleID: blocked.bundle_id, allowedApps: allowedApps)
+            }
+            let sel = !titleExact.isEmpty ? titleExact : titleSub
+            throw HelperError(message: "no window found matching title '\(sel)'")
         }
         let permitted = all.filter {
             isAppPermitted(appName: $0.app, bundleName: $0.bundle_name, bundleID: $0.bundle_id, allowedApps: allowedApps)
@@ -873,58 +1159,166 @@ final class CUAHelper {
         return []
     }
 
-    private func findAXWindow(for win: WindowDTO) -> AXUIElement? {
+    private func axWindowID(_ el: AXUIElement) -> Int? {
+        guard let fn = axUIElementGetWindowSym else { return nil }
+        var wid: CGWindowID = 0
+        guard fn(el, &wid) == .success, wid != 0 else {
+            return nil
+        }
+        return Int(wid)
+    }
+
+    private struct AXWindowCandidateInfo {
+        let index: Int
+        let windowID: Int?
+        let frame: CGRect?
+        let title: String?
+    }
+
+    private struct AXWindowLookupResult {
+        let element: AXUIElement?
+        let availableWindowIDs: [Int]
+        let candidateCount: Int
+    }
+
+    private func selectMatchingAXWindowIndex(
+        targetWindowID: Int,
+        targetRect: CGRect,
+        targetTitle: String,
+        candidates: [AXWindowCandidateInfo]
+    ) -> Int? {
+        if targetWindowID > 0 {
+            if let exact = candidates.first(where: { $0.windowID == targetWindowID }) {
+                return exact.index
+            }
+        }
+        // Only fall back to tight geometry/title matching for candidates whose CGWindowID
+        // could not be queried (windowID == nil). Never match a candidate known to have
+        // a different CGWindowID, and never silently fall back to candidates.first.
+        let unknownIDCandidates = candidates.filter { c in
+            targetWindowID <= 0 || c.windowID == nil
+        }
+        var bestIdx: Int?
+        var bestScore = Double.greatestFiniteMagnitude
+        for c in unknownIDCandidates {
+            guard let frame = c.frame else { continue }
+            let dist = abs(frame.origin.x - targetRect.origin.x)
+                + abs(frame.origin.y - targetRect.origin.y)
+                + abs(frame.width - targetRect.width)
+                + abs(frame.height - targetRect.height)
+            var score = Double(dist)
+            if !targetTitle.isEmpty, c.title == targetTitle {
+                score -= 10.0
+            }
+            if score < bestScore {
+                bestScore = score
+                bestIdx = c.index
+            }
+        }
+        if let bestIdx, bestScore < 40.0 {
+            return bestIdx
+        }
+        if !targetTitle.isEmpty {
+            let titleMatches = unknownIDCandidates.filter { $0.title == targetTitle }
+            if titleMatches.count == 1 {
+                return titleMatches[0].index
+            }
+        }
+        return nil
+    }
+
+    private func findAXWindowWithDiag(for win: WindowDTO) -> AXWindowLookupResult {
         let appEl = makeAppAXElement(win.pid)
         unlockWebAccessibility(appElement: appEl, pid: win.pid)
 
-        var rawWins: CFTypeRef?
-        let targetRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
-        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWins) == .success,
-           let axWins = rawWins as? [AXUIElement], !axWins.isEmpty
-        {
-            var best: AXUIElement?
-            var bestScore = Double.greatestFiniteMagnitude
-            for candidate in axWins {
-                AXUIElementSetMessagingTimeout(candidate, 1.5)
-                if let frame = axFrame(candidate) {
-                    let dist = abs(frame.origin.x - targetRect.origin.x)
-                        + abs(frame.origin.y - targetRect.origin.y)
-                        + abs(frame.width - targetRect.width)
-                        + abs(frame.height - targetRect.height)
-                    var score = Double(dist)
-                    if !win.title.isEmpty, axString(candidate, kAXTitleAttribute) == win.title {
-                        score -= 10.0
-                    }
-                    if score < bestScore {
-                        bestScore = score
-                        best = candidate
-                    }
+        var elements: [AXUIElement] = []
+        func appendUniqueElement(_ el: AXUIElement) {
+            AXUIElementSetMessagingTimeout(el, 1.5)
+            for existing in elements {
+                if CFEqual(existing, el) {
+                    return
                 }
             }
-            if let best, bestScore < 40.0 {
-                return best
-            }
-            if !win.title.isEmpty, let byTitle = axWins.first(where: { axString($0, kAXTitleAttribute) == win.title }) {
-                return byTitle
-            }
-            return axWins.first
+            elements.append(el)
         }
 
+        var rawWins: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWins) == .success,
+           let axWins = rawWins as? [AXUIElement]
+        {
+            for candidate in axWins {
+                appendUniqueElement(candidate)
+            }
+        }
         var focused: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focused) == .success,
            let fEl = asAXElement(focused)
         {
-            AXUIElementSetMessagingTimeout(fEl, 1.5)
-            return fEl
+            appendUniqueElement(fEl)
         }
         var mainWin: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &mainWin) == .success,
            let mEl = asAXElement(mainWin)
         {
-            AXUIElementSetMessagingTimeout(mEl, 1.5)
-            return mEl
+            appendUniqueElement(mEl)
         }
-        return nil
+
+        if elements.isEmpty {
+            return AXWindowLookupResult(element: nil, availableWindowIDs: [], candidateCount: 0)
+        }
+
+        let targetRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+        var infos: [AXWindowCandidateInfo] = []
+        var availableIDs: [Int] = []
+        infos.reserveCapacity(elements.count)
+
+        for (idx, el) in elements.enumerated() {
+            let cid = axWindowID(el)
+            if let cid, !availableIDs.contains(cid) {
+                availableIDs.append(cid)
+            }
+            // Fast path: return immediately on exact CGWindowID match without extra AX IPC.
+            if win.window_id > 0, cid == win.window_id {
+                return AXWindowLookupResult(element: el, availableWindowIDs: availableIDs, candidateCount: elements.count)
+            }
+            infos.append(AXWindowCandidateInfo(
+                index: idx,
+                windowID: cid,
+                frame: cid == nil ? axFrame(el) : nil,
+                title: cid == nil ? axString(el, kAXTitleAttribute) : nil
+            ))
+        }
+
+        if let matchedIdx = selectMatchingAXWindowIndex(
+            targetWindowID: win.window_id,
+            targetRect: targetRect,
+            targetTitle: win.title,
+            candidates: infos
+        ) {
+            return AXWindowLookupResult(element: elements[matchedIdx], availableWindowIDs: availableIDs, candidateCount: elements.count)
+        }
+        return AXWindowLookupResult(element: nil, availableWindowIDs: availableIDs, candidateCount: elements.count)
+    }
+
+    private func findAXWindow(for win: WindowDTO) -> AXUIElement? {
+        findAXWindowWithDiag(for: win).element
+    }
+
+    private func requireAXWindow(for win: WindowDTO, action: String) throws -> AXUIElement {
+        let res = findAXWindowWithDiag(for: win)
+        if let el = res.element {
+            return el
+        }
+        let availDesc: String
+        if !res.availableWindowIDs.isEmpty {
+            let idList = res.availableWindowIDs.map { String($0) }.joined(separator: ", ")
+            availDesc = "; app exposed AX window_ids [\(idList)], none matching window_id \(win.window_id)"
+        } else if res.candidateCount > 0 {
+            availDesc = "; app exposed \(res.candidateCount) AX window(s), none matching window_id \(win.window_id)"
+        } else {
+            availDesc = "; app exposed 0 Accessibility windows"
+        }
+        throw HelperError(message: "could not find Accessibility window matching window_id \(win.window_id) in \(win.app) (pid \(win.pid)) for \(action)\(availDesc); window may have closed or rebuilt -- call ui_list_windows to refresh")
     }
 
     private func truncateText(_ s: String?, limit: Int = 180) -> String? {
@@ -1087,9 +1481,7 @@ final class CUAHelper {
     }
 
     private func inspectWindow(_ win: WindowDTO, params: [String: Any]) throws -> [String: Any] {
-        guard let axWin = findAXWindow(for: win) else {
-            throw HelperError(message: "could not access Accessibility tree for \(win.app) (window_id=\(win.window_id)); window may have closed/rebuilt or app has not exposed Accessibility yet; call ui_list_windows to refresh")
-        }
+        let axWin = try requireAXWindow(for: win, action: "inspect")
 
         let maxDepth = min(max(intParam(params["max_depth"]) ?? 14, 1), 30)
         let maxNodes = min(max(intParam(params["max_nodes"]) ?? 200, 1), 1000)
@@ -1594,70 +1986,420 @@ final class CUAHelper {
         ]
     }
 
-    // MARK: - Silent Window Screenshot (ScreenCaptureKit + screencapture fallback + Set-of-Marks Annotation)
+    // MARK: - Silent Window Screenshot (ScreenCaptureKit + screencapture fallback + Blank Detection + OCR + Set-of-Marks)
+
+    private struct BlankFrameAnalysis {
+        let isBlank: Bool
+        let allTransparent: Bool
+        let rgbVariance: Double
+        let meanAlpha: Double
+    }
+
+    private func analyzeImageBlankness(_ img: CGImage) -> BlankFrameAnalysis {
+        let grid = 16
+        let w = img.width
+        let h = img.height
+        guard w > 0, h > 0 else {
+            return BlankFrameAnalysis(isBlank: true, allTransparent: true, rgbVariance: 0, meanAlpha: 0)
+        }
+        let bytesPerRow = grid * 4
+        var pixels = [UInt8](repeating: 0, count: grid * grid * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: grid,
+            height: grid,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return BlankFrameAnalysis(isBlank: false, allTransparent: false, rgbVariance: 1.0, meanAlpha: 255.0)
+        }
+        ctx.interpolationQuality = .none
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: grid, height: grid))
+
+        let count = Double(grid * grid)
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0, sumA = 0.0
+        var sumR2 = 0.0, sumG2 = 0.0, sumB2 = 0.0
+        var maxA: UInt8 = 0
+        for i in 0..<(grid * grid) {
+            let base = i * 4
+            let r = Double(pixels[base])
+            let g = Double(pixels[base + 1])
+            let b = Double(pixels[base + 2])
+            let a = pixels[base + 3]
+            if a > maxA { maxA = a }
+            sumR += r; sumG += g; sumB += b; sumA += Double(a)
+            sumR2 += r * r; sumG2 += g * g; sumB2 += b * b
+        }
+        let meanR = sumR / count
+        let meanG = sumG / count
+        let meanB = sumB / count
+        let meanA = sumA / count
+        let varR = max(0.0, (sumR2 / count) - meanR * meanR)
+        let varG = max(0.0, (sumG2 / count) - meanG * meanG)
+        let varB = max(0.0, (sumB2 / count) - meanB * meanB)
+        let rgbVar = (varR + varG + varB) / 3.0
+        let allTransparent = (maxA <= 2)
+        let isBlank = allTransparent || rgbVar < 1.0
+        return BlankFrameAnalysis(isBlank: isBlank, allTransparent: allTransparent, rgbVariance: rgbVar, meanAlpha: meanA)
+    }
+
+    private func computeLumaFingerprint(_ img: CGImage, side: Int = 32) -> [UInt8]? {
+        guard img.width > 0, img.height > 0, side > 0 else { return nil }
+        let bytesPerRow = side * 4
+        var rgba = [UInt8](repeating: 0, count: side * side * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var luma = [UInt8](repeating: 0, count: side * side)
+        for i in 0..<(side * side) {
+            let base = i * 4
+            let y = (Int(rgba[base]) * 30 + Int(rgba[base + 1]) * 59 + Int(rgba[base + 2]) * 11) / 100
+            luma[i] = UInt8(min(max(y, 0), 255))
+        }
+        return luma
+    }
+
+    private func compareLumaFingerprints(_ before: [UInt8], _ after: [UInt8]) -> (changed: Bool, mad: Double, changedRatio: Double) {
+        let n = min(before.count, after.count)
+        guard n > 0 else { return (false, 0, 0) }
+        var sumDiff = 0.0
+        var changedCells = 0
+        for i in 0..<n {
+            let d = abs(Int(before[i]) - Int(after[i]))
+            sumDiff += Double(d)
+            if d > 6 {
+                changedCells += 1
+            }
+        }
+        let mad = sumDiff / Double(n)
+        let ratio = Double(changedCells) / Double(n)
+        return (mad >= 1.5 || ratio >= 0.015, round4(mad), round4(ratio))
+    }
+
+    private func findCoLocatedChildWindowIDs(for win: WindowDTO) -> [Int] {
+        let targetBounds = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+        guard targetBounds.width >= 30, targetBounds.height >= 30,
+              let rawList = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else {
+            return []
+        }
+        var out: [Int] = []
+        for info in rawList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            if layer != 0 { continue }
+            guard let wid = info[kCGWindowNumber as String] as? Int,
+                  wid > 0, wid != win.window_id, !out.contains(wid),
+                  let pidNum = info[kCGWindowOwnerPID as String] as? Int32,
+                  pidNum > 0, pidNum != win.pid,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.width >= 30, rect.height >= 30,
+                  isCoLocatedAttachedBounds(target: targetBounds, candidate: rect),
+                  areProcessesRelated(win.pid, pidNum)
+            else {
+                continue
+            }
+            out.append(wid)
+        }
+        return out
+    }
+
+    private func validateSafeOutputPath(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw HelperError(message: "output_path must not be empty")
+        }
+        if trimmed.contains("\0") {
+            throw HelperError(message: "invalid output_path: NUL byte is not allowed")
+        }
+        for seg in trimmed.replacingOccurrences(of: "\\", with: "/").split(separator: "/") {
+            if seg == ".." {
+                throw HelperError(message: "invalid output_path '\(trimmed)': path traversal ('..') is not allowed")
+            }
+        }
+        guard trimmed.hasPrefix("/") else {
+            throw HelperError(message: "invalid output_path '\(trimmed)': must be an absolute path")
+        }
+        let cleaned = URL(fileURLWithPath: trimmed).standardized.path
+        if cleaned == "/" || cleaned.isEmpty {
+            throw HelperError(message: "invalid output_path '\(trimmed)': must point to a regular file")
+        }
+        var st = stat()
+        if lstat(cleaned, &st) == 0 {
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFLNK {
+                throw HelperError(message: "invalid output_path '\(cleaned)': symlinks are not allowed")
+            }
+            if mode == S_IFDIR {
+                throw HelperError(message: "invalid output_path '\(cleaned)': path is a directory")
+            }
+            if mode != S_IFREG {
+                throw HelperError(message: "invalid output_path '\(cleaned)': path is not a regular file")
+            }
+        }
+        return cleaned
+    }
+
+    private func captureWithScreencaptureCLI(windowID: Int?, fullScreen: Bool, sckTimedOut: Bool) throws -> CGImage {
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gbx-cua-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        if fullScreen {
+            proc.arguments = ["-x", "-m", tmpURL.path]
+        } else if let wid = windowID {
+            proc.arguments = ["-x", "-o", "-l", String(wid), tmpURL.path]
+        } else {
+            throw HelperError(message: "screencapture requires window_id or full_screen=true")
+        }
+
+        let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exitSem.signal() }
+        try proc.run()
+        if exitSem.wait(timeout: .now() + 8.0) == .timedOut {
+            proc.terminate()
+            _ = exitSem.wait(timeout: .now() + 1.0)
+            let note = sckTimedOut ? " (after ScreenCaptureKit timeout)" : ""
+            throw HelperError(message: "screencapture timed out after 8s\(note)")
+        }
+        if proc.terminationStatus != 0 {
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let note = sckTimedOut ? " (after ScreenCaptureKit timeout)" : ""
+            throw HelperError(message: "screencapture failed (exit \(proc.terminationStatus))\(note): \(errText.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+
+        guard let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil),
+              let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        else {
+            throw HelperError(message: "failed to decode captured screenshot image")
+        }
+        return decoded
+    }
 
     #if compiler(>=5.9)
     @available(macOS 14.0, *)
-    private func captureWithScreenCaptureKit(windowID: Int?, fullScreen: Bool, displayScale: Double, maxDim: Int, hasRegion: Bool) -> (CGImage?, Bool) {
-        let sem = DispatchSemaphore(value: 0)
-        let box = LockedBox<CGImage?>(nil)
-        let mainDisplayID = CGMainDisplayID()
-        let task = Task.detached {
-            defer { sem.signal() }
-            guard !Task.isCancelled else { return }
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            let filter: SCContentFilter
-            let srcW: Double
-            let srcH: Double
-            if fullScreen {
-                guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
-                    return
-                }
-                filter = SCContentFilter(display: display, excludingWindows: [])
-                srcW = Double(display.width) * displayScale
-                srcH = Double(display.height) * displayScale
-            } else if let wid = windowID,
-                      let scWin = content.windows.first(where: { Int($0.windowID) == wid })
-            {
-                filter = SCContentFilter(desktopIndependentWindow: scWin)
-                srcW = Double(scWin.frame.width) * displayScale
-                srcH = Double(scWin.frame.height) * displayScale
-            } else {
-                return
-            }
-            if srcW < 4 || srcH < 4 { return }
-            let cfg = SCStreamConfiguration()
-            cfg.showsCursor = false
-            if !fullScreen {
-                cfg.ignoreShadowsSingleWindow = true
-            }
-            var targetW = Int(srcW.rounded())
-            var targetH = Int(srcH.rounded())
-            let limitDim = hasRegion ? max(maxDim, 4096) : maxDim
-            let longest = max(targetW, targetH)
-            if longest > limitDim {
-                let ratio = Double(limitDim) / Double(longest)
-                targetW = max(1, Int((Double(targetW) * ratio).rounded()))
-                targetH = max(1, Int((Double(targetH) * ratio).rounded()))
-            }
-            cfg.width = max(1, targetW)
-            cfg.height = max(1, targetH)
-            guard !Task.isCancelled else { return }
-            if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) {
-                box.set(img)
-            }
+    private func captureWithScreenCaptureKit(
+        windowID: Int?,
+        childWindowIDs: [Int] = [],
+        fullScreen: Bool,
+        displayScale: Double,
+        maxDim: Int,
+        hasRegion: Bool
+    ) -> (CGImage?, Bool) {
+        // Isolate ScreenCaptureKit into a one-shot child invocation of this binary.
+        // Calling SCShareableContent/SCScreenshotManager inside a long-lived
+        // non-bundled CLI initializes ReplayKit's RPDaemonProxy XPC connection to
+        // replayd keyed by executablePath; two concurrent helpers sharing the same
+        // cached binary path otherwise enter a high-frequency XPC cancellation/reconnect
+        // livelock and accumulate memory. Running SCK in a short-lived serialized child
+        // ensures the resident helper never opens a replayd connection and any wedged
+        // SCK call is cleanly killed on timeout.
+        let exeURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gbx-sck-\(UUID().uuidString).rgba")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        var reqObj: [String: Any] = [
+            "child_window_ids": childWindowIDs,
+            "full_screen": fullScreen,
+            "display_scale": displayScale,
+            "max_dim": maxDim,
+            "has_region": hasRegion
+        ]
+        if let wid = windowID {
+            reqObj["window_id"] = wid
         }
-        let waited = sem.wait(timeout: .now() + 4.0)
-        if waited == .timedOut {
-            task.cancel()
+        guard let reqData = try? JSONSerialization.data(withJSONObject: reqObj, options: []),
+              let reqJSON = String(data: reqData, encoding: .utf8)
+        else {
+            return (nil, false)
+        }
+
+        let proc = Process()
+        proc.executableURL = exeURL
+        proc.arguments = ["--sck-capture", tmpURL.path, reqJSON]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exitSem.signal() }
+        do {
+            try proc.run()
+        } catch {
+            return (nil, false)
+        }
+
+        if exitSem.wait(timeout: .now() + 4.0) == .timedOut {
+            let pid = proc.processIdentifier
+            proc.terminate()
+            if exitSem.wait(timeout: .now() + 0.25) == .timedOut && pid > 0 {
+                _ = kill(pid, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + 0.5)
+            }
             return (nil, true)
         }
-        return (box.get(), false)
+        guard proc.terminationStatus == 0 else {
+            return (nil, false)
+        }
+        return (readRawRGBAImage(fromPath: tmpURL.path), false)
     }
     #endif
+
+    // Lightweight capture helper used by scroll verify_change.
+    private func captureWindowLumaFingerprint(windowID: Int, winDTO: WindowDTO?) -> [UInt8]? {
+        guard windowID > 0, CGPreflightScreenCaptureAccess() else { return nil }
+        let win = winDTO ?? queryWindowByID(windowID)
+        let scale = (win?.display_scale ?? 2.0) > 0 ? (win?.display_scale ?? 2.0) : 2.0
+        let childWIDs = win.map { findCoLocatedChildWindowIDs(for: $0) } ?? []
+        var img: CGImage?
+        #if compiler(>=5.9)
+        if #available(macOS 14.0, *) {
+            let (scImg, _) = captureWithScreenCaptureKit(
+                windowID: windowID,
+                childWindowIDs: childWIDs,
+                fullScreen: false,
+                displayScale: scale,
+                maxDim: 320,
+                hasRegion: false
+            )
+            if let scImg, !analyzeImageBlankness(scImg).isBlank {
+                img = scImg
+            }
+        }
+        #endif
+        if img == nil, let cliImg = try? captureWithScreencaptureCLI(windowID: windowID, fullScreen: false, sckTimedOut: false) {
+            if !analyzeImageBlankness(cliImg).isBlank {
+                img = cliImg
+            } else if let firstChild = childWIDs.first,
+                      let childImg = try? captureWithScreencaptureCLI(windowID: firstChild, fullScreen: false, sckTimedOut: false),
+                      !analyzeImageBlankness(childImg).isBlank
+            {
+                img = childImg
+            }
+        }
+        guard let validImg = img else { return nil }
+        return computeLumaFingerprint(validImg, side: 32)
+    }
+
+    // MARK: - Native Host OCR (Apple Vision VNRecognizeTextRequest)
+
+    private func visionBoxToTopLeftPixels(normBox: CGRect, imageWidth: Int, imageHeight: Int) -> [Double] {
+        let w = Double(imageWidth)
+        let h = Double(imageHeight)
+        let px = max(0.0, min(w, Double(normBox.origin.x) * w))
+        let py = max(0.0, min(h, (1.0 - Double(normBox.origin.y) - Double(normBox.size.height)) * h))
+        let pw = max(0.0, min(w - px, Double(normBox.size.width) * w))
+        let ph = max(0.0, min(h - py, Double(normBox.size.height) * h))
+        return [round1(px), round1(py), round1(pw), round1(ph)]
+    }
+
+    private func decodeCGImageFromOCRParams(_ params: [String: Any]) throws -> CGImage {
+        if let rawB64 = (params["image_base64"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawB64.isEmpty {
+            var cleaned = rawB64
+            if let commaIdx = cleaned.firstIndex(of: ","), cleaned[..<commaIdx].contains("base64") {
+                cleaned = String(cleaned[cleaned.index(after: commaIdx)...])
+            }
+            guard let data = Data(base64Encoded: cleaned, options: .ignoreUnknownCharacters), !data.isEmpty else {
+                throw HelperError(message: "ocr_image failed to decode base64 image payload")
+            }
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
+            else {
+                throw HelperError(message: "ocr_image failed to decode PNG/JPEG image from image_base64")
+            }
+            return img
+        }
+        if let rawPath = (params["image_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty {
+            let url = URL(fileURLWithPath: rawPath)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw HelperError(message: "ocr_image image_path not found: \(rawPath)")
+            }
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
+            else {
+                throw HelperError(message: "ocr_image failed to decode image from image_path: \(rawPath)")
+            }
+            return img
+        }
+        throw HelperError(message: "ocr_image requires 'image_base64' or 'image_path'")
+    }
+
+    private func opOCRImage(params: [String: Any]) throws -> [String: Any] {
+        let cgImg = try decodeCGImageFromOCRParams(params)
+        let width = cgImg.width
+        let height = cgImg.height
+        let fast = (params["fast"] as? Bool) ?? false
+        var languages = ["zh-Hans", "en-US"]
+        if let rawLangs = params["languages"] as? [Any] {
+            let parsed = rawLangs.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !parsed.isEmpty {
+                languages = parsed
+            }
+        }
+
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = fast ? .fast : .accurate
+        request.usesLanguageCorrection = !fast
+        request.recognitionLanguages = languages
+
+        let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            throw HelperError(message: "Apple Vision OCR failed: \(error.localizedDescription)")
+        }
+
+        var rawItems: [(text: String, conf: Double, box: [Double])] = []
+        for obs in request.results ?? [] {
+            guard let top = obs.topCandidates(1).first else { continue }
+            let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { continue }
+            let box = visionBoxToTopLeftPixels(normBox: obs.boundingBox, imageWidth: width, imageHeight: height)
+            rawItems.append((text: text, conf: round4(Double(top.confidence)), box: box))
+        }
+
+        // Reading order: top-to-bottom (grouping text on the same line within 12px), then left-to-right.
+        rawItems.sort { a, b in
+            if abs(a.box[1] - b.box[1]) > 12.0 {
+                return a.box[1] < b.box[1]
+            }
+            return a.box[0] < b.box[0]
+        }
+
+        let items: [[String: Any]] = rawItems.map { item in
+            [
+                "text": item.text,
+                "confidence": item.conf,
+                "box": item.box
+            ]
+        }
+        return [
+            "engine": "apple_vision",
+            "width": width,
+            "height": height,
+            "items": items
+        ]
+    }
 
     // Redact pixels belonging to visible sensitive system/auth windows during full_screen captures.
     private func maskBlockedWindows(on img: CGImage, displayBounds: CGRect) -> (CGImage, Int) {
@@ -1889,6 +2631,14 @@ final class CUAHelper {
         let format = ((params["format"] as? String) ?? "png").lowercased()
         let quality = min(max(doubleParam(params["quality"]) ?? 0.85, 0.3), 1.0)
         let annotate = (params["annotate"] as? Bool) ?? false
+        let engine = ((params["engine"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if engine != "auto" && engine != "screencapturekit" && engine != "screencapture" {
+            throw HelperError(message: "invalid engine '\(engine)'; expected 'auto', 'screencapturekit', or 'screencapture'")
+        }
+        let saveTemp = (params["save_temp"] as? Bool) ?? false
+        let outputPathRaw = ((params["output_path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let validatedOutputPath: String? = outputPathRaw.isEmpty ? nil : try validateSafeOutputPath(outputPathRaw)
+        let screenLocked = isScreenLocked()
 
         var targetWin: WindowDTO?
         var originalWinBounds = CGRect.zero
@@ -1910,6 +2660,8 @@ final class CUAHelper {
             displayScale = win.display_scale > 0 ? win.display_scale : 2.0
         }
 
+        let childWindowIDs: [Int] = (!fullScreen && targetWin != nil) ? findCoLocatedChildWindowIDs(for: targetWin!) : []
+
         let hasRegion: Bool = {
             if let region = params["region"] as? [String: Any],
                let rw = doubleParam(region["width"]),
@@ -1924,60 +2676,59 @@ final class CUAHelper {
         var capturedImg: CGImage?
         var captureEngine = "screencapture"
         var sckTimedOut = false
-        #if compiler(>=5.9)
-        if #available(macOS 14.0, *) {
-            let (scImg, timedOut) = captureWithScreenCaptureKit(
-                windowID: targetWin?.window_id,
-                fullScreen: fullScreen,
-                displayScale: displayScale,
-                maxDim: maxDim,
-                hasRegion: hasRegion
-            )
-            sckTimedOut = timedOut
-            if let scImg {
-                capturedImg = scImg
-                captureEngine = "screencapturekit"
+        var sckBlankFallback = false
+        var isBlankFrame = false
+
+        if engine != "screencapture" {
+            #if compiler(>=5.9)
+            if #available(macOS 14.0, *) {
+                let (scImg, timedOut) = captureWithScreenCaptureKit(
+                    windowID: targetWin?.window_id,
+                    childWindowIDs: childWindowIDs,
+                    fullScreen: fullScreen,
+                    displayScale: displayScale,
+                    maxDim: maxDim,
+                    hasRegion: hasRegion
+                )
+                sckTimedOut = timedOut
+                if let scImg {
+                    let blankCheck = analyzeImageBlankness(scImg)
+                    if !blankCheck.isBlank || engine == "screencapturekit" {
+                        capturedImg = scImg
+                        captureEngine = "screencapturekit"
+                        isBlankFrame = blankCheck.isBlank
+                    } else {
+                        // SCK returned a blank/transparent frame in auto mode; fall back to screencapture CLI.
+                        sckBlankFallback = true
+                    }
+                }
+            }
+            #endif
+            if capturedImg == nil && engine == "screencapturekit" {
+                let note = sckTimedOut ? " (timed out after 4s)" : ""
+                throw HelperError(message: "ScreenCaptureKit capture failed\(note); retry with engine='auto' or engine='screencapture'")
             }
         }
-        #endif
 
         if capturedImg == nil {
-            let tmpURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("gbx-cua-\(UUID().uuidString).png")
-            defer { try? FileManager.default.removeItem(at: tmpURL) }
-
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            if fullScreen {
-                proc.arguments = ["-x", "-m", tmpURL.path]
-            } else if let win = targetWin {
-                proc.arguments = ["-x", "-o", "-l", String(win.window_id), tmpURL.path]
+            var cliImg = try captureWithScreencaptureCLI(
+                windowID: targetWin?.window_id,
+                fullScreen: fullScreen,
+                sckTimedOut: sckTimedOut
+            )
+            var cliBlank = analyzeImageBlankness(cliImg)
+            if cliBlank.isBlank && !fullScreen && engine == "auto", let firstChild = childWindowIDs.first {
+                if let childImg = try? captureWithScreencaptureCLI(windowID: firstChild, fullScreen: false, sckTimedOut: false) {
+                    let childBlank = analyzeImageBlankness(childImg)
+                    if !childBlank.isBlank {
+                        cliImg = childImg
+                        cliBlank = childBlank
+                    }
+                }
             }
-
-            let errPipe = Pipe()
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = errPipe
-            let exitSem = DispatchSemaphore(value: 0)
-            proc.terminationHandler = { _ in exitSem.signal() }
-            try proc.run()
-            if exitSem.wait(timeout: .now() + 8.0) == .timedOut {
-                proc.terminate()
-                _ = exitSem.wait(timeout: .now() + 1.0)
-                let note = sckTimedOut ? " (after ScreenCaptureKit timeout)" : ""
-                throw HelperError(message: "screencapture timed out after 8s\(note)")
-            }
-            if proc.terminationStatus != 0 {
-                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                let note = sckTimedOut ? " (after ScreenCaptureKit timeout)" : ""
-                throw HelperError(message: "screencapture failed (exit \(proc.terminationStatus))\(note): \(errText.trimmingCharacters(in: .whitespacesAndNewlines))")
-            }
-
-            guard let src = CGImageSourceCreateWithURL(tmpURL as CFURL, nil),
-                  let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil)
-            else {
-                throw HelperError(message: "failed to decode captured screenshot image")
-            }
-            capturedImg = decoded
+            capturedImg = cliImg
+            captureEngine = "screencapture"
+            isBlankFrame = cliBlank.isBlank
         }
 
         var cgImg = capturedImg!
@@ -2074,19 +2825,40 @@ final class CUAHelper {
 
         let (encoded, mime) = try encodeImage(cgImg, format: format, quality: quality)
 
-        lastShot = LastShotMapping(
-            windowID: targetWin?.window_id ?? 0,
-            pid: targetWin?.pid ?? 0,
-            appName: targetWin?.app ?? "",
-            bundleName: targetWin?.bundle_name ?? "",
-            bundleID: targetWin?.bundle_id ?? "",
-            windowBounds: originalWinBounds,
-            bounds: logicalBounds,
-            imageWidth: imgW,
-            imageHeight: imgH,
-            scaleX: scaleX,
-            scaleY: scaleY
-        )
+        // Do not pollute lastShot coordinate mapping with a blank/lock-screen frame.
+        if !isBlankFrame {
+            lastShot = LastShotMapping(
+                windowID: targetWin?.window_id ?? 0,
+                pid: targetWin?.pid ?? 0,
+                appName: targetWin?.app ?? "",
+                bundleName: targetWin?.bundle_name ?? "",
+                bundleID: targetWin?.bundle_id ?? "",
+                windowBounds: originalWinBounds,
+                bounds: logicalBounds,
+                imageWidth: imgW,
+                imageHeight: imgH,
+                scaleX: scaleX,
+                scaleY: scaleY
+            )
+        }
+
+        var savedPath: String?
+        if let outPath = validatedOutputPath {
+            let outURL = URL(fileURLWithPath: outPath)
+            let parentDir = outURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            // Re-verify target is not a symlink right before writing.
+            _ = try validateSafeOutputPath(outPath)
+            try encoded.write(to: outURL)
+            savedPath = outPath
+        } else if saveTemp {
+            let ext = (format == "jpeg" || format == "jpg") ? "jpg" : "png"
+            let tag = fullScreen ? "screen" : "win-\(targetWin?.window_id ?? 0)"
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("gbx-ui-\(tag)-\(UUID().uuidString.prefix(8)).\(ext)")
+            try encoded.write(to: tmpURL)
+            savedPath = tmpURL.path
+        }
 
         var out: [String: Any] = [
             "full_screen": fullScreen,
@@ -2100,6 +2872,21 @@ final class CUAHelper {
             "bytes": encoded.count,
             "image_base64": encoded.base64EncodedString()
         ]
+        if sckBlankFallback {
+            out["sck_blank_fallback"] = true
+        }
+        if isBlankFrame {
+            out["blank_frame"] = true
+        }
+        if screenLocked {
+            out["screen_locked"] = true
+        }
+        if let savedPath {
+            out["saved_path"] = savedPath
+        }
+        if !childWindowIDs.isEmpty {
+            out["child_window_ids"] = childWindowIDs
+        }
         if redactedBlockedCount > 0 {
             out["redacted_blocked_windows"] = redactedBlockedCount
         }
@@ -2189,41 +2976,186 @@ final class CUAHelper {
         return (entry, warning)
     }
 
-    private func topWindowAt(_ pt: CGPoint) -> TopWindowHit? {
-        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
+    private enum OcclusionPolicy: String {
+        case raise
+        case error
+        case warn
+    }
+
+    private func parseOcclusionPolicy(_ params: [String: Any]) throws -> OcclusionPolicy {
+        guard let raw = (params["on_occluded"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return .raise
         }
-        for info in rawList {
-            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
-            if layer < 0 { continue }
-            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
-            if alpha <= 0.01 { continue }
-            if let onScreen = info[kCGWindowIsOnscreen as String] as? Bool, !onScreen {
-                continue
-            }
-            guard let wid = info[kCGWindowNumber as String] as? Int,
-                  let pidNum = info[kCGWindowOwnerPID as String] as? Int32,
-                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
-            else {
-                continue
-            }
-            if rect.width < 4 || rect.height < 4 || !rect.contains(pt) {
-                continue
-            }
-            let running = NSRunningApplication(processIdentifier: pidNum)
-            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? running?.localizedName ?? ""
-            let bundleID = running?.bundleIdentifier ?? ""
-            if ownerName == "Window Server" || bundleID.lowercased() == "com.apple.windowserver" {
-                continue
-            }
-            let bundleName = running?.bundleURL?.deletingPathExtension().lastPathComponent ?? ownerName
-            return TopWindowHit(windowID: wid, pid: pidNum, appName: ownerName, bundleName: bundleName, bundleID: bundleID)
+        guard let policy = OcclusionPolicy(rawValue: raw.lowercased()) else {
+            throw HelperError(message: "invalid on_occluded '\(raw)'; expected 'raise', 'error', or 'warn'")
+        }
+        return policy
+    }
+
+    private func processParentPID(_ pid: pid_t) -> pid_t? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard ret == size, info.pbi_ppid > 1 else { return nil }
+        return pid_t(info.pbi_ppid)
+    }
+
+    private func processExecutablePath(_ pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    private func enclosingAppBundlePath(_ path: String) -> String? {
+        let lower = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let r = lower.range(of: ".app/") {
+            return String(lower[..<r.lowerBound]) + ".app"
+        }
+        if lower.hasSuffix(".app") {
+            return lower
         }
         return nil
     }
 
-    private func checkOcclusion(at pt: CGPoint, targetPID: pid_t?, targetWindowID: Int, background: Bool, allowedApps: [String]) throws -> TopWindowHit? {
+    private func areProcessesRelated(_ pidA: pid_t, _ pidB: pid_t) -> Bool {
+        if pidA <= 0 || pidB <= 0 { return false }
+        if pidA == pidB { return true }
+        let ppidA = processParentPID(pidA)
+        let ppidB = processParentPID(pidB)
+        if ppidA == pidB || ppidB == pidA { return true }
+        if let pa = ppidA, let pb = ppidB, pa > 1, pa == pb { return true }
+        if let pathA = processExecutablePath(pidA), let pathB = processExecutablePath(pidB),
+           let appA = enclosingAppBundlePath(pathA), let appB = enclosingAppBundlePath(pathB),
+           appA == appB
+        {
+            return true
+        }
+        let runA = NSRunningApplication(processIdentifier: pidA)
+        let runB = NSRunningApplication(processIdentifier: pidB)
+        if let urlA = runA?.bundleURL?.path, let urlB = runB?.bundleURL?.path,
+           let appA = enclosingAppBundlePath(urlA), let appB = enclosingAppBundlePath(urlB),
+           appA == appB
+        {
+            return true
+        }
+        let bidA = (runA?.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bidB = (runB?.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !bidA.isEmpty && !bidB.isEmpty {
+            if bidA == bidB || bidA.hasPrefix(bidB + ".") || bidB.hasPrefix(bidA + ".") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isCoLocatedAttachedBounds(target: CGRect, candidate: CGRect) -> Bool {
+        let inter = target.intersection(candidate)
+        if inter.isNull || inter.width < 10 || inter.height < 10 {
+            return false
+        }
+        let targetArea = target.width * target.height
+        let candArea = candidate.width * candidate.height
+        guard targetArea > 0, candArea > 0 else { return false }
+        let interArea = inter.width * inter.height
+        let candInsideTarget = (interArea / candArea) >= 0.85
+            && candidate.minX >= target.minX - 24
+            && candidate.maxX <= target.maxX + 24
+            && candidate.minY >= target.minY - 24
+            && candidate.maxY <= target.maxY + 24
+            && (interArea / targetArea) >= 0.50
+        let unionArea = targetArea + candArea - interArea
+        let iou = unionArea > 0 ? (interArea / unionArea) : 0
+        return candInsideTarget || iou >= 0.70
+    }
+
+    private func isSameLogicalWindowTarget(
+        targetPID: pid_t?,
+        targetWindowID: Int,
+        targetBounds: CGRect?,
+        topWindowID: Int,
+        topPID: pid_t,
+        topBounds: CGRect,
+        explicitPID: pid_t? = nil,
+        candidatePIDs: Set<pid_t> = [],
+        isRelatedProcess: (pid_t, pid_t) -> Bool
+    ) -> Bool {
+        if targetWindowID > 0 {
+            if topWindowID == targetWindowID {
+                return true
+            }
+            // Same PID with a different CGWindowID means another window of the same app
+            // is covering the target window.
+            if let tPID = targetPID, tPID > 0, topPID == tPID {
+                return false
+            }
+            // Co-located attached child/host renderer window (e.g. WeChatAppEx inside WeChat)
+            // shares bounds with the target window and belongs to a related or explicitly paired PID.
+            guard let tBounds = targetBounds,
+                  isCoLocatedAttachedBounds(target: tBounds, candidate: topBounds)
+            else {
+                return false
+            }
+            if let ep = explicitPID, ep > 0, topPID == ep {
+                return true
+            }
+            if candidatePIDs.contains(topPID) {
+                if let tPID = targetPID, tPID > 0 {
+                    return isRelatedProcess(tPID, topPID)
+                }
+                return true
+            }
+            if let tPID = targetPID, tPID > 0 {
+                return isRelatedProcess(tPID, topPID)
+            }
+            return false
+        }
+        if let tPID = targetPID, tPID > 0 {
+            if topPID == tPID {
+                return true
+            }
+            if let ep = explicitPID, ep > 0, topPID == ep {
+                return true
+            }
+            if let tBounds = targetBounds,
+               isCoLocatedAttachedBounds(target: tBounds, candidate: topBounds),
+               isRelatedProcess(tPID, topPID)
+            {
+                return true
+            }
+            return false
+        }
+        return true
+    }
+
+    private func topWindowAt(_ pt: CGPoint) -> TopWindowHit? {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var appCache: [pid_t: NSRunningApplication] = [:]
+        for info in rawList {
+            guard let hit = topWindowHitFromCGInfo(info, appCache: &appCache),
+                  hit.bounds.contains(pt)
+            else {
+                continue
+            }
+            return hit
+        }
+        return nil
+    }
+
+    private func checkOcclusion(
+        at pt: CGPoint,
+        targetPID: pid_t?,
+        targetWindowID: Int,
+        targetWindowBounds: CGRect? = nil,
+        explicitPID: pid_t? = nil,
+        background: Bool,
+        allowedApps: [String],
+        enforceOccluderAllowlist: Bool = true
+    ) throws -> TopWindowHit? {
         guard let top = topWindowAt(pt) else {
             return nil
         }
@@ -2231,16 +3163,43 @@ final class CUAHelper {
         if isBlockedApp(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID) {
             throw HelperError(message: "target point (\(round1(Double(pt.x))), \(round1(Double(pt.y)))) is covered by blocked sensitive system application \(top.appName) (\(top.bundleID))")
         }
-        let sameTarget: Bool
-        if targetWindowID > 0 {
-            sameTarget = (top.windowID == targetWindowID)
-        } else if let pid = targetPID, pid > 0 {
-            sameTarget = (top.pid == pid)
-        } else {
-            sameTarget = true
+        var effBounds = targetWindowBounds
+        var effPID = targetPID
+        if targetWindowID > 0 && (effBounds == nil || effPID == nil) {
+            if let w = queryWindowByID(targetWindowID) {
+                if effBounds == nil {
+                    effBounds = CGRect(x: w.bounds.x, y: w.bounds.y, width: w.bounds.width, height: w.bounds.height)
+                }
+                if effPID == nil {
+                    effPID = w.pid
+                }
+            }
         }
+        var candSet: Set<pid_t> = []
+        if effBounds != nil,
+           let cands = try? collectAXCandidatePIDs(
+               primaryPID: effPID,
+               explicitPID: explicitPID,
+               windowBounds: effBounds,
+               at: pt,
+               allowedApps: allowedApps
+           )
+        {
+            candSet = Set(cands)
+        }
+        let sameTarget = isSameLogicalWindowTarget(
+            targetPID: effPID,
+            targetWindowID: targetWindowID,
+            targetBounds: effBounds,
+            topWindowID: top.windowID,
+            topPID: top.pid,
+            topBounds: top.bounds,
+            explicitPID: explicitPID,
+            candidatePIDs: candSet,
+            isRelatedProcess: areProcessesRelated
+        )
         if !sameTarget {
-            if !background {
+            if !background && enforceOccluderAllowlist {
                 try ensureAppPermitted(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID, allowedApps: allowedApps)
             }
             return top
@@ -2249,7 +3208,8 @@ final class CUAHelper {
     }
 
     private func currentFrontmostPID() -> pid_t? {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier
+        pumpMainRunLoop()
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier
     }
 
     private func restoreFrontmostApp(previousPID: pid_t?, activatedPID: pid_t?) -> Bool {
@@ -2257,20 +3217,153 @@ final class CUAHelper {
         if let act = activatedPID, act == prev { return false }
         if let app = NSRunningApplication(processIdentifier: prev), !app.isTerminated {
             usleep(40_000)
-            return app.activate(options: [])
+            let appEl = makeAppAXElement(prev, timeout: 1.0)
+            let axOK = (AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success)
+            let ok = app.activate(options: [])
+            return ok || axOK
         }
         return false
     }
 
-    private func activateApp(pid: pid_t, axWin: AXUIElement? = nil) {
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate(options: [])
+    private struct ActivationResult {
+        var appActivated: Bool = false
+        var usedForceActivate: Bool = false
+        var axFrontmostSet: Bool = false
+        var axMainSet: Bool = false
+        var axRaiseStatus: AXError?
+        var axRaiseSucceeded: Bool = false
+        var frontmostPIDAfter: pid_t?
+        var occludedAfter: TopWindowHit?
+    }
+
+    @discardableResult
+    private func activateApp(
+        pid: pid_t,
+        axWin: AXUIElement? = nil,
+        targetWindow: WindowDTO? = nil,
+        verifyPoint: CGPoint? = nil,
+        explicitPID: pid_t? = nil,
+        allowedApps: [String] = [],
+        skipIfAlreadyFrontAndUnoccluded: Bool = false
+    ) throws -> ActivationResult {
+        var res = ActivationResult()
+        let appEl = makeAppAXElement(pid, timeout: 1.5)
+        let running = NSRunningApplication(processIdentifier: pid)
+
+        let freshWin: WindowDTO? = targetWindow.flatMap { queryWindowByID($0.window_id) ?? $0 }
+        let targetWID = freshWin?.window_id ?? targetWindow?.window_id ?? 0
+        let targetBounds: CGRect? = freshWin.map { CGRect(x: $0.bounds.x, y: $0.bounds.y, width: $0.bounds.width, height: $0.bounds.height) }
+        let checkPt: CGPoint? = {
+            if let verifyPoint { return verifyPoint }
+            if let rect = targetBounds, rect.width >= 4, rect.height >= 4 {
+                return visibleSamplePoint(for: rect, displays: allDisplays())
+            }
+            return nil
+        }()
+
+        if skipIfAlreadyFrontAndUnoccluded, let pt = checkPt {
+            let curFront = currentFrontmostPID()
+            let frontAlreadyMatches = curFront.map { $0 == pid || areProcessesRelated($0, pid) } ?? false
+            if frontAlreadyMatches {
+                let occ = try checkOcclusion(
+                    at: pt,
+                    targetPID: pid,
+                    targetWindowID: targetWID,
+                    targetWindowBounds: targetBounds,
+                    explicitPID: explicitPID,
+                    background: false,
+                    allowedApps: allowedApps,
+                    enforceOccluderAllowlist: false
+                )
+                if occ == nil {
+                    res.appActivated = true
+                    res.frontmostPIDAfter = curFront
+                    return res
+                }
+            }
+        }
+
+        func applyAXRaiseAndMain() {
+            if AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success {
+                res.axFrontmostSet = true
+            }
+            if let axWin {
+                if AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue) == .success {
+                    res.axMainSet = true
+                }
+                let raiseErr = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                res.axRaiseStatus = raiseErr
+                if raiseErr == .success {
+                    res.axRaiseSucceeded = true
+                }
+            }
+        }
+
+        // Phase 1: Cooperative activation + AXFrontmost + AXMain + checked AXRaise.
+        if let running {
+            res.appActivated = running.activate(options: [])
+        }
+        applyAXRaiseAndMain()
+        usleep(80_000)
+
+        res.frontmostPIDAfter = currentFrontmostPID()
+        if let pt = checkPt {
+            res.occludedAfter = try checkOcclusion(
+                at: pt,
+                targetPID: pid,
+                targetWindowID: targetWID,
+                targetWindowBounds: targetBounds,
+                explicitPID: explicitPID,
+                background: false,
+                allowedApps: allowedApps,
+                enforceOccluderAllowlist: false
+            )
+        }
+
+        let frontMatches = res.frontmostPIDAfter.map { $0 == pid || areProcessesRelated($0, pid) } ?? false
+        let needsEscalation = (res.occludedAfter != nil) || !frontMatches || (axWin != nil && !res.axRaiseSucceeded)
+
+        // Phase 2: Escalate with activateIgnoringOtherApps (rawValue 1 << 1) + re-apply AXFrontmost/AXMain/AXRaise.
+        if needsEscalation {
+            res.usedForceActivate = true
+            let ignoreOtherApps = NSApplication.ActivationOptions(rawValue: 1 << 1)
+            if let running {
+                let forced = running.activate(options: [ignoreOtherApps])
+                res.appActivated = res.appActivated || forced
+            }
+            applyAXRaiseAndMain()
             usleep(120_000)
+
+            res.frontmostPIDAfter = currentFrontmostPID()
+            if let pt = checkPt {
+                res.occludedAfter = try checkOcclusion(
+                    at: pt,
+                    targetPID: pid,
+                    targetWindowID: targetWID,
+                    targetWindowBounds: targetBounds,
+                    explicitPID: explicitPID,
+                    background: false,
+                    allowedApps: allowedApps,
+                    enforceOccluderAllowlist: false
+                )
+                if res.occludedAfter != nil {
+                    // Brief settle pass in case WindowServer compositing lags by a frame.
+                    usleep(80_000)
+                    res.frontmostPIDAfter = currentFrontmostPID()
+                    res.occludedAfter = try checkOcclusion(
+                        at: pt,
+                        targetPID: pid,
+                        targetWindowID: targetWID,
+                        targetWindowBounds: targetBounds,
+                        explicitPID: explicitPID,
+                        background: false,
+                        allowedApps: allowedApps,
+                        enforceOccluderAllowlist: false
+                    )
+                }
+            }
         }
-        if let axWin {
-            _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-            usleep(60_000)
-        }
+        return res
     }
 
     private func restoreCursorIfNeeded(_ prevLoc: CGPoint?, enabled: Bool) {
@@ -2356,6 +3449,136 @@ final class CUAHelper {
         return (inter.width * inter.height) / minArea >= 0.5
     }
 
+    private func ensureExplicitPIDPermitted(_ pid: pid_t, parentPID: pid_t?, allowedApps: [String]) throws {
+        guard pid > 0 else { return }
+        if let running = NSRunningApplication(processIdentifier: pid) {
+            let aName = running.localizedName ?? ""
+            let bName = running.bundleURL?.deletingPathExtension().lastPathComponent ?? aName
+            let bID = running.bundleIdentifier ?? ""
+            if isBlockedApp(appName: aName, bundleName: bName, bundleID: bID) {
+                throw HelperError(message: "access to sensitive system application \(aName) (\(bID)) is blocked")
+            }
+            if isAppPermitted(appName: aName, bundleName: bName, bundleID: bID, allowedApps: allowedApps) {
+                return
+            }
+            if let pp = parentPID, pp > 0, areProcessesRelated(pp, pid) {
+                return
+            }
+            try ensureAppPermitted(appName: aName, bundleName: bName, bundleID: bID, allowedApps: allowedApps)
+        }
+    }
+
+    private func splitScrollDeltas(dx: Int, dy: Int, steps: Int) -> [(dx: Int32, dy: Int32)] {
+        let n = min(max(steps, 1), 30)
+        if n == 1 {
+            return [(Int32(dx), Int32(dy))]
+        }
+        var out: [(dx: Int32, dy: Int32)] = []
+        out.reserveCapacity(n)
+        var remX = dx
+        var remY = dy
+        for i in 0..<n {
+            let left = n - i
+            let sx = remX / left
+            let sy = remY / left
+            remX -= sx
+            remY -= sy
+            out.append((Int32(sx), Int32(sy)))
+        }
+        return out
+    }
+
+    private func axDouble(_ el: AXUIElement, _ attr: String) -> Double? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &raw) == .success, let val = raw else {
+            return nil
+        }
+        if let d = val as? Double { return d }
+        if let n = val as? NSNumber { return n.doubleValue }
+        return nil
+    }
+
+    private func tryBackgroundAXScrollAtPoint(pid: pid_t, pt: CGPoint, dx: Int, dy: Int, unit: String) -> (method: String, pid: pid_t)? {
+        let appEl = makeAppAXElement(pid)
+        unlockWebAccessibility(appElement: appEl, pid: pid)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appEl, Float(pt.x), Float(pt.y), &hit) == .success,
+              var current = hit
+        else {
+            return nil
+        }
+
+        let vertical = (dy != 0 || dx == 0)
+        let delta = vertical ? dy : dx
+        if delta == 0 { return nil }
+
+        for _ in 0..<12 {
+            let role = axString(current, kAXRoleAttribute) ?? ""
+            var scrollBar: AXUIElement?
+            if role == "AXScrollBar" {
+                scrollBar = current
+            } else if role == "AXScrollArea" {
+                let attr = vertical ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
+                var rawBar: CFTypeRef?
+                if AXUIElementCopyAttributeValue(current, attr as CFString, &rawBar) == .success,
+                   let barEl = asAXElement(rawBar)
+                {
+                    scrollBar = barEl
+                }
+            }
+            if let bar = scrollBar {
+                if axIsSettable(bar, kAXValueAttribute), let curVal = axDouble(bar, kAXValueAttribute) {
+                    // Negative dy scrolls down (higher scrollbar value towards 1.0).
+                    let step = unit == "pixel" ? (Double(-delta) / 1200.0) : (Double(-delta) * 0.03)
+                    let clampedStep = min(max(step, -0.5), 0.5)
+                    let target = min(max(curVal + clampedStep, 0.0), 1.0)
+                    if abs(target - curVal) >= 0.001,
+                       AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: target)) == .success
+                    {
+                        if let afterVal = axDouble(bar, kAXValueAttribute) {
+                            if abs(afterVal - curVal) >= 0.0005 {
+                                return ("ax_scroll_bar_value", pid)
+                            }
+                        } else {
+                            return ("ax_scroll_bar_value", pid)
+                        }
+                    }
+                }
+                let actionName = (delta < 0) ? "AXIncrement" : "AXDecrement"
+                let acts = axActions(bar)
+                if acts.contains(actionName) {
+                    let repeats = min(max(abs(unit == "pixel" ? delta / 40 : delta), 1), 8)
+                    var anyOK = false
+                    for _ in 0..<repeats {
+                        if AXUIElementPerformAction(bar, actionName as CFString) == .success {
+                            anyOK = true
+                        }
+                    }
+                    if anyOK {
+                        return ("ax_scroll_bar_action", pid)
+                    }
+                }
+            }
+            var rawParent: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &rawParent) == .success,
+                  let parent = asAXElement(rawParent)
+            else {
+                break
+            }
+            current = parent
+        }
+        return nil
+    }
+
+    private func tryBackgroundAXScrollAcrossPIDs(pids: [pid_t], pt: CGPoint, dx: Int, dy: Int, unit: String) -> (method: String, pid: pid_t)? {
+        for pid in pids {
+            if let hit = tryBackgroundAXScrollAtPoint(pid: pid, pt: pt, dx: dx, dy: dy, unit: unit) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     private func collectAXCandidatePIDs(primaryPID: pid_t?, explicitPID: pid_t?, windowBounds: CGRect?, at pt: CGPoint, allowedApps: [String]) throws -> [pid_t] {
         var pids: [pid_t] = []
         func appendUnique(_ pid: pid_t) {
@@ -2364,12 +3587,7 @@ final class CUAHelper {
             }
         }
         if let ep = explicitPID, ep > 0 {
-            if let running = NSRunningApplication(processIdentifier: ep) {
-                let aName = running.localizedName ?? ""
-                let bName = running.bundleURL?.deletingPathExtension().lastPathComponent ?? aName
-                let bID = running.bundleIdentifier ?? ""
-                try ensureAppPermitted(appName: aName, bundleName: bName, bundleID: bID, allowedApps: allowedApps)
-            }
+            try ensureExplicitPIDPermitted(ep, parentPID: primaryPID, allowedApps: allowedApps)
             appendUnique(ep)
         }
         if let pp = primaryPID, pp > 0 {
@@ -2390,8 +3608,11 @@ final class CUAHelper {
                       let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                       rect.width >= 30, rect.height >= 30,
                       rect.contains(pt),
-                      windowBoundsOverlap(targetBounds, rect)
+                      isCoLocatedAttachedBounds(target: targetBounds, candidate: rect)
                 else {
+                    continue
+                }
+                if let pp = primaryPID, pp > 0, !areProcessesRelated(pp, pidNum) {
                     continue
                 }
                 let running: NSRunningApplication?
@@ -2405,7 +3626,12 @@ final class CUAHelper {
                 let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? running?.localizedName ?? ""
                 let bundleName = running?.bundleURL?.deletingPathExtension().lastPathComponent ?? ownerName
                 let bundleID = running?.bundleIdentifier ?? ""
-                if isAppPermitted(appName: ownerName, bundleName: bundleName, bundleID: bundleID, allowedApps: allowedApps) {
+                if isBlockedApp(appName: ownerName, bundleName: bundleName, bundleID: bundleID) {
+                    continue
+                }
+                if isAppPermitted(appName: ownerName, bundleName: bundleName, bundleID: bundleID, allowedApps: allowedApps)
+                    || (primaryPID != nil && areProcessesRelated(primaryPID!, pidNum))
+                {
                     appendUnique(pidNum)
                 }
             }
@@ -2537,16 +3763,48 @@ final class CUAHelper {
         let targetWindowBounds: CGRect?
         let occludedBy: TopWindowHit?
         let refWarning: String?
+        let coordWarning: String?
+
+        init(point: CGPoint, targetPID: pid_t?, targetWindowID: Int, targetWindowBounds: CGRect?, occludedBy: TopWindowHit?, refWarning: String?, coordWarning: String? = nil) {
+            self.point = point
+            self.targetPID = targetPID
+            self.targetWindowID = targetWindowID
+            self.targetWindowBounds = targetWindowBounds
+            self.occludedBy = occludedBy
+            self.refWarning = refWarning
+            self.coordWarning = coordWarning
+        }
+    }
+
+    private func checkWindowLocalCoordBounds(x: Double, y: Double, width: Double, height: Double) throws -> String? {
+        guard width > 0, height > 0 else { return nil }
+        if x < -width * 0.5 || y < -height * 0.5 || x > width * 1.5 || y > height * 1.5 {
+            throw HelperError(message: "window coordinate (\(round1(x)), \(round1(y))) is far outside target window bounds (\(round1(width))x\(round1(height))); check coord_space ('window' vs 'screen' or 'image')")
+        }
+        if x < 0 || y < 0 || x > width || y > height {
+            return "window coordinate (\(round1(x)), \(round1(y))) is outside window bounds (\(round1(width))x\(round1(height)))"
+        }
+        return nil
     }
 
     private func resolveScreenPoint(params: [String: Any], allowedApps: [String], background: Bool = false, cachedWin: WindowDTO? = nil) throws -> ResolvedPoint {
+        let explicitPID: pid_t? = intParam(params["pid"]).flatMap { $0 > 0 ? pid_t($0) : nil }
         if let ref = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
             let expectedWID = intParam(params["window_id"]) ?? 0
             let (entry, refWarning) = try lookupRef(ref, allowedApps: allowedApps, expectedWindowID: expectedWID)
             if let frame = axFrame(entry.element) {
                 let pt = CGPoint(x: frame.midX, y: frame.midY)
-                let occ = try checkOcclusion(at: pt, targetPID: entry.pid, targetWindowID: entry.windowID, background: background, allowedApps: allowedApps)
                 let bounds: CGRect? = entry.windowBounds.width > 0 ? entry.windowBounds : nil
+                let occ = try checkOcclusion(
+                    at: pt,
+                    targetPID: entry.pid,
+                    targetWindowID: entry.windowID,
+                    targetWindowBounds: bounds,
+                    explicitPID: explicitPID,
+                    background: background,
+                    allowedApps: allowedApps,
+                    enforceOccluderAllowlist: false
+                )
                 return ResolvedPoint(point: pt, targetPID: entry.pid, targetWindowID: entry.windowID, targetWindowBounds: bounds, occludedBy: occ, refWarning: refWarning)
             }
             throw HelperError(message: "element \(ref) has no screen bounds; call ui_inspect to refresh")
@@ -2569,35 +3827,105 @@ final class CUAHelper {
             let sx = Double(shot.bounds.origin.x) + x * shot.scaleX
             let sy = Double(shot.bounds.origin.y) + y * shot.scaleY
             let pt = CGPoint(x: sx, y: sy)
-            let occ = try checkOcclusion(at: pt, targetPID: shot.pid > 0 ? shot.pid : nil, targetWindowID: shot.windowID, background: background && shot.pid > 0, allowedApps: allowedApps)
+            let winBounds: CGRect? = shot.windowBounds.width > 0 ? shot.windowBounds : nil
+            let occ = try checkOcclusion(
+                at: pt,
+                targetPID: shot.pid > 0 ? shot.pid : nil,
+                targetWindowID: shot.windowID,
+                targetWindowBounds: winBounds,
+                explicitPID: explicitPID,
+                background: background && shot.pid > 0,
+                allowedApps: allowedApps,
+                enforceOccluderAllowlist: shot.pid == 0
+            )
             if shot.pid == 0 && !allowedApps.isEmpty {
                 guard let top = topWindowAt(pt) else {
                     throw HelperError(message: "image point does not hit any permitted application window")
                 }
                 try ensureAppPermitted(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID, allowedApps: allowedApps)
             }
-            let winBounds: CGRect? = shot.windowBounds.width > 0 ? shot.windowBounds : nil
             return ResolvedPoint(point: pt, targetPID: shot.pid > 0 ? shot.pid : nil, targetWindowID: shot.windowID, targetWindowBounds: winBounds, occludedBy: occ, refWarning: nil)
+        }
+        if coordSpace == "percent" || coordSpace == "fraction" {
+            let eps = 1e-6
+            if coordSpace == "fraction" && (x < -eps || x > 1.0 + eps || y < -eps || y > 1.0 + eps) {
+                throw HelperError(message: "coord_space='fraction' expects coordinates in 0..1 (got \(round4(x)), \(round4(y))); use coord_space='percent' for 0..100")
+            }
+            let div: Double
+            if coordSpace == "fraction" {
+                div = 1.0
+            } else if let explicitDiv = doubleParam(params["percent_divisor"]), explicitDiv > 0 {
+                div = explicitDiv
+            } else {
+                div = (abs(x) > 1.0 || abs(y) > 1.0) ? 100.0 : 1.0
+            }
+            if hasWindowTarget || !allowedApps.isEmpty {
+                let win = try cachedWin ?? resolveTargetWindow(params: params, allowedApps: allowedApps)
+                let lx = (x / div) * win.bounds.width
+                let ly = (y / div) * win.bounds.height
+                let warn = try checkWindowLocalCoordBounds(x: lx, y: ly, width: win.bounds.width, height: win.bounds.height)
+                let pt = CGPoint(x: win.bounds.x + lx, y: win.bounds.y + ly)
+                let winRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+                let occ = try checkOcclusion(
+                    at: pt,
+                    targetPID: win.pid,
+                    targetWindowID: win.window_id,
+                    targetWindowBounds: winRect,
+                    explicitPID: explicitPID,
+                    background: background,
+                    allowedApps: allowedApps,
+                    enforceOccluderAllowlist: false
+                )
+                return ResolvedPoint(point: pt, targetPID: win.pid, targetWindowID: win.window_id, targetWindowBounds: winRect, occludedBy: occ, refWarning: nil, coordWarning: warn)
+            }
+            guard let disp = allDisplays().first else {
+                throw HelperError(message: "no active display found for coord_space='\(coordSpace)'")
+            }
+            let pt = CGPoint(x: disp.x + (x / div) * disp.width, y: disp.y + (y / div) * disp.height)
+            if let top = topWindowAt(pt) {
+                try ensureAppPermitted(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID, allowedApps: allowedApps)
+                return ResolvedPoint(point: pt, targetPID: top.pid, targetWindowID: top.windowID, targetWindowBounds: top.bounds, occludedBy: nil, refWarning: nil)
+            }
+            return ResolvedPoint(point: pt, targetPID: nil, targetWindowID: 0, targetWindowBounds: nil, occludedBy: nil, refWarning: nil)
         }
         if coordSpace == "window" || (coordSpace.isEmpty && hasWindowTarget) {
             let win = try cachedWin ?? resolveTargetWindow(params: params, allowedApps: allowedApps)
+            let warn = try checkWindowLocalCoordBounds(x: x, y: y, width: win.bounds.width, height: win.bounds.height)
             let pt = CGPoint(x: win.bounds.x + x, y: win.bounds.y + y)
-            let occ = try checkOcclusion(at: pt, targetPID: win.pid, targetWindowID: win.window_id, background: background, allowedApps: allowedApps)
             let winRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
-            return ResolvedPoint(point: pt, targetPID: win.pid, targetWindowID: win.window_id, targetWindowBounds: winRect, occludedBy: occ, refWarning: nil)
+            let occ = try checkOcclusion(
+                at: pt,
+                targetPID: win.pid,
+                targetWindowID: win.window_id,
+                targetWindowBounds: winRect,
+                explicitPID: explicitPID,
+                background: background,
+                allowedApps: allowedApps,
+                enforceOccluderAllowlist: false
+            )
+            return ResolvedPoint(point: pt, targetPID: win.pid, targetWindowID: win.window_id, targetWindowBounds: winRect, occludedBy: occ, refWarning: nil, coordWarning: warn)
         }
         let pt = CGPoint(x: x, y: y)
         // Even in coord_space='screen', honor an explicit window_id/pid/app selector so an
         // occluding window on top of pt never hijacks the target or suppresses occlusion detection.
         if hasWindowTarget {
             let win = try cachedWin ?? resolveTargetWindow(params: params, allowedApps: allowedApps)
-            let occ = try checkOcclusion(at: pt, targetPID: win.pid, targetWindowID: win.window_id, background: background, allowedApps: allowedApps)
             let winRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
+            let occ = try checkOcclusion(
+                at: pt,
+                targetPID: win.pid,
+                targetWindowID: win.window_id,
+                targetWindowBounds: winRect,
+                explicitPID: explicitPID,
+                background: background,
+                allowedApps: allowedApps,
+                enforceOccluderAllowlist: false
+            )
             return ResolvedPoint(point: pt, targetPID: win.pid, targetWindowID: win.window_id, targetWindowBounds: winRect, occludedBy: occ, refWarning: nil)
         }
         if let top = topWindowAt(pt) {
             try ensureAppPermitted(appName: top.appName, bundleName: top.bundleName, bundleID: top.bundleID, allowedApps: allowedApps)
-            return ResolvedPoint(point: pt, targetPID: top.pid, targetWindowID: top.windowID, targetWindowBounds: nil, occludedBy: nil, refWarning: nil)
+            return ResolvedPoint(point: pt, targetPID: top.pid, targetWindowID: top.windowID, targetWindowBounds: top.bounds, occludedBy: nil, refWarning: nil)
         }
         if !allowedApps.isEmpty {
             throw HelperError(message: "screen point (\(round1(x)), \(round1(y))) does not hit any permitted application window")
@@ -2708,7 +4036,6 @@ final class CUAHelper {
                 let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
                 let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
                 down?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
-                up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                 if background, let pid, pid > 0 {
                     down?.postToPid(pid)
                     up?.postToPid(pid)
@@ -2836,6 +4163,8 @@ final class CUAHelper {
         (intParam(params["window_id"]) ?? 0) > 0
             || (intParam(params["pid"]) ?? 0) > 0
             || !(((params["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || !(((params["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || !(((params["title_contains"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     private struct ActContext {
@@ -2846,9 +4175,131 @@ final class CUAHelper {
         let background: Bool
         let shouldActivate: Bool
         let explicitActivate: Bool?
+        let onOccluded: OcclusionPolicy
         let restoreCursor: Bool
         let fallbackClick: Bool
-        let activateIfNeeded: (pid_t, AXUIElement?, Bool) -> Void
+        let activateIfNeeded: (pid_t, AXUIElement?, WindowDTO?, CGPoint?, Bool) throws -> ActivationResult?
+    }
+
+    private func prepareForegroundHIDDelivery(
+        at pt: CGPoint,
+        targetPID: pid_t?,
+        targetWindowID: Int,
+        targetWindowBounds: CGRect?,
+        explicitPID: pid_t?,
+        forceActivate: Bool,
+        ctx: ActContext,
+        detail: inout [String: Any]
+    ) throws {
+        let winDTO: WindowDTO? = targetWindowID > 0 ? queryWindowByID(targetWindowID) : nil
+        let effPID: pid_t? = targetPID ?? winDTO?.pid
+        let effBounds: CGRect? = targetWindowBounds ?? winDTO.map { CGRect(x: $0.bounds.x, y: $0.bounds.y, width: $0.bounds.width, height: $0.bounds.height) }
+
+        guard targetWindowID > 0 || (effPID ?? 0) > 0 else {
+            return
+        }
+
+        let targetDesc: String = {
+            if let w = winDTO { return "window_id \(w.window_id) (\(w.app))" }
+            if targetWindowID > 0 { return "window_id \(targetWindowID)" }
+            if let p = effPID { return "pid \(p)" }
+            return "target window"
+        }()
+
+        let preOcc = try checkOcclusion(
+            at: pt,
+            targetPID: effPID,
+            targetWindowID: targetWindowID,
+            targetWindowBounds: effBounds,
+            explicitPID: explicitPID,
+            background: false,
+            allowedApps: ctx.allowedApps,
+            enforceOccluderAllowlist: false
+        )
+
+        switch ctx.onOccluded {
+        case .error:
+            if let occ = preOcc {
+                throw HelperError(message: "target \(targetDesc) at (\(round1(Double(pt.x))), \(round1(Double(pt.y)))) is occluded by \(occ.appName) (window_id \(occ.windowID), pid \(occ.pid)); aborting foreground \(ctx.action) because on_occluded='error'")
+            }
+            if let pid = effPID {
+                let axWin = winDTO.flatMap { findAXWindow(for: $0) }
+                _ = try ctx.activateIfNeeded(pid, axWin, winDTO, pt, forceActivate)
+            }
+            if let postOcc = try checkOcclusion(
+                at: pt,
+                targetPID: effPID,
+                targetWindowID: targetWindowID,
+                targetWindowBounds: effBounds,
+                explicitPID: explicitPID,
+                background: false,
+                allowedApps: ctx.allowedApps,
+                enforceOccluderAllowlist: false
+            ) {
+                throw HelperError(message: "target \(targetDesc) at (\(round1(Double(pt.x))), \(round1(Double(pt.y)))) became occluded by \(postOcc.appName) (window_id \(postOcc.windowID), pid \(postOcc.pid)); aborting foreground \(ctx.action) because on_occluded='error'")
+            }
+
+        case .raise:
+            let axWin = winDTO.flatMap { findAXWindow(for: $0) }
+            var raisedForOcc = false
+            if preOcc != nil {
+                if let pid = effPID {
+                    _ = try ctx.activateIfNeeded(pid, axWin, winDTO, pt, true)
+                    raisedForOcc = true
+                }
+            } else if let pid = effPID {
+                _ = try ctx.activateIfNeeded(pid, axWin, winDTO, pt, forceActivate)
+            }
+            var postOcc = try checkOcclusion(
+                at: pt,
+                targetPID: effPID,
+                targetWindowID: targetWindowID,
+                targetWindowBounds: effBounds,
+                explicitPID: explicitPID,
+                background: false,
+                allowedApps: ctx.allowedApps,
+                enforceOccluderAllowlist: false
+            )
+            if postOcc != nil && !raisedForOcc, let pid = effPID {
+                _ = try ctx.activateIfNeeded(pid, axWin, winDTO, pt, true)
+                raisedForOcc = true
+                postOcc = try checkOcclusion(
+                    at: pt,
+                    targetPID: effPID,
+                    targetWindowID: targetWindowID,
+                    targetWindowBounds: effBounds,
+                    explicitPID: explicitPID,
+                    background: false,
+                    allowedApps: ctx.allowedApps,
+                    enforceOccluderAllowlist: false
+                )
+            }
+            if let occ = postOcc {
+                throw HelperError(message: "target \(targetDesc) at (\(round1(Double(pt.x))), \(round1(Double(pt.y)))) is still occluded by \(occ.appName) (window_id \(occ.windowID), pid \(occ.pid)) after raising; aborting foreground \(ctx.action) to avoid misdirected HID input (pass on_occluded='warn' for legacy best-effort delivery)")
+            }
+            if raisedForOcc {
+                detail["raised_for_occlusion"] = true
+            }
+
+        case .warn:
+            if let pid = effPID {
+                let axWin = winDTO.flatMap { findAXWindow(for: $0) }
+                _ = try ctx.activateIfNeeded(pid, axWin, winDTO, pt, forceActivate)
+            }
+            if let postOcc = try checkOcclusion(
+                at: pt,
+                targetPID: effPID,
+                targetWindowID: targetWindowID,
+                targetWindowBounds: effBounds,
+                explicitPID: explicitPID,
+                background: false,
+                allowedApps: ctx.allowedApps,
+                enforceOccluderAllowlist: true
+            ) {
+                detail["occluded"] = true
+                detail["occluded_by"] = postOcc.toDict()
+            }
+        }
     }
 
     private func actWindow(_ ctx: ActContext, detail: inout [String: Any], resolvedWindow: inout WindowDTO?) throws {
@@ -2856,21 +4307,64 @@ final class CUAHelper {
         resolvedWindow = win
         switch ctx.action {
         case "activate", "raise":
-            let axWin = findAXWindow(for: win)
-            activateApp(pid: win.pid, axWin: axWin)
+            let lookup = findAXWindowWithDiag(for: win)
+            let axWin: AXUIElement?
+            if let found = lookup.element {
+                axWin = found
+            } else if ctx.action == "raise" || !lookup.availableWindowIDs.isEmpty {
+                // Fail loudly with actionable diagnostics instead of activating/raising the wrong window.
+                _ = try requireAXWindow(for: win, action: ctx.action)
+                axWin = nil
+            } else {
+                axWin = nil
+            }
+            let actRes = try activateApp(
+                pid: win.pid,
+                axWin: axWin,
+                targetWindow: win,
+                verifyPoint: nil,
+                allowedApps: ctx.allowedApps
+            )
             detail["background"] = false
             detail["foreground_required"] = true
             detail["window_id"] = win.window_id
             detail["app"] = win.app
             detail["method"] = "activate"
+            detail["ax_frontmost_set"] = actRes.axFrontmostSet
+            detail["ax_main_set"] = actRes.axMainSet
+            if let raiseStatus = actRes.axRaiseStatus {
+                detail["ax_raise_ok"] = actRes.axRaiseSucceeded
+                if raiseStatus != .success {
+                    detail["ax_raise_error"] = Int(raiseStatus.rawValue)
+                }
+            }
+            if actRes.usedForceActivate {
+                detail["force_activated"] = true
+            }
+            if let occ = actRes.occludedAfter {
+                if ctx.onOccluded == .warn {
+                    detail["occluded"] = true
+                    detail["occluded_by"] = occ.toDict()
+                    detail["verified_unoccluded"] = false
+                } else {
+                    let raiseNote: String
+                    if let status = actRes.axRaiseStatus, status != .success {
+                        raiseNote = " (AXRaise error code \(status.rawValue))"
+                    } else {
+                        raiseNote = ""
+                    }
+                    throw HelperError(message: "failed to bring window_id \(win.window_id) (\(win.app)) to front\(raiseNote): still occluded by \(occ.appName) (window_id \(occ.windowID), pid \(occ.pid))")
+                }
+            } else {
+                detail["occluded"] = false
+                detail["verified_unoccluded"] = true
+            }
 
         case "move_window":
             guard let x = doubleParam(ctx.params["x"]), let y = doubleParam(ctx.params["y"]) else {
                 throw HelperError(message: "move_window requires numeric 'x' and 'y'")
             }
-            guard let axWin = findAXWindow(for: win) else {
-                throw HelperError(message: "could not access window \(win.window_id) for move_window; call ui_list_windows to refresh")
-            }
+            let axWin = try requireAXWindow(for: win, action: "move_window")
             var pt = CGPoint(x: x, y: y)
             guard let val = AXValueCreate(.cgPoint, &pt) else {
                 throw HelperError(message: "failed to encode AXPoint")
@@ -2894,9 +4388,7 @@ final class CUAHelper {
             if (optX != nil) != (optY != nil) {
                 throw HelperError(message: "resize_window requires both 'x' and 'y' when repositioning the window origin")
             }
-            guard let axWin = findAXWindow(for: win) else {
-                throw HelperError(message: "could not access window \(win.window_id) for resize_window; call ui_list_windows to refresh")
-            }
+            let axWin = try requireAXWindow(for: win, action: "resize_window")
             var sz = CGSize(width: w, height: h)
             guard let szVal = AXValueCreate(.cgSize, &sz) else {
                 throw HelperError(message: "failed to encode AXSize")
@@ -2937,9 +4429,7 @@ final class CUAHelper {
             }
 
         case "minimize_window", "unminimize_window":
-            guard let axWin = findAXWindow(for: win) else {
-                throw HelperError(message: "could not access window \(win.window_id) for \(ctx.action); call ui_list_windows to refresh")
-            }
+            let axWin = try requireAXWindow(for: win, action: ctx.action)
             let minimize = (ctx.action == "minimize_window")
             let err = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, minimize ? kCFBooleanTrue : kCFBooleanFalse)
             if err != .success {
@@ -2954,9 +4444,7 @@ final class CUAHelper {
             detail["minimized"] = minimize
 
         case "close_window":
-            guard let axWin = findAXWindow(for: win) else {
-                throw HelperError(message: "could not access window \(win.window_id) for close_window; call ui_list_windows to refresh")
-            }
+            let axWin = try requireAXWindow(for: win, action: "close_window")
             var btnRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &btnRef) == .success,
                   let btnEl = asAXElement(btnRef)
@@ -3063,6 +4551,7 @@ final class CUAHelper {
             let targetPID = res.targetPID
             let targetWID = explicitWID > 0 ? explicitWID : res.targetWindowID
             if let refWarn = res.refWarning { detail["ref_warning"] = refWarn }
+            if let coordWarn = res.coordWarning { detail["coord_warning"] = coordWarn }
             if targetWID > 0 { actedWindowID = targetWID }
             let flags = parseModifiers(ctx.params["modifiers"])
             if ctx.action == "move" {
@@ -3076,7 +4565,16 @@ final class CUAHelper {
             if ctx.background {
                 let bgOcc: TopWindowHit?
                 if explicitWID > 0 && res.targetWindowID != explicitWID {
-                    bgOcc = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: explicitWID, background: true, allowedApps: ctx.allowedApps)
+                    bgOcc = try checkOcclusion(
+                        at: pt,
+                        targetPID: targetPID,
+                        targetWindowID: explicitWID,
+                        targetWindowBounds: res.targetWindowBounds,
+                        explicitPID: explicitPID,
+                        background: true,
+                        allowedApps: ctx.allowedApps,
+                        enforceOccluderAllowlist: false
+                    )
                 } else {
                     bgOcc = res.occludedBy
                 }
@@ -3137,16 +4635,16 @@ final class CUAHelper {
                 throw HelperError(message: "\(reason)\(occNote); \(guidance)")
             }
 
-            if let pid = targetPID {
-                let axWin: AXUIElement? = targetWID > 0 ? queryWindowByID(targetWID).flatMap { findAXWindow(for: $0) } : nil
-                ctx.activateIfNeeded(pid, axWin, false)
-            }
-            // Fresh occlusion hit-test right before posting the foreground pointer event.
-            let postOcc = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps)
-            if let occ = postOcc {
-                detail["occluded"] = true
-                detail["occluded_by"] = occ.toDict()
-            }
+            try prepareForegroundHIDDelivery(
+                at: pt,
+                targetPID: targetPID,
+                targetWindowID: targetWID,
+                targetWindowBounds: res.targetWindowBounds,
+                explicitPID: explicitPID,
+                forceActivate: false,
+                ctx: ctx,
+                detail: &detail
+            )
             let button: CGMouseButton = (ctx.action == "right_click") ? .right : .left
             let count: Int64 = (ctx.action == "double_click") ? 2 : 1
             let holdMs = intParam(ctx.params["hold_ms"]) ?? 30
@@ -3176,14 +4674,16 @@ final class CUAHelper {
             let targetPID = res1.targetPID
             let targetWID = explicitWID > 0 ? explicitWID : res1.targetWindowID
             if targetWID > 0 { actedWindowID = targetWID }
-            if let pid = targetPID {
-                let axWin: AXUIElement? = targetWID > 0 ? queryWindowByID(targetWID).flatMap { findAXWindow(for: $0) } : nil
-                ctx.activateIfNeeded(pid, axWin, ctx.explicitActivate ?? true)
-            }
-            if let occ = try checkOcclusion(at: startPt, targetPID: targetPID, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps) {
-                detail["occluded"] = true
-                detail["occluded_by"] = occ.toDict()
-            }
+            try prepareForegroundHIDDelivery(
+                at: startPt,
+                targetPID: targetPID,
+                targetWindowID: targetWID,
+                targetWindowBounds: res1.targetWindowBounds,
+                explicitPID: explicitPID,
+                forceActivate: ctx.explicitActivate ?? true,
+                ctx: ctx,
+                detail: &detail
+            )
             let durationMs = min(max(intParam(ctx.params["duration_ms"]) ?? 250, 50), 3000)
             let prevLoc = CGEvent(source: nil)?.location
             CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: startPt, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -3212,28 +4712,95 @@ final class CUAHelper {
             let targetWID = explicitWID > 0 ? explicitWID : res.targetWindowID
             if let refWarn = res.refWarning { detail["ref_warning"] = refWarn }
             if targetWID > 0 { actedWindowID = targetWID }
-            let dx = Int32(intParam(ctx.params["dx"]) ?? 0)
-            let dy = Int32(intParam(ctx.params["dy"]) ?? -5)
-
-            var scrollPID = targetPID
-            if let ep = explicitPID, ep > 0 {
-                if let running = NSRunningApplication(processIdentifier: ep) {
-                    let aName = running.localizedName ?? ""
-                    let bName = running.bundleURL?.deletingPathExtension().lastPathComponent ?? aName
-                    let bID = running.bundleIdentifier ?? ""
-                    try ensureAppPermitted(appName: aName, bundleName: bName, bundleID: bID, allowedApps: ctx.allowedApps)
-                }
-                scrollPID = ep
+            let dx = intParam(ctx.params["dx"]) ?? 0
+            let dy = intParam(ctx.params["dy"]) ?? -5
+            let steps = min(max(intParam(ctx.params["steps"]) ?? 1, 1), 30)
+            let unitStr = ((ctx.params["unit"] as? String) ?? "line").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard unitStr == "line" || unitStr == "pixel" else {
+                throw HelperError(message: "invalid scroll unit '\(unitStr)'; expected 'line' or 'pixel'")
             }
+            let cgUnit: CGScrollEventUnit = (unitStr == "pixel") ? .pixel : .line
+            let fallbackForeground = (ctx.params["fallback_foreground"] as? Bool) ?? false
+            if ctx.backgroundOnly && fallbackForeground {
+                throw HelperError(message: "fallback_foreground=true requires foreground input, which is blocked in background_only mode")
+            }
+            let verifyChange = (ctx.params["verify_change"] as? Bool) ?? fallbackForeground
+            let chunks = splitScrollDeltas(dx: dx, dy: dy, steps: steps)
+
+            if let ep = explicitPID, ep > 0 {
+                try ensureExplicitPIDPermitted(ep, parentPID: targetPID, allowedApps: ctx.allowedApps)
+            }
+
+            let candPIDs = try collectAXCandidatePIDs(
+                primaryPID: targetPID,
+                explicitPID: explicitPID,
+                windowBounds: res.targetWindowBounds,
+                at: pt,
+                allowedApps: ctx.allowedApps
+            )
+            // Prefer explicit PID, then discovered child renderer PID (e.g. WeChatAppEx), then parent PID.
+            let scrollPID: pid_t? = explicitPID
+                ?? candPIDs.first(where: { $0 != targetPID })
+                ?? targetPID
 
             if ctx.backgroundOnly && (scrollPID ?? 0) <= 0 {
                 throw HelperError(message: "background_only scroll requires a target window, app, or ref")
             }
+
+            let targetWinDTO: WindowDTO? = (verifyChange && targetWID > 0) ? queryWindowByID(targetWID) : nil
+            let beforeFP: [UInt8]? = (verifyChange && targetWID > 0) ? captureWindowLumaFingerprint(windowID: targetWID, winDTO: targetWinDTO) : nil
+
+            func postScrollChunks(pid: pid_t?, background: Bool) {
+                for (idx, chunk) in chunks.enumerated() {
+                    if let ev = CGEvent(scrollWheelEvent2Source: nil, units: cgUnit, wheelCount: 2, wheel1: chunk.dy, wheel2: chunk.dx, wheel3: 0) {
+                        ev.location = pt
+                        if background, let pid, pid > 0 {
+                            ev.postToPid(pid)
+                        } else {
+                            ev.post(tap: .cghidEventTap)
+                        }
+                    }
+                    if idx < chunks.count - 1 {
+                        usleep(16_000)
+                    }
+                }
+            }
+
+            func performForegroundScroll() throws {
+                if isScreenLocked() {
+                    throw HelperError(message: "macOS screen is locked (screen_locked=true); foreground scroll cannot deliver HID input while locked")
+                }
+                let prevLoc = CGEvent(source: nil)?.location
+                try prepareForegroundHIDDelivery(
+                    at: pt,
+                    targetPID: targetPID,
+                    targetWindowID: targetWID,
+                    targetWindowBounds: res.targetWindowBounds,
+                    explicitPID: explicitPID,
+                    forceActivate: false,
+                    ctx: ctx,
+                    detail: &detail
+                )
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                usleep(25_000)
+                postScrollChunks(pid: nil, background: false)
+                restoreCursorIfNeeded(prevLoc, enabled: ctx.restoreCursor)
+            }
+
             let useBG = ctx.background && (scrollPID ?? 0) > 0
             if useBG, let pid = scrollPID {
                 let bgOcc: TopWindowHit?
                 if explicitWID > 0 && res.targetWindowID != explicitWID {
-                    bgOcc = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: explicitWID, background: true, allowedApps: ctx.allowedApps)
+                    bgOcc = try checkOcclusion(
+                        at: pt,
+                        targetPID: targetPID,
+                        targetWindowID: explicitWID,
+                        targetWindowBounds: res.targetWindowBounds,
+                        explicitPID: explicitPID,
+                        background: true,
+                        allowedApps: ctx.allowedApps,
+                        enforceOccluderAllowlist: false
+                    )
                 } else {
                     bgOcc = res.occludedBy
                 }
@@ -3241,37 +4808,78 @@ final class CUAHelper {
                     detail["occluded"] = true
                     detail["occluded_by"] = occ.toDict()
                 }
-                if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-                    ev.location = pt
-                    ev.postToPid(pid)
+                if let axScroll = tryBackgroundAXScrollAcrossPIDs(pids: candPIDs, pt: pt, dx: dx, dy: dy, unit: unitStr) {
+                    detail["background"] = true
+                    detail["method"] = axScroll.method
+                    detail["scroll_pid"] = Int(axScroll.pid)
+                } else {
+                    postScrollChunks(pid: pid, background: true)
+                    detail["background"] = true
+                    detail["method"] = "cg_pid_scroll"
+                    detail["scroll_pid"] = Int(pid)
+                    if !verifyChange {
+                        detail["delivery_note"] = "cg_pid_scroll delivery varies by app on macOS; pass verify_change=true, fallback_foreground=true, or background=false to guarantee scrolling"
+                    }
                 }
-                detail["background"] = true
-                detail["method"] = "cg_pid_scroll"
-                detail["scroll_pid"] = Int(pid)
-                detail["delivery_note"] = "cg_pid_scroll delivery varies by app on macOS; verify with screenshot_after or retry with background=false if content did not scroll"
+
+                if verifyChange {
+                    if let beforeFP {
+                        usleep(90_000)
+                        if let afterFP = captureWindowLumaFingerprint(windowID: targetWID, winDTO: targetWinDTO) {
+                            let diff = compareLumaFingerprints(beforeFP, afterFP)
+                            detail["verified_change"] = true
+                            detail["scrolled"] = diff.changed
+                            detail["change_mad"] = diff.mad
+                            detail["change_ratio"] = diff.changedRatio
+                            if !diff.changed && fallbackForeground && !ctx.backgroundOnly {
+                                try performForegroundScroll()
+                                usleep(90_000)
+                                detail["fallback_used"] = true
+                                detail["background"] = false
+                                detail["foreground_required"] = true
+                                detail["method"] = "cg_hid_scroll_fallback"
+                                if let afterFG = captureWindowLumaFingerprint(windowID: targetWID, winDTO: targetWinDTO) {
+                                    let fgDiff = compareLumaFingerprints(beforeFP, afterFG)
+                                    detail["scrolled"] = fgDiff.changed
+                                    detail["change_mad"] = fgDiff.mad
+                                    detail["change_ratio"] = fgDiff.changedRatio
+                                }
+                            } else if !diff.changed {
+                                detail["delivery_note"] = "background scroll produced no visible window change; retry with background=false or fallback_foreground=true"
+                            }
+                        } else {
+                            detail["verify_skipped"] = "post-scroll window capture returned blank or unavailable"
+                        }
+                    } else {
+                        detail["verify_skipped"] = "pre-scroll window capture unavailable (screen recording permission or blank frame)"
+                    }
+                }
             } else {
-                let prevLoc = CGEvent(source: nil)?.location
-                if let pid = targetPID {
-                    let axWin: AXUIElement? = targetWID > 0 ? queryWindowByID(targetWID).flatMap { findAXWindow(for: $0) } : nil
-                    ctx.activateIfNeeded(pid, axWin, false)
-                }
-                if let occ = try checkOcclusion(at: pt, targetPID: targetPID, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps) {
-                    detail["occluded"] = true
-                    detail["occluded_by"] = occ.toDict()
-                }
-                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-                usleep(25_000)
-                if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-                    ev.location = pt
-                    ev.post(tap: .cghidEventTap)
-                }
-                restoreCursorIfNeeded(prevLoc, enabled: ctx.restoreCursor)
+                try performForegroundScroll()
                 detail["background"] = false
                 detail["foreground_required"] = true
                 detail["method"] = "cg_hid_scroll"
+                if verifyChange {
+                    if let beforeFP {
+                        usleep(90_000)
+                        if let afterFP = captureWindowLumaFingerprint(windowID: targetWID, winDTO: targetWinDTO) {
+                            let diff = compareLumaFingerprints(beforeFP, afterFP)
+                            detail["verified_change"] = true
+                            detail["scrolled"] = diff.changed
+                            detail["change_mad"] = diff.mad
+                            detail["change_ratio"] = diff.changedRatio
+                        } else {
+                            detail["verify_skipped"] = "post-scroll window capture returned blank or unavailable"
+                        }
+                    } else {
+                        detail["verify_skipped"] = "pre-scroll window capture unavailable (screen recording permission or blank frame)"
+                    }
+                }
             }
-            detail["dx"] = Int(dx)
-            detail["dy"] = Int(dy)
+            detail["dx"] = dx
+            detail["dy"] = dy
+            detail["steps"] = steps
+            detail["unit"] = unitStr
             detail["screen_point"] = ["x": round1(Double(pt.x)), "y": round1(Double(pt.y))]
 
         default:
@@ -3369,17 +4977,28 @@ final class CUAHelper {
                     return
                 }
             }
-            ctx.activateIfNeeded(entry.pid, nil, false)
-            let focusErr = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             if !ctx.background, let frame = axFrame(entry.element) {
                 let pt = CGPoint(x: frame.midX, y: frame.midY)
-                if let occ = try checkOcclusion(at: pt, targetPID: entry.pid, targetWindowID: entry.windowID, background: false, allowedApps: ctx.allowedApps) {
-                    detail["occluded"] = true
-                    detail["occluded_by"] = occ.toDict()
-                }
+                try prepareForegroundHIDDelivery(
+                    at: pt,
+                    targetPID: entry.pid,
+                    targetWindowID: entry.windowID,
+                    targetWindowBounds: entry.windowBounds.width > 0 ? entry.windowBounds : nil,
+                    explicitPID: nil,
+                    forceActivate: false,
+                    ctx: ctx,
+                    detail: &detail
+                )
+                _ = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: entry.pid, background: false, restoreCursor: ctx.restoreCursor)
-            } else if ctx.background && focusErr != .success {
-                _ = performPrimaryAXAction(entry.element)
+            } else {
+                let winDTO: WindowDTO? = entry.windowID > 0 ? queryWindowByID(entry.windowID) : nil
+                let axWin: AXUIElement? = winDTO.flatMap { findAXWindow(for: $0) }
+                _ = try ctx.activateIfNeeded(entry.pid, axWin, winDTO, nil, false)
+                let focusErr = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if ctx.background && focusErr != .success {
+                    _ = performPrimaryAXAction(entry.element)
+                }
             }
         } else if ctx.params["x"] != nil && ctx.params["y"] != nil {
             let explicitWID = intParam(ctx.params["window_id"]) ?? 0
@@ -3418,27 +5037,29 @@ final class CUAHelper {
                     throw HelperError(message: "background type at (\(round1(Double(pt.x))), \(round1(Double(pt.y)))) could not focus an Accessibility element (macOS drops background CGEvent.postToPid clicks)\(occNote); \(guidance)")
                 }
             } else {
-                if let pid {
-                    let axWin: AXUIElement? = targetWID > 0 ? queryWindowByID(targetWID).flatMap { findAXWindow(for: $0) } : nil
-                    ctx.activateIfNeeded(pid, axWin, false)
-                }
-                if let occ = try checkOcclusion(at: pt, targetPID: pid, targetWindowID: targetWID, background: false, allowedApps: ctx.allowedApps) {
-                    detail["occluded"] = true
-                    detail["occluded_by"] = occ.toDict()
-                }
+                try prepareForegroundHIDDelivery(
+                    at: pt,
+                    targetPID: pid,
+                    targetWindowID: targetWID,
+                    targetWindowBounds: res.targetWindowBounds,
+                    explicitPID: explicitPID,
+                    forceActivate: false,
+                    ctx: ctx,
+                    detail: &detail
+                )
                 postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: pid, background: false, restoreCursor: ctx.restoreCursor)
             }
         } else if hasExplicitWindowSelector(ctx.params) {
             let win = try resolveTargetWindow(params: ctx.params, allowedApps: ctx.allowedApps)
             targetPID = win.pid
             actedWindowID = win.window_id
-            ctx.activateIfNeeded(win.pid, nil, false)
+            _ = try ctx.activateIfNeeded(win.pid, findAXWindow(for: win), win, nil, false)
         } else if ctx.backgroundOnly {
             throw HelperError(message: "background_only type requires ref, window_id, app, or pid so text is never sent to the user's active window")
         } else if let win = try? resolveTargetWindow(params: ctx.params, allowedApps: ctx.allowedApps) {
             targetPID = win.pid
             actedWindowID = win.window_id
-            ctx.activateIfNeeded(win.pid, nil, false)
+            _ = try ctx.activateIfNeeded(win.pid, findAXWindow(for: win), win, nil, false)
         }
 
         if targetPID == nil {
@@ -3467,9 +5088,11 @@ final class CUAHelper {
         if usePaste {
             pasteTextPreservingClipboard(text, pid: targetPID, background: useBG)
             detail["method"] = "paste"
+            detail["clipboard_used"] = true
         } else {
             postUnicodeText(text, pid: targetPID, background: useBG)
             detail["method"] = "unicode_keystrokes"
+            detail["clipboard_used"] = false
         }
         detail["background"] = useBG
         if !useBG { detail["foreground_required"] = true }
@@ -3480,15 +5103,24 @@ final class CUAHelper {
     }
 
     private func actKeyboard(_ ctx: ActContext, detail: inout [String: Any], actedWindowID: inout Int) throws {
-        let keys = (ctx.params["keys"] as? [String]) ?? []
-        guard !keys.isEmpty else { throw HelperError(message: "hotkey requires non-empty 'keys' array") }
+        var keys = (ctx.params["keys"] as? [String]) ?? []
+        if keys.isEmpty, let singleKey = (ctx.params["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !singleKey.isEmpty {
+            if singleKey.contains("+") && singleKey != "+" {
+                keys = singleKey.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            } else {
+                keys = [singleKey]
+            }
+        }
+        guard !keys.isEmpty else { throw HelperError(message: "\(ctx.action) requires non-empty 'key' or 'keys'") }
         var targetPID: pid_t?
+        var targetWinDTO: WindowDTO?
         if hasExplicitWindowSelector(ctx.params) {
             let win = try resolveTargetWindow(params: ctx.params, allowedApps: ctx.allowedApps)
             targetPID = win.pid
+            targetWinDTO = win
             actedWindowID = win.window_id
         } else if ctx.backgroundOnly {
-            throw HelperError(message: "background_only hotkey requires window_id, app, or pid so keystrokes are never sent to the user's active window")
+            throw HelperError(message: "background_only \(ctx.action) requires window_id, app, title, or pid so keystrokes are never sent to the user's active window")
         } else {
             try ensureFrontmostPermitted(allowedApps: ctx.allowedApps)
         }
@@ -3507,9 +5139,12 @@ final class CUAHelper {
             }
         }
         guard let code = keyCode else {
-            throw HelperError(message: "hotkey requires a non-modifier key")
+            throw HelperError(message: "\(ctx.action) requires a non-modifier key")
         }
         detail["keys"] = keys
+        if ctx.action == "key" {
+            detail["key"] = primaryKeyName
+        }
         if ctx.background, let pid = targetPID, pid > 0,
            let menuTitle = tryTriggerMenuShortcut(pid: pid, key: primaryKeyName, keyCode: code, flags: flags)
         {
@@ -3519,7 +5154,8 @@ final class CUAHelper {
             return
         }
         if let pid = targetPID {
-            ctx.activateIfNeeded(pid, nil, false)
+            let axWin = targetWinDTO.flatMap { findAXWindow(for: $0) }
+            _ = try ctx.activateIfNeeded(pid, axWin, targetWinDTO, nil, false)
         }
         let useBG = ctx.background && (targetPID ?? 0) > 0
         postKey(code: code, flags: flags, pid: targetPID, background: useBG)
@@ -3528,14 +5164,132 @@ final class CUAHelper {
         detail["method"] = useBG ? "cg_pid_key" : "cg_hid_key"
     }
 
+    private func computeLumaFrameDiff(_ a: [UInt8], _ b: [UInt8], threshold: Double) -> (meanDiff: Double, hotRatio: Double, exceeded: Bool) {
+        let n = min(a.count, b.count)
+        guard n > 0 else { return (1.0, 1.0, true) }
+        let cellGate = max(4, Int((threshold * 255.0 * 2.2).rounded()))
+        var sum = 0.0
+        var hot = 0
+        for i in 0..<n {
+            let d = abs(Int(a[i]) - Int(b[i]))
+            sum += Double(d) / 255.0
+            if d >= cellGate {
+                hot += 1
+            }
+        }
+        let mean = sum / Double(n)
+        let hotRatio = Double(hot) / Double(n)
+        let exceeded = mean >= threshold || hotRatio >= max(0.015, threshold * 2.5)
+        return (round4(mean), round4(hotRatio), exceeded)
+    }
+
     private func actWait(_ ctx: ActContext, detail: inout [String: Any], resolvedWindow: inout WindowDTO?) throws {
         var pollWin: WindowDTO?
         if hasExplicitWindowSelector(ctx.params) {
             pollWin = try resolveTargetWindow(params: ctx.params, allowedApps: ctx.allowedApps)
             resolvedWindow = pollWin
         }
+        let waitFor = ((ctx.params["wait_for"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let query = ((ctx.params["wait_for_query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty {
+        if !waitFor.isEmpty && !query.isEmpty {
+            throw HelperError(message: "wait_for and wait_for_query are mutually exclusive; pass only one")
+        }
+        if !waitFor.isEmpty {
+            guard waitFor == "stable" || waitFor == "change" || waitFor == "settle" else {
+                throw HelperError(message: "invalid wait_for '\(waitFor)'; expected 'stable', 'change', or 'settle'")
+            }
+            if !CGPreflightScreenCaptureAccess() {
+                throw HelperError(message: "macOS Screen Recording permission is required for visual wait_for='\(waitFor)'")
+            }
+            let win = try pollWin ?? resolveTargetWindow(params: ctx.params, allowedApps: ctx.allowedApps)
+            resolvedWindow = win
+            let threshold = min(max(doubleParam(ctx.params["threshold"]) ?? 0.012, 0.0005), 0.5)
+            let timeoutMs = min(max(intParam(ctx.params["timeout_ms"]) ?? 5000, 200), 15000)
+            let pollMs = min(max(intParam(ctx.params["poll_ms"]) ?? 180, 50), 1000)
+            let stableMs = min(max(intParam(ctx.params["stable_ms"]) ?? 500, 100), 5000)
+            let started = Date()
+            let deadline = started.addingTimeInterval(Double(timeoutMs) / 1000.0)
+            guard let baseFP = captureWindowLumaFingerprint(windowID: win.window_id, winDTO: win) else {
+                throw HelperError(message: "visual wait initial window capture failed for window_id \(win.window_id)")
+            }
+            var prevFP = baseFP
+            var prevAt = Date()
+            var stableSince: Date?
+            var sawChange = (waitFor != "settle")
+            var frames = 1
+            var consecutiveErrors = 0
+            var lastDiff = 0.0
+            var lastHot = 0.0
+            while Date() < deadline {
+                let elapsedSincePrevMs = Int(Date().timeIntervalSince(prevAt) * 1000.0)
+                let sleepMs = max(0, pollMs - elapsedSincePrevMs)
+                if sleepMs > 0 {
+                    usleep(UInt32(sleepMs * 1000))
+                }
+                if Date() >= deadline { break }
+                let cycleStart = Date()
+                let freshWin = queryWindowByID(win.window_id) ?? win
+                guard let curFP = captureWindowLumaFingerprint(windowID: win.window_id, winDTO: freshWin) else {
+                    consecutiveErrors += 1
+                    if consecutiveErrors >= 3 {
+                        throw HelperError(message: "visual wait_for='\(waitFor)' aborted after 3 consecutive window capture failures")
+                    }
+                    prevAt = cycleStart
+                    continue
+                }
+                consecutiveErrors = 0
+                let capturedAt = Date()
+                frames += 1
+                if waitFor == "change" {
+                    let m = computeLumaFrameDiff(baseFP, curFP, threshold: threshold)
+                    lastDiff = m.meanDiff
+                    lastHot = m.hotRatio
+                    if m.exceeded {
+                        detail["method"] = "wait_visual_change"
+                        detail["matched"] = true
+                        detail["changed"] = true
+                        detail["frames"] = frames
+                        detail["diff"] = lastDiff
+                        detail["hot_ratio"] = lastHot
+                        detail["waited_ms"] = Int(capturedAt.timeIntervalSince(started) * 1000.0)
+                        return
+                    }
+                } else {
+                    if !sawChange {
+                        let baseM = computeLumaFrameDiff(baseFP, curFP, threshold: threshold)
+                        if baseM.exceeded {
+                            sawChange = true
+                            stableSince = nil
+                        }
+                    }
+                    let stepM = computeLumaFrameDiff(prevFP, curFP, threshold: threshold)
+                    lastDiff = stepM.meanDiff
+                    lastHot = stepM.hotRatio
+                    if sawChange && !stepM.exceeded {
+                        if stableSince == nil {
+                            stableSince = prevAt
+                        }
+                        if let s = stableSince, Int(capturedAt.timeIntervalSince(s) * 1000.0) >= stableMs {
+                            detail["method"] = waitFor == "settle" ? "wait_visual_settle" : "wait_visual_stable"
+                            detail["matched"] = true
+                            detail["changed"] = (waitFor == "settle") ? true : computeLumaFrameDiff(baseFP, curFP, threshold: threshold).exceeded
+                            detail["settled"] = true
+                            detail["frames"] = frames
+                            detail["diff"] = lastDiff
+                            detail["hot_ratio"] = lastHot
+                            detail["stable_ms"] = Int(capturedAt.timeIntervalSince(s) * 1000.0)
+                            detail["waited_ms"] = Int(capturedAt.timeIntervalSince(started) * 1000.0)
+                            return
+                        }
+                    } else {
+                        stableSince = nil
+                    }
+                }
+                prevFP = curFP
+                prevAt = cycleStart
+            }
+            throw HelperError(message: "timed out waiting for window \(win.window_id) visual '\(waitFor)' after \(timeoutMs)ms (frames=\(frames), changed=\(sawChange), last_diff=\(lastDiff))")
+        } else if !query.isEmpty {
             let until = ((ctx.params["wait_until"] as? String) ?? "present").lowercased()
             let timeoutMs = min(max(intParam(ctx.params["timeout_ms"]) ?? 5000, 200), 15000)
             let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
@@ -3578,6 +5332,7 @@ final class CUAHelper {
         }
 
         let allowedApps = try parseAllowedAppsPolicy(params)
+        let onOccluded = try parseOcclusionPolicy(params)
         let backgroundOnly = (params["background_only"] as? Bool) ?? false
         let explicitActivate = params["activate"] as? Bool
         let explicitBackground = params["background"] as? Bool
@@ -3616,21 +5371,38 @@ final class CUAHelper {
             shouldActivate = !background
         }
 
+        // Fast-fail foreground ui_act when the macOS session screen is locked (D-P1-3).
+        let requiresForeground = !background || action == "activate" || action == "raise" || action == "drag" || action == "move"
+        if requiresForeground && action != "wait" && isScreenLocked() {
+            throw HelperError(message: "macOS screen is locked (screen_locked=true); foreground ui_act '\(action)' cannot deliver HID input while locked")
+        }
+
         let restoreFocusDefault = (action != "activate" && action != "raise" && action != "open_app")
         let restoreFocus = (params["restore_focus"] as? Bool) ?? restoreFocusDefault
         let previousFrontPID = currentFrontmostPID()
         var activatedTargetPID: pid_t?
         var didRestoreFocus = false
 
-        func activateIfNeeded(pid: pid_t, axWin: AXUIElement? = nil, force: Bool = false) {
-            guard !backgroundOnly, (force || shouldActivate) else { return }
+        func activateIfNeeded(
+            pid: pid_t,
+            axWin: AXUIElement? = nil,
+            targetWindow: WindowDTO? = nil,
+            verifyPoint: CGPoint? = nil,
+            force: Bool = false
+        ) throws -> ActivationResult? {
+            guard !backgroundOnly, (force || shouldActivate) else { return nil }
+            let actRes = try activateApp(
+                pid: pid,
+                axWin: axWin,
+                targetWindow: targetWindow,
+                verifyPoint: verifyPoint,
+                allowedApps: allowedApps,
+                skipIfAlreadyFrontAndUnoccluded: (verifyPoint != nil && !force)
+            )
             if previousFrontPID != pid {
-                activateApp(pid: pid, axWin: axWin)
                 activatedTargetPID = pid
-            } else if let axWin {
-                _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-                usleep(60_000)
             }
+            return actRes
         }
 
         @discardableResult
@@ -3649,6 +5421,7 @@ final class CUAHelper {
             background: background,
             shouldActivate: shouldActivate,
             explicitActivate: explicitActivate,
+            onOccluded: onOccluded,
             restoreCursor: restoreCursor,
             fallbackClick: fallbackClick,
             activateIfNeeded: activateIfNeeded
@@ -3707,12 +5480,16 @@ final class CUAHelper {
                         throw HelperError(message: "AXPress on \(ref) failed (code \(err.rawValue)) and macOS drops background CGEvent.postToPid fallback clicks; \(guidance)")
                     }
                 } else {
-                    let axWin: AXUIElement? = entry.windowID > 0 ? queryWindowByID(entry.windowID).flatMap { findAXWindow(for: $0) } : nil
-                    activateIfNeeded(pid: entry.pid, axWin: axWin, force: false)
-                    if let occ = try checkOcclusion(at: pt, targetPID: entry.pid, targetWindowID: entry.windowID, background: false, allowedApps: allowedApps) {
-                        detail["occluded"] = true
-                        detail["occluded_by"] = occ.toDict()
-                    }
+                    try prepareForegroundHIDDelivery(
+                        at: pt,
+                        targetPID: entry.pid,
+                        targetWindowID: entry.windowID,
+                        targetWindowBounds: entry.windowBounds.width > 0 ? entry.windowBounds : nil,
+                        explicitPID: nil,
+                        forceActivate: false,
+                        ctx: actCtx,
+                        detail: &detail
+                    )
                     postMouseClick(at: pt, button: .left, clickCount: 1, flags: [], pid: entry.pid, background: false, restoreCursor: restoreCursor)
                     detail["background"] = false
                     detail["foreground_required"] = true
@@ -3732,7 +5509,9 @@ final class CUAHelper {
             let (entry, refWarn) = try lookupRef(ref, allowedApps: allowedApps, expectedWindowID: expectedWID)
             if let refWarn { detail["ref_warning"] = refWarn }
             if entry.windowID > 0 { actedWindowID = entry.windowID }
-            activateIfNeeded(pid: entry.pid)
+            let focusWin: WindowDTO? = entry.windowID > 0 ? queryWindowByID(entry.windowID) : nil
+            let focusAXWin: AXUIElement? = focusWin.flatMap { findAXWindow(for: $0) }
+            _ = try activateIfNeeded(pid: entry.pid, axWin: focusAXWin, targetWindow: focusWin, verifyPoint: nil, force: false)
             _ = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             detail["method"] = "ax_focus"
             detail["ref"] = ref
@@ -3753,7 +5532,7 @@ final class CUAHelper {
         case "set_value", "type":
             try actText(actCtx, detail: &detail, actedWindowID: &actedWindowID)
 
-        case "hotkey":
+        case "hotkey", "key":
             try actKeyboard(actCtx, detail: &detail, actedWindowID: &actedWindowID)
 
         case "wait":
@@ -3761,14 +5540,18 @@ final class CUAHelper {
             if let w = resolvedWindow { actedWindowID = w.window_id }
 
         default:
-            let hint = action == "key" ? " (did you mean 'hotkey'?)" : ""
+            let hint = (action == "press_key" || action == "shortcut" || action == "keyevent") ? " (did you mean 'key' or 'hotkey'?)" : ""
             throw HelperError(message: "unsupported action '\(action)'\(hint); valid actions: \(CUAHelper.validActions.joined(separator: ", "))")
         }
 
         if action != "wait" {
-            let settleMs = min(max(intParam(params["wait_ms"]) ?? 120, 0), 5000)
+            let explicitWait = intParam(params["wait_ms"])
+            let settleMs = min(max(explicitWait ?? 120, 0), 10000)
             if settleMs > 0 {
                 usleep(UInt32(settleMs * 1000))
+            }
+            if explicitWait != nil && settleMs > 0 {
+                detail["settled_ms"] = settleMs
             }
         }
 
@@ -3966,6 +5749,234 @@ final class CUAHelper {
         try assertCheck(windowBoundsOverlap(CGRect(x: 100, y: 100, width: 414, height: 736), CGRect(x: 100, y: 100, width: 414, height: 736)), "overlap_same_bounds")
         try assertCheck(!windowBoundsOverlap(CGRect(x: 100, y: 100, width: 414, height: 736), CGRect(x: 600, y: 100, width: 414, height: 736)), "overlap_disjoint_bounds")
 
+        // 7. Batch 1 [D-P0-2]: _AXUIElementGetWindow symbol, exact findAXWindow matching,
+        //    on_occluded policy parsing, co-located child renderer detection, and z-order occlusion.
+        try assertCheck(axUIElementGetWindowSym != nil, "ax_get_window_symbol_loaded")
+        try assertCheck(try parseOcclusionPolicy([:]) == .raise, "on_occluded_default_raise")
+        try assertCheck(try parseOcclusionPolicy(["on_occluded": "error"]) == .error, "on_occluded_error")
+        try assertCheck(try parseOcclusionPolicy(["on_occluded": "WARN"]) == .warn, "on_occluded_warn")
+        var invalidOccThrew = false
+        do { _ = try parseOcclusionPolicy(["on_occluded": "ignore"]) } catch { invalidOccThrew = true }
+        try assertCheck(invalidOccThrew, "on_occluded_invalid_throws")
+
+        let axCandidates = [
+            AXWindowCandidateInfo(index: 0, windowID: 100, frame: CGRect(x: 100, y: 100, width: 414, height: 736), title: "WeChat"),
+            AXWindowCandidateInfo(index: 1, windowID: 200, frame: CGRect(x: 100, y: 100, width: 414, height: 736), title: "WeChat")
+        ]
+        try assertCheck(
+            selectMatchingAXWindowIndex(targetWindowID: 200, targetRect: CGRect(x: 100, y: 100, width: 414, height: 736), targetTitle: "WeChat", candidates: axCandidates) == 1,
+            "ax_window_exact_cgwindowid_match"
+        )
+        try assertCheck(
+            selectMatchingAXWindowIndex(targetWindowID: 999, targetRect: CGRect(x: 100, y: 100, width: 414, height: 736), targetTitle: "WeChat", candidates: axCandidates) == nil,
+            "ax_window_mismatch_no_first_fallback"
+        )
+        let unknownCandidates = [
+            AXWindowCandidateInfo(index: 0, windowID: nil, frame: CGRect(x: 0, y: 0, width: 800, height: 600), title: "Main"),
+            AXWindowCandidateInfo(index: 1, windowID: nil, frame: CGRect(x: 100, y: 100, width: 414, height: 736), title: "Mini")
+        ]
+        try assertCheck(
+            selectMatchingAXWindowIndex(targetWindowID: 555, targetRect: CGRect(x: 102, y: 101, width: 414, height: 736), targetTitle: "Mini", candidates: unknownCandidates) == 1,
+            "ax_window_unknown_id_tight_bounds_match"
+        )
+        try assertCheck(
+            selectMatchingAXWindowIndex(targetWindowID: 555, targetRect: CGRect(x: 900, y: 900, width: 300, height: 300), targetTitle: "Other", candidates: unknownCandidates) == nil,
+            "ax_window_unknown_id_unmatched_nil"
+        )
+
+        try assertCheck(
+            enclosingAppBundlePath("/Applications/WeChat.app/Contents/MacOS/WeChatAppEx.app/Contents/MacOS/WeChatAppEx") == "/applications/wechat.app",
+            "enclosing_app_nested_helper"
+        )
+        try assertCheck(
+            enclosingAppBundlePath("/Applications/WeChat.app/Contents/MacOS/WeChat") == "/applications/wechat.app",
+            "enclosing_app_host"
+        )
+        try assertCheck(
+            enclosingAppBundlePath("/Users/dev/my.app.dir/Other.app/Contents/MacOS/Other") == "/users/dev/my.app.dir/other.app",
+            "enclosing_app_ignores_dot_app_dir"
+        )
+
+        let wechatShell = CGRect(x: 100, y: 100, width: 414, height: 736)
+        let wechatChild = CGRect(x: 100, y: 144, width: 414, height: 692)
+        let maxChrome = CGRect(x: 0, y: 25, width: 1440, height: 875)
+        let wechatMain = CGRect(x: 50, y: 50, width: 1000, height: 700)
+        try assertCheck(isCoLocatedAttachedBounds(target: wechatShell, candidate: wechatChild), "colocated_inset_child")
+        try assertCheck(isCoLocatedAttachedBounds(target: wechatChild, candidate: wechatShell), "colocated_parent_shell")
+        try assertCheck(!isCoLocatedAttachedBounds(target: wechatShell, candidate: maxChrome), "not_colocated_maximized_chrome")
+        try assertCheck(!isCoLocatedAttachedBounds(target: wechatMain, candidate: wechatChild), "not_colocated_mini_over_main")
+
+        let mockRelated: (pid_t, pid_t) -> Bool = { a, b in
+            (a == 100 && b == 101) || (a == 101 && b == 100) || a == b
+        }
+        // WeChatAppEx (pid 101, wid 501) inside WeChat shell (pid 100, wid 500) is same logical target.
+        try assertCheck(
+            isSameLogicalWindowTarget(targetPID: 100, targetWindowID: 500, targetBounds: wechatShell, topWindowID: 501, topPID: 101, topBounds: wechatChild, isRelatedProcess: mockRelated),
+            "logical_target_wechat_child_renderer"
+        )
+        // Unrelated Chrome (pid 200, wid 600) even with identical bounds is NOT same target.
+        try assertCheck(
+            !isSameLogicalWindowTarget(targetPID: 100, targetWindowID: 500, targetBounds: wechatShell, topWindowID: 600, topPID: 200, topBounds: wechatShell, isRelatedProcess: mockRelated),
+            "logical_target_chrome_occludes"
+        )
+        // Sibling window of same PID (wid 499 vs wid 500) IS occlusion, not same target.
+        try assertCheck(
+            !isSameLogicalWindowTarget(targetPID: 100, targetWindowID: 500, targetBounds: wechatShell, topWindowID: 499, topPID: 100, topBounds: wechatShell, isRelatedProcess: mockRelated),
+            "logical_target_same_pid_sibling_occludes"
+        )
+
+        // Stack occlusion check: floating panel > WeChatAppEx > WeChat shell.
+        let stack = [
+            TopWindowHit(windowID: 700, pid: 300, appName: "FloatingPanel", bundleName: "FloatingPanel", bundleID: "com.example.float", bounds: CGRect(x: 150, y: 200, width: 300, height: 300), layer: 3),
+            TopWindowHit(windowID: 501, pid: 101, appName: "WeChatAppEx", bundleName: "WeChatAppEx", bundleID: "com.tencent.xinWeChat.WeChatAppEx", bounds: wechatChild, layer: 0),
+            TopWindowHit(windowID: 500, pid: 100, appName: "WeChat", bundleName: "WeChat", bundleID: "com.tencent.xinWeChat", bounds: wechatShell, layer: 0)
+        ]
+        // Center of WeChat shell is (307, 468), covered by FloatingPanel (wid 700).
+        let occByFloat = findOccludingWindowInStack(targetWindowID: 500, targetPID: 100, targetBounds: wechatShell, targetStackIndex: 2, at: CGPoint(x: 307, y: 468), visibleStack: stack, isRelatedProcess: mockRelated)
+        try assertCheck(occByFloat?.windowID == 700, "stack_occlusion_detects_floating")
+        // Lower point (307, 700) is below FloatingPanel; only WeChatAppEx is above WeChat shell -> NOT occluded!
+        let occOnlyChild = findOccludingWindowInStack(targetWindowID: 500, targetPID: 100, targetBounds: wechatShell, targetStackIndex: 2, at: CGPoint(x: 307, y: 700), visibleStack: stack, isRelatedProcess: mockRelated)
+        try assertCheck(occOnlyChild == nil, "stack_occlusion_ignores_child_renderer")
+
+        // 8. Batch 2 [D-P0-3 / D-P0-4 / M-P0-1]: blank-frame detection, scroll splitting,
+        //    luma fingerprint diff, Vision box mapping, and end-to-end ocr_image on synthetic text.
+        func makeSyntheticCGImage(width: Int, height: Int, draw: (CGContext) -> Void) -> CGImage? {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            draw(ctx)
+            return ctx.makeImage()
+        }
+
+        guard let blankWhiteImg = makeSyntheticCGImage(width: 200, height: 120, draw: { ctx in
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 120))
+        }),
+        let blankClearImg = makeSyntheticCGImage(width: 200, height: 120, draw: { ctx in
+            ctx.clear(CGRect(x: 0, y: 0, width: 200, height: 120))
+        }),
+        let textImg = makeSyntheticCGImage(width: 400, height: 120, draw: { ctx in
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 120))
+            let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 44, nil)
+            let attr = NSAttributedString(string: "GBX 2026", attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ])
+            let ctLine = CTLineCreateWithAttributedString(attr)
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: 36, y: 40)
+            CTLineDraw(ctLine, ctx)
+        }) else {
+            throw HelperError(message: "selftest failed: could not synthesize CGImage fixtures")
+        }
+
+        let whiteAnalysis = analyzeImageBlankness(blankWhiteImg)
+        let clearAnalysis = analyzeImageBlankness(blankClearImg)
+        let textAnalysis = analyzeImageBlankness(textImg)
+        try assertCheck(whiteAnalysis.isBlank && !whiteAnalysis.allTransparent, "blank_detector_solid_white")
+        try assertCheck(clearAnalysis.isBlank && clearAnalysis.allTransparent, "blank_detector_transparent")
+        try assertCheck(!textAnalysis.isBlank && textAnalysis.rgbVariance > 10.0, "blank_detector_text_nonblank")
+
+        let chunks4 = splitScrollDeltas(dx: 0, dy: -10, steps: 4)
+        try assertCheck(chunks4.count == 4 && chunks4.reduce(0) { $0 + Int($1.dy) } == -10, "scroll_split_4_exact_sum")
+        let chunks10 = splitScrollDeltas(dx: 7, dy: -400, steps: 10)
+        try assertCheck(
+            chunks10.count == 10
+                && chunks10.reduce(0) { $0 + Int($1.dx) } == 7
+                && chunks10.reduce(0) { $0 + Int($1.dy) } == -400,
+            "scroll_split_10_xy_exact_sum"
+        )
+
+        if let fpWhite = computeLumaFingerprint(blankWhiteImg), let fpText = computeLumaFingerprint(textImg) {
+            try assertCheck(!compareLumaFingerprints(fpWhite, fpWhite).changed, "fingerprint_identical_unchanged")
+            try assertCheck(compareLumaFingerprints(fpWhite, fpText).changed, "fingerprint_different_changed")
+        } else {
+            throw HelperError(message: "selftest failed: computeLumaFingerprint returned nil")
+        }
+
+        let mappedBox = visionBoxToTopLeftPixels(normBox: CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.3), imageWidth: 1000, imageHeight: 800)
+        try assertCheck(mappedBox == [100.0, 400.0, 500.0, 240.0], "vision_box_bottom_left_to_top_left")
+
+        let (pngData, _) = try encodeImage(textImg, format: "png", quality: 1.0)
+        let ocrRes = try opOCRImage(params: [
+            "image_base64": pngData.base64EncodedString(),
+            "languages": ["en-US"],
+            "fast": true
+        ])
+        let ocrItems = (ocrRes["items"] as? [[String: Any]]) ?? []
+        let joinedOCR = ocrItems.compactMap { $0["text"] as? String }.joined(separator: " ").uppercased()
+        try assertCheck((ocrRes["engine"] as? String) == "apple_vision", "ocr_image_engine")
+        try assertCheck((ocrRes["width"] as? Int) == 400 && (ocrRes["height"] as? Int) == 120, "ocr_image_dimensions")
+        try assertCheck(!ocrItems.isEmpty && (joinedOCR.contains("GBX") || joinedOCR.contains("2026")), "ocr_image_recognizes_synthetic_text")
+        if let firstBox = ocrItems.first?["box"] as? [Double] {
+            try assertCheck(firstBox.count == 4 && firstBox[2] > 5 && firstBox[3] > 5 && firstBox[0] >= 0 && firstBox[1] >= 0, "ocr_image_valid_pixel_box")
+        } else {
+            throw HelperError(message: "selftest failed: ocr_image_missing_box")
+        }
+
+        // 9. Batch 3 [D-P1-5 / D-P2-1 / D-P2-2 / D-P2-4]: action='key', title selectors,
+        //    helper_pid status, window coordinate bounds guard, and localized luma diff.
+        try assertCheck(CUAHelper.validActions.contains("key"), "valid_actions_contains_key")
+        try assertCheck(hasExplicitWindowSelector(["title_contains": "House"]), "selector_recognizes_title_contains")
+        try assertCheck((opStatus()["helper_pid"] as? Int ?? 0) > 0, "status_exposes_helper_pid")
+        try assertCheck((try checkWindowLocalCoordBounds(x: 100, y: 100, width: 400, height: 300)) == nil, "window_coord_inside_bounds")
+        try assertCheck((try checkWindowLocalCoordBounds(x: 420, y: 100, width: 400, height: 300)) != nil, "window_coord_mild_outside_warns")
+        var farOutsideThrew = false
+        do { _ = try checkWindowLocalCoordBounds(x: 1200, y: 900, width: 400, height: 300) } catch { farOutsideThrew = true }
+        try assertCheck(farOutsideThrew, "window_coord_far_outside_throws")
+        let fpA = [UInt8](repeating: 40, count: 1024)
+        var fpB = fpA
+        for idx in 0..<24 { fpB[idx] = 220 }
+        let localDiff = computeLumaFrameDiff(fpA, fpB, threshold: 0.012)
+        try assertCheck(localDiff.exceeded && localDiff.hotRatio >= 0.02, "luma_diff_detects_localized_change")
+
+        // 10. Main RunLoop dispatch thread invariant + one-shot SCK raw RGBA wire round-trip.
+        try assertCheck(Thread.isMainThread, "request_runs_on_main_thread")
+        let rawTmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gbx-selftest-\(UUID().uuidString).rgba")
+        defer { try? FileManager.default.removeItem(at: rawTmpURL) }
+        try assertCheck(writeRawRGBAImage(textImg, toPath: rawTmpURL.path), "raw_rgba_write_succeeds")
+        if let decodedText = readRawRGBAImage(fromPath: rawTmpURL.path) {
+            let decodedTextBlank = analyzeImageBlankness(decodedText)
+            try assertCheck(
+                decodedText.width == textImg.width
+                    && decodedText.height == textImg.height
+                    && !decodedTextBlank.isBlank
+                    && decodedTextBlank.rgbVariance > 10.0,
+                "raw_rgba_roundtrip_preserves_image"
+            )
+        } else {
+            throw HelperError(message: "selftest failed: readRawRGBAImage returned nil for textImg")
+        }
+        if let clearData = encodeRawRGBAImage(blankClearImg),
+           let decodedClear = decodeRawRGBAImage(clearData)
+        {
+            let clearRoundTrip = analyzeImageBlankness(decodedClear)
+            try assertCheck(clearRoundTrip.isBlank && clearRoundTrip.allTransparent, "raw_rgba_preserves_alpha")
+        } else {
+            throw HelperError(message: "selftest failed: raw RGBA roundtrip failed for blankClearImg")
+        }
+        try assertCheck(decodeRawRGBAImage(Data([0x00, 0x01, 0x02])) == nil, "raw_rgba_rejects_truncated_data")
+        let parsedSCK = parseSCKCaptureRequest("{\"window_id\":42,\"child_window_ids\":[43],\"full_screen\":false,\"display_scale\":2,\"max_dim\":1280,\"has_region\":true}")
+        try assertCheck(
+            parsedSCK?.windowID == 42
+                && parsedSCK?.childWindowIDs == [43]
+                && parsedSCK?.fullScreen == false
+                && parsedSCK?.displayScale == 2.0
+                && parsedSCK?.maxDim == 1280
+                && parsedSCK?.hasRegion == true,
+            "sck_capture_request_parse"
+        )
+        try assertCheck(parseSCKCaptureRequest("not-json") == nil, "sck_capture_request_rejects_invalid_json")
+
         return ["ok": true, "checks": checks]
     }
 
@@ -3994,4 +6005,293 @@ final class CUAHelper {
     }
 }
 
-CUAHelper().run()
+// MARK: - One-Shot ScreenCaptureKit Subprocess & Raw RGBA Transfer
+
+private struct SCKCaptureRequest {
+    let windowID: Int?
+    let childWindowIDs: [Int]
+    let fullScreen: Bool
+    let displayScale: Double
+    let maxDim: Int
+    let hasRegion: Bool
+}
+
+private func parseSCKCaptureRequest(_ jsonString: String) -> SCKCaptureRequest? {
+    guard let data = jsonString.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+        return nil
+    }
+    let windowID: Int? = {
+        if let i = obj["window_id"] as? Int { return i }
+        if let n = obj["window_id"] as? NSNumber { return n.intValue }
+        return nil
+    }()
+    let childWindowIDs: [Int] = ((obj["child_window_ids"] as? [Any]) ?? []).compactMap { v in
+        if let i = v as? Int { return i }
+        if let n = v as? NSNumber { return n.intValue }
+        return nil
+    }
+    let fullScreen = (obj["full_screen"] as? Bool) ?? false
+    let displayScale: Double = {
+        if let d = obj["display_scale"] as? Double, d > 0 { return d }
+        if let n = obj["display_scale"] as? NSNumber, n.doubleValue > 0 { return n.doubleValue }
+        return 2.0
+    }()
+    let maxDim: Int = {
+        if let i = obj["max_dim"] as? Int, i > 0 { return i }
+        if let n = obj["max_dim"] as? NSNumber, n.intValue > 0 { return n.intValue }
+        return 1280
+    }()
+    let hasRegion = (obj["has_region"] as? Bool) ?? false
+    return SCKCaptureRequest(
+        windowID: windowID,
+        childWindowIDs: childWindowIDs,
+        fullScreen: fullScreen,
+        displayScale: displayScale,
+        maxDim: maxDim,
+        hasRegion: hasRegion
+    )
+}
+
+private let rawRGBAMagic: [UInt8] = [0x47, 0x42, 0x58, 0x52] // "GBXR"
+private let rawRGBAHeaderSize = 16
+private let rawRGBAMaxDim = 16384
+private let rawRGBAMaxPixels = 67_108_864 // 256 MiB RGBA ceiling
+
+private func writeLE32(_ value: UInt32, into buf: UnsafeMutableRawPointer, offset: Int) {
+    buf.storeBytes(of: UInt8(value & 0xff), toByteOffset: offset, as: UInt8.self)
+    buf.storeBytes(of: UInt8((value >> 8) & 0xff), toByteOffset: offset + 1, as: UInt8.self)
+    buf.storeBytes(of: UInt8((value >> 16) & 0xff), toByteOffset: offset + 2, as: UInt8.self)
+    buf.storeBytes(of: UInt8((value >> 24) & 0xff), toByteOffset: offset + 3, as: UInt8.self)
+}
+
+private func readLE32(from data: Data, offset: Int) -> UInt32 {
+    let b0 = UInt32(data[offset])
+    let b1 = UInt32(data[offset + 1]) << 8
+    let b2 = UInt32(data[offset + 2]) << 16
+    let b3 = UInt32(data[offset + 3]) << 24
+    return b0 | b1 | b2 | b3
+}
+
+private func encodeRawRGBAImage(_ img: CGImage) -> Data? {
+    let w = img.width
+    let h = img.height
+    guard w > 0, h > 0, w <= rawRGBAMaxDim, h <= rawRGBAMaxDim, w * h <= rawRGBAMaxPixels else {
+        return nil
+    }
+    let bytesPerRow = w * 4
+    let pixelBytes = h * bytesPerRow
+    var out = Data(count: rawRGBAHeaderSize + pixelBytes)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ok = out.withUnsafeMutableBytes { rawBuf -> Bool in
+        guard let base = rawBuf.baseAddress else { return false }
+        for (i, b) in rawRGBAMagic.enumerated() {
+            base.storeBytes(of: b, toByteOffset: i, as: UInt8.self)
+        }
+        writeLE32(UInt32(w), into: base, offset: 4)
+        writeLE32(UInt32(h), into: base, offset: 8)
+        writeLE32(UInt32(bytesPerRow), into: base, offset: 12)
+        guard let ctx = CGContext(
+            data: base.advanced(by: rawRGBAHeaderSize),
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return false
+        }
+        ctx.interpolationQuality = .none
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    return ok ? out : nil
+}
+
+private func writeRawRGBAImage(_ img: CGImage, toPath path: String) -> Bool {
+    guard let data = encodeRawRGBAImage(img) else { return false }
+    let fd = Darwin.open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { return false }
+    let ok = data.withUnsafeBytes { rawBuf -> Bool in
+        guard let base = rawBuf.baseAddress else { return false }
+        var offset = 0
+        let total = rawBuf.count
+        while offset < total {
+            let n = Darwin.write(fd, base.advanced(by: offset), total - offset)
+            if n > 0 {
+                offset += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    Darwin.close(fd)
+    if !ok {
+        Darwin.unlink(path)
+    }
+    return ok
+}
+
+private func decodeRawRGBAImage(_ data: Data) -> CGImage? {
+    guard data.count >= rawRGBAHeaderSize else { return nil }
+    for (i, b) in rawRGBAMagic.enumerated() {
+        if data[i] != b { return nil }
+    }
+    let w = Int(readLE32(from: data, offset: 4))
+    let h = Int(readLE32(from: data, offset: 8))
+    let bytesPerRow = Int(readLE32(from: data, offset: 12))
+    guard w > 0, h > 0, w <= rawRGBAMaxDim, h <= rawRGBAMaxDim,
+          w * h <= rawRGBAMaxPixels, bytesPerRow == w * 4,
+          data.count == rawRGBAHeaderSize + h * bytesPerRow
+    else {
+        return nil
+    }
+    let pixels = Data(data.subdata(in: rawRGBAHeaderSize..<data.count))
+    guard let provider = CGDataProvider(data: pixels as CFData) else { return nil }
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    return CGImage(
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bitsPerPixel: 32,
+        bytesPerRow: bytesPerRow,
+        space: cs,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: true,
+        intent: .defaultIntent
+    )
+}
+
+private func readRawRGBAImage(fromPath path: String) -> CGImage? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+    return decodeRawRGBAImage(data)
+}
+
+private func acquireSCKCaptureLock(timeoutSeconds: Double) -> Int32? {
+    let lockPath = FileManager.default.temporaryDirectory
+        .appendingPathComponent("gbx-sck-capture.lock").path
+    let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { return nil }
+    let deadline = Date().timeIntervalSinceReferenceDate + timeoutSeconds
+    while true {
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            return fd
+        }
+        if errno != EWOULDBLOCK && errno != EINTR {
+            Darwin.close(fd)
+            return nil
+        }
+        if Date().timeIntervalSinceReferenceDate >= deadline {
+            Darwin.close(fd)
+            return nil
+        }
+        usleep(10_000)
+    }
+}
+
+private func runSCKCaptureSubcommand(_ args: [String]) -> Int32 {
+    guard args.count >= 2, let req = parseSCKCaptureRequest(args[1]) else {
+        return 2
+    }
+    let outputPath = args[0]
+    guard let lockFD = acquireSCKCaptureLock(timeoutSeconds: 1.8) else {
+        return 3
+    }
+    defer {
+        _ = flock(lockFD, LOCK_UN)
+        Darwin.close(lockFD)
+    }
+
+    #if compiler(>=5.9)
+    if #available(macOS 14.0, *) {
+        let sem = DispatchSemaphore(value: 0)
+        let box = LockedBox<CGImage?>(nil)
+        let mainDisplayID = CGMainDisplayID()
+        let task = Task.detached {
+            defer { sem.signal() }
+            guard !Task.isCancelled else { return }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let filter: SCContentFilter
+            let cfg = SCStreamConfiguration()
+            cfg.showsCursor = false
+            let srcW: Double
+            let srcH: Double
+            if req.fullScreen {
+                guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
+                    return
+                }
+                filter = SCContentFilter(display: display, excludingWindows: [])
+                srcW = Double(display.width) * req.displayScale
+                srcH = Double(display.height) * req.displayScale
+            } else if let wid = req.windowID,
+                      let scWin = content.windows.first(where: { Int($0.windowID) == wid })
+            {
+                let childSet = Set(req.childWindowIDs)
+                let childSCWins = childSet.isEmpty ? [] : content.windows.filter { childSet.contains(Int($0.windowID)) }
+                if !childSCWins.isEmpty,
+                   let hostDisplay = content.displays.first(where: { $0.frame.intersects(scWin.frame) }) ?? content.displays.first
+                {
+                    // Composite parent shell + attached child renderer windows (e.g. WeChat + WeChatAppEx).
+                    let included = [scWin] + childSCWins
+                    filter = SCContentFilter(display: hostDisplay, including: included)
+                    cfg.sourceRect = CGRect(
+                        x: scWin.frame.origin.x - hostDisplay.frame.origin.x,
+                        y: scWin.frame.origin.y - hostDisplay.frame.origin.y,
+                        width: scWin.frame.width,
+                        height: scWin.frame.height
+                    )
+                } else {
+                    filter = SCContentFilter(desktopIndependentWindow: scWin)
+                    cfg.ignoreShadowsSingleWindow = true
+                }
+                srcW = Double(scWin.frame.width) * req.displayScale
+                srcH = Double(scWin.frame.height) * req.displayScale
+            } else {
+                return
+            }
+            if srcW < 4 || srcH < 4 { return }
+            var targetW = Int(srcW.rounded())
+            var targetH = Int(srcH.rounded())
+            let limitDim = req.hasRegion ? max(req.maxDim, 4096) : req.maxDim
+            let longest = max(targetW, targetH)
+            if longest > limitDim {
+                let ratio = Double(limitDim) / Double(longest)
+                targetW = max(1, Int((Double(targetW) * ratio).rounded()))
+                targetH = max(1, Int((Double(targetH) * ratio).rounded()))
+            }
+            cfg.width = max(1, targetW)
+            cfg.height = max(1, targetH)
+            guard !Task.isCancelled else { return }
+            if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) {
+                box.set(img)
+            }
+        }
+        if sem.wait(timeout: .now() + 3.5) == .timedOut {
+            task.cancel()
+            return 4
+        }
+        guard let img = box.get() else {
+            return 1
+        }
+        return writeRawRGBAImage(img, toPath: outputPath) ? 0 : 5
+    }
+    #endif
+    return 1
+}
+
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--sck-capture" {
+    exit(runSCKCaptureSubcommand(Array(CommandLine.arguments.dropFirst(2))))
+} else {
+    CUAHelper().run()
+}

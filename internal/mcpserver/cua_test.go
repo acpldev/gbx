@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -794,5 +795,516 @@ func TestCUAWindowsSensitiveAppGuardrailsAndAllowApp(t *testing.T) {
 	}
 	if out, errFlag := host.callTool("ui_inspect", map[string]any{"window_id": 2001}); errFlag {
 		t.Fatalf("expected allowed notepad.exe inspect to succeed, got %s", out)
+	}
+}
+
+type occlusionSimCUABackend struct {
+	mu         sync.Mutex
+	windows    []map[string]any
+	listCalls  []map[string]any
+	actCalls   []map[string]any
+	actHandler func(params map[string]any) (json.RawMessage, error)
+}
+
+func (b *occlusionSimCUABackend) Call(_ context.Context, op string, params map[string]any) (json.RawMessage, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := make(map[string]any, len(params))
+	for k, v := range params {
+		cp[k] = v
+	}
+	switch op {
+	case "list_windows":
+		b.listCalls = append(b.listCalls, cp)
+		includeFloating, _ := params["include_floating"].(bool)
+		var out []map[string]any
+		for _, w := range b.windows {
+			layer, _ := w["layer"].(int)
+			if layer > 0 && !includeFloating {
+				continue
+			}
+			out = append(out, w)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"accessibility":    true,
+			"screen_recording": true,
+			"windows":          out,
+		})
+		return raw, nil
+	case "inspect":
+		raw, _ := json.Marshal(map[string]any{
+			"snapshot":   1,
+			"node_count": 0,
+			"truncated":  false,
+			"nodes":      []any{},
+		})
+		return raw, nil
+	case "act":
+		b.actCalls = append(b.actCalls, cp)
+		if b.actHandler != nil {
+			return b.actHandler(cp)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"action": cp["action"],
+			"method": "cg_hid",
+		})
+		return raw, nil
+	default:
+		return nil, fmt.Errorf("unexpected op %s", op)
+	}
+}
+
+func (b *occlusionSimCUABackend) Close() error { return nil }
+
+func TestCUAOnOccludedAndListWindowsZOrderFloating(t *testing.T) {
+	sim := &occlusionSimCUABackend{
+		windows: []map[string]any{
+			{
+				"window_id": 300, "pid": 30, "app": "FloatHUD", "bundle_name": "FloatHUD",
+				"bundle_id": "com.example.floathud", "title": "HUD", "frontmost": false,
+				"is_on_screen": true, "layer": 3, "z_order": 0, "display_scale": 2.0,
+			},
+			{
+				"window_id": 101, "pid": 10, "app": "Chrome", "bundle_name": "Google Chrome",
+				"bundle_id": "com.google.Chrome", "title": "Docs", "frontmost": true,
+				"is_on_screen": true, "layer": 0, "z_order": 1, "display_scale": 2.0,
+			},
+			{
+				"window_id": 202, "pid": 20, "app": "WeChat", "bundle_name": "WeChat",
+				"bundle_id": "com.tencent.xinWeChat", "title": "MiniApp", "frontmost": false,
+				"is_on_screen": true, "layer": 0, "z_order": 2, "display_scale": 2.0,
+				"occluded_by": map[string]any{
+					"window_id": 101, "pid": 10, "app": "Chrome", "bundle_id": "com.google.Chrome",
+				},
+			},
+		},
+	}
+
+	host := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		CUABackend:      sim,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+
+	// Verify schemas expose on_occluded and include_floating.
+	toolsRaw := string(host.call("tools/list", nil).Result)
+	if !strings.Contains(toolsRaw, `"on_occluded"`) || !strings.Contains(toolsRaw, `"include_floating"`) {
+		t.Fatalf("expected on_occluded and include_floating in tools/list schema: %s", toolsRaw)
+	}
+
+	// Default ui_list_windows omits layer>0 floating windows, preserves z_order and occluded_by.
+	listDefault, errFlag := host.callTool("ui_list_windows", map[string]any{})
+	if errFlag {
+		t.Fatalf("ui_list_windows default failed: %s", listDefault)
+	}
+	if strings.Contains(listDefault, `"FloatHUD"`) {
+		t.Fatalf("expected layer>0 floating window omitted by default: %s", listDefault)
+	}
+	if !strings.Contains(listDefault, `"z_order": 1`) || !strings.Contains(listDefault, `"z_order": 2`) || !strings.Contains(listDefault, `"occluded_by"`) {
+		t.Fatalf("expected z_order and occluded_by preserved in ui_list_windows: %s", listDefault)
+	}
+
+	// include_floating=true forwards param and preserves z_order: 0.
+	listFloat, errFlag := host.callTool("ui_list_windows", map[string]any{"include_floating": true})
+	if errFlag {
+		t.Fatalf("ui_list_windows(include_floating=true) failed: %s", listFloat)
+	}
+	if !strings.Contains(listFloat, `"FloatHUD"`) || !strings.Contains(listFloat, `"z_order": 0`) {
+		t.Fatalf("expected floating window with z_order=0 in ui_list_windows(include_floating=true): %s", listFloat)
+	}
+
+	// Targeting floating window_id=300 in ui_inspect succeeds (ensureTargetWindowAllowed passes include_floating=true).
+	if out, errFlag := host.callTool("ui_inspect", map[string]any{"window_id": 300}); errFlag {
+		t.Fatalf("expected ui_inspect on floating window_id=300 to succeed, got %s", out)
+	}
+
+	// Invalid on_occluded is rejected fast before calling helper.
+	if out, errFlag := host.callTool("ui_act", map[string]any{
+		"action": "click", "window_id": 202, "x": 50, "y": 50, "background": false, "on_occluded": "ignore",
+	}); !errFlag || !strings.Contains(out, "invalid on_occluded") {
+		t.Fatalf("expected invalid on_occluded error, got err=%v out=%s", errFlag, out)
+	}
+
+	// Valid on_occluded values are normalized and forwarded cleanly.
+	for _, policy := range []string{"raise", "ERROR", " warn "} {
+		if out, errFlag := host.callTool("ui_act", map[string]any{
+			"action": "click", "window_id": 202, "x": 50, "y": 50, "background": false, "on_occluded": policy,
+		}); errFlag {
+			t.Fatalf("ui_act with on_occluded=%q failed: %s", policy, out)
+		}
+		sim.mu.Lock()
+		last := sim.actCalls[len(sim.actCalls)-1]
+		sim.mu.Unlock()
+		want := strings.ToLower(strings.TrimSpace(policy))
+		if last["on_occluded"] != want {
+			t.Fatalf("expected forwarded on_occluded=%q, got %#v", want, last["on_occluded"])
+		}
+	}
+}
+
+func TestRunBatchUIActOcclusionHaltingAndSemantics(t *testing.T) {
+	newBatchHost := func(handler func(params map[string]any) (json.RawMessage, error)) (*mockMCPHost, *occlusionSimCUABackend) {
+		sim := &occlusionSimCUABackend{
+			windows: []map[string]any{
+				{"window_id": 202, "pid": 20, "app": "WeChat", "bundle_name": "WeChat", "bundle_id": "com.tencent.xinWeChat", "title": "MiniApp", "frontmost": false, "is_on_screen": true, "layer": 0},
+			},
+			actHandler: handler,
+		}
+		h := startTestServer(t, mcpserver.Config{
+			ComputerUseOnly: true,
+			LockWorkspaces:  true,
+			CUABackend:      sim,
+			MobileBackend:   &fakeMobileBackend{},
+		}, nil)
+		h.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+		return h, sim
+	}
+
+	type batchResult struct {
+		CompletedSteps int  `json:"completed_steps"`
+		TotalSteps     int  `json:"total_steps"`
+		StoppedEarly   bool `json:"stopped_early"`
+		Steps          []struct {
+			Index int    `json:"index"`
+			Tool  string `json:"tool"`
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		} `json:"steps"`
+	}
+
+	// 1. Helper error on occluded foreground click halts run_batch early.
+	host1, sim1 := newBatchHost(func(params map[string]any) (json.RawMessage, error) {
+		return nil, fmt.Errorf("target window_id 202 (WeChat) is still occluded by Chrome after raising; aborting")
+	})
+	out1, isErr1 := host1.callTool("run_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "ui_act", "args_json": `{"action":"click","window_id":202,"x":50,"y":50,"background":false}`},
+			{"tool": "ui_act", "args_json": `{"action":"scroll","window_id":202,"x":50,"y":50,"dy":-5,"background":false}`},
+		},
+	})
+	if isErr1 {
+		t.Fatalf("run_batch protocol error: %s", out1)
+	}
+	var res1 batchResult
+	if err := json.Unmarshal([]byte(out1), &res1); err != nil {
+		t.Fatal(err)
+	}
+	if !res1.StoppedEarly || res1.CompletedSteps != 1 || res1.Steps[0].OK || !strings.Contains(res1.Steps[0].Error, "occluded") {
+		t.Fatalf("expected early halt on helper occlusion error, got %+v (%s)", res1, out1)
+	}
+	if len(sim1.actCalls) != 1 {
+		t.Fatalf("expected second step skipped after occlusion error, got %d act calls", len(sim1.actCalls))
+	}
+
+	// 2. Foreground ui_act returning occluded=true without on_occluded='warn' halts run_batch early.
+	host2, sim2 := newBatchHost(func(params map[string]any) (json.RawMessage, error) {
+		return json.Marshal(map[string]any{
+			"action":              params["action"],
+			"background":          false,
+			"foreground_required": true,
+			"method":              "cg_hid",
+			"occluded":            true,
+			"occluded_by":         map[string]any{"window_id": 101, "pid": 10, "app": "Chrome", "bundle_id": "com.google.Chrome"},
+		})
+	})
+	out2, isErr2 := host2.callTool("run_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "ui_act", "args_json": `{"action":"click","window_id":202,"x":50,"y":50,"background":false}`},
+			{"tool": "ui_act", "args_json": `{"action":"scroll","window_id":202,"x":50,"y":50,"dy":-5,"background":false}`},
+		},
+	})
+	if isErr2 {
+		t.Fatalf("run_batch protocol error: %s", out2)
+	}
+	var res2 batchResult
+	if err := json.Unmarshal([]byte(out2), &res2); err != nil {
+		t.Fatal(err)
+	}
+	if !res2.StoppedEarly || res2.CompletedSteps != 1 || res2.Steps[0].OK || !strings.Contains(res2.Steps[0].Error, "Chrome") {
+		t.Fatalf("expected early halt on foreground occluded=true without warn, got %+v (%s)", res2, out2)
+	}
+	if len(sim2.actCalls) != 1 {
+		t.Fatalf("expected second step skipped after fatal occlusion result, got %d act calls", len(sim2.actCalls))
+	}
+
+	// 3. Explicit on_occluded='warn' preserves best-effort continuation in run_batch.
+	out3, isErr3 := host2.callTool("run_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "ui_act", "args_json": `{"action":"click","window_id":202,"x":50,"y":50,"background":false,"on_occluded":"warn"}`},
+			{"tool": "ui_act", "args_json": `{"action":"scroll","window_id":202,"x":50,"y":50,"dy":-5,"background":false,"on_occluded":"warn"}`},
+		},
+	})
+	if isErr3 {
+		t.Fatalf("run_batch warn protocol error: %s", out3)
+	}
+	var res3 batchResult
+	if err := json.Unmarshal([]byte(out3), &res3); err != nil {
+		t.Fatal(err)
+	}
+	if res3.StoppedEarly || res3.CompletedSteps != 2 || !res3.Steps[0].OK || !res3.Steps[1].OK {
+		t.Fatalf("expected on_occluded=warn to continue cleanly, got %+v (%s)", res3, out3)
+	}
+
+	// 4. continue_on_error=true records ok=false on fatal occlusion but runs remaining steps.
+	out4, isErr4 := host2.callTool("run_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "ui_act", "args_json": `{"action":"click","window_id":202,"x":50,"y":50,"background":false}`, "continue_on_error": true},
+			{"tool": "ui_act", "args_json": `{"action":"scroll","window_id":202,"x":50,"y":50,"dy":-5,"background":false,"on_occluded":"warn"}`},
+		},
+	})
+	if isErr4 {
+		t.Fatalf("run_batch continue_on_error protocol error: %s", out4)
+	}
+	var res4 batchResult
+	if err := json.Unmarshal([]byte(out4), &res4); err != nil {
+		t.Fatal(err)
+	}
+	if res4.StoppedEarly || res4.CompletedSteps != 2 || res4.Steps[0].OK || !res4.Steps[1].OK {
+		t.Fatalf("expected continue_on_error to mark step 0 failed and run step 1, got %+v (%s)", res4, out4)
+	}
+
+	// 5. Background Accessibility action reporting occluded=true still succeeds (not treated as fatal).
+	host5, _ := newBatchHost(func(params map[string]any) (json.RawMessage, error) {
+		return json.Marshal(map[string]any{
+			"action":      params["action"],
+			"background":  true,
+			"method":      "ax_hit_press",
+			"occluded":    true,
+			"occluded_by": map[string]any{"window_id": 101, "pid": 10, "app": "Chrome", "bundle_id": "com.google.Chrome"},
+		})
+	})
+	out5, isErr5 := host5.callTool("run_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "ui_act", "args_json": `{"action":"click","window_id":202,"x":50,"y":50,"background":true}`},
+			{"tool": "ui_act", "args_json": `{"action":"click","window_id":202,"x":60,"y":60,"background":true}`},
+		},
+	})
+	if isErr5 {
+		t.Fatalf("run_batch background occluded protocol error: %s", out5)
+	}
+	var res5 batchResult
+	if err := json.Unmarshal([]byte(out5), &res5); err != nil {
+		t.Fatal(err)
+	}
+	if res5.StoppedEarly || res5.CompletedSteps != 2 || !res5.Steps[0].OK || !res5.Steps[1].OK {
+		t.Fatalf("expected background AX occluded click to remain ok=true, got %+v (%s)", res5, out5)
+	}
+}
+
+type batch2CUABackend struct {
+	mu              sync.Mutex
+	windows         []map[string]any
+	screenLocked    bool
+	frontmostApp    map[string]any
+	screenshotCalls []map[string]any
+	actCalls        []map[string]any
+}
+
+func (b *batch2CUABackend) Call(_ context.Context, op string, params map[string]any) (json.RawMessage, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := make(map[string]any, len(params))
+	for k, v := range params {
+		cp[k] = v
+	}
+	switch op {
+	case "list_windows":
+		raw, _ := json.Marshal(map[string]any{
+			"accessibility":    true,
+			"screen_recording": true,
+			"screen_locked":    b.screenLocked,
+			"frontmost_app":    b.frontmostApp,
+			"windows":          b.windows,
+		})
+		return raw, nil
+	case "screenshot":
+		b.screenshotCalls = append(b.screenshotCalls, cp)
+		res := map[string]any{
+			"full_screen":    false,
+			"capture_engine": "screencapture",
+			"image_width":    640,
+			"image_height":   480,
+			"scale_x":        0.5,
+			"scale_y":        0.5,
+			"mime_type":      "image/png",
+			"bytes":          12,
+			"image_base64":   "iVBORw0KGgo=",
+		}
+		if p, _ := cp["output_path"].(string); p != "" {
+			res["saved_path"] = p
+		}
+		raw, _ := json.Marshal(res)
+		return raw, nil
+	case "act":
+		b.actCalls = append(b.actCalls, cp)
+		raw, _ := json.Marshal(map[string]any{
+			"action":          cp["action"],
+			"background":      true,
+			"method":          "ax_scroll_bar_value",
+			"verified_change": cp["verify_change"],
+			"scrolled":        true,
+			"steps":           cp["steps"],
+			"unit":            cp["unit"],
+		})
+		return raw, nil
+	default:
+		return nil, fmt.Errorf("unexpected op %s", op)
+	}
+}
+
+func (b *batch2CUABackend) Close() error { return nil }
+
+func TestCUABatch2ScreenshotEngineOutputPathLockScreenAndScrollOptions(t *testing.T) {
+	sim := &batch2CUABackend{
+		screenLocked: true,
+		frontmostApp: map[string]any{"app": "loginwindow", "bundle_id": "com.apple.loginwindow", "pid": 99},
+		windows: []map[string]any{
+			{"window_id": 501, "pid": 50, "app": "WeChat", "bundle_name": "WeChat", "bundle_id": "com.tencent.xinWeChat", "title": "Mini", "frontmost": false, "is_on_screen": true, "layer": 0},
+		},
+	}
+
+	host := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		CUABackend:      sim,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+
+	// 1. ui_list_windows surfaces screen_locked and frontmost_app.
+	listOut, isErr := host.callTool("ui_list_windows", map[string]any{})
+	if isErr {
+		t.Fatalf("ui_list_windows failed: %s", listOut)
+	}
+	if !strings.Contains(listOut, `"screen_locked": true`) || !strings.Contains(listOut, `"frontmost_app"`) || !strings.Contains(listOut, `"loginwindow"`) {
+		t.Fatalf("expected screen_locked and frontmost_app in ui_list_windows, got: %s", listOut)
+	}
+
+	// 2. ui_screenshot validates engine and output_path safely.
+	if out, errFlag := host.callTool("ui_screenshot", map[string]any{"window_id": 501, "engine": "bogus"}); !errFlag || !strings.Contains(out, "invalid engine") {
+		t.Fatalf("expected invalid engine rejection, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_screenshot", map[string]any{"window_id": 501, "output_path": "relative/shot.png"}); !errFlag || !strings.Contains(out, "absolute") {
+		t.Fatalf("expected relative output_path rejection, got err=%v out=%s", errFlag, out)
+	}
+	tmpDir := t.TempDir()
+	if out, errFlag := host.callTool("ui_screenshot", map[string]any{"window_id": 501, "output_path": tmpDir + "/../escape.png"}); !errFlag || !strings.Contains(out, "traversal") {
+		t.Fatalf("expected '..' traversal output_path rejection, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_screenshot", map[string]any{"window_id": 501, "output_path": tmpDir}); !errFlag || !strings.Contains(out, "directory") {
+		t.Fatalf("expected directory output_path rejection, got err=%v out=%s", errFlag, out)
+	}
+	targetFile := filepath.Join(tmpDir, "real.png")
+	if err := os.WriteFile(targetFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(tmpDir, "link.png")
+	if err := os.Symlink(targetFile, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	if out, errFlag := host.callTool("ui_screenshot", map[string]any{"window_id": 501, "output_path": symlinkPath}); !errFlag || !strings.Contains(out, "symlink") {
+		t.Fatalf("expected symlink output_path rejection, got err=%v out=%s", errFlag, out)
+	}
+
+	validOutPath := filepath.Join(tmpDir, "sub", "shot.png")
+	shotOut, errFlag := host.callTool("ui_screenshot", map[string]any{
+		"window_id":   501,
+		"engine":      "SCREENCAPTURE",
+		"save_temp":   true,
+		"output_path": validOutPath,
+	})
+	if errFlag {
+		t.Fatalf("valid ui_screenshot with engine/save_temp/output_path failed: %s", shotOut)
+	}
+	sim.mu.Lock()
+	lastShot := sim.screenshotCalls[len(sim.screenshotCalls)-1]
+	sim.mu.Unlock()
+	if lastShot["engine"] != "screencapture" || lastShot["save_temp"] != true || lastShot["output_path"] != validOutPath {
+		t.Fatalf("unexpected forwarded screenshot params: %#v", lastShot)
+	}
+
+	// 3. ui_act scroll options (steps, unit, verify_change, fallback_foreground).
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "scroll", "window_id": 501, "x": 50, "y": 50, "dy": -10, "steps": 0}); !errFlag || !strings.Contains(out, "steps") {
+		t.Fatalf("expected steps=0 rejected, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "scroll", "window_id": 501, "x": 50, "y": 50, "dy": -10, "steps": 31}); !errFlag || !strings.Contains(out, "steps") {
+		t.Fatalf("expected steps=31 rejected, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "scroll", "window_id": 501, "x": 50, "y": 50, "dy": -10, "unit": "em"}); !errFlag || !strings.Contains(out, "invalid unit") {
+		t.Fatalf("expected invalid unit rejected, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{
+		"action": "scroll", "window_id": 501, "x": 50, "y": 50, "dy": -10,
+		"background_only": true, "fallback_foreground": true,
+	}); !errFlag || !strings.Contains(out, "background-only") {
+		t.Fatalf("expected fallback_foreground=true blocked under background_only=true, got err=%v out=%s", errFlag, out)
+	}
+
+	scrollOut, errFlag := host.callTool("ui_act", map[string]any{
+		"action": "scroll", "window_id": 501, "x": 50, "y": 50, "dy": -400,
+		"steps": 8, "unit": "PIXEL", "verify_change": true, "fallback_foreground": true,
+	})
+	if errFlag {
+		t.Fatalf("valid ui_act scroll with Batch 2 options failed: %s", scrollOut)
+	}
+	sim.mu.Lock()
+	lastAct := sim.actCalls[len(sim.actCalls)-1]
+	sim.mu.Unlock()
+	if lastAct["steps"] != 8 || lastAct["unit"] != "pixel" || lastAct["verify_change"] != true || lastAct["fallback_foreground"] != true {
+		t.Fatalf("unexpected forwarded scroll params: %#v", lastAct)
+	}
+}
+
+func TestCUABatch3WaitForAndKeyValidation(t *testing.T) {
+	sim := &batch2CUABackend{
+		windows: []map[string]any{
+			{"window_id": 601, "pid": 60, "app": "Notes", "bundle_name": "Notes", "bundle_id": "com.apple.Notes", "title": "Todo", "frontmost": true, "is_on_screen": true, "layer": 0},
+		},
+	}
+	host := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		BackgroundOnly:  true,
+		CUABackend:      sim,
+		MobileBackend:   &fakeMobileBackend{},
+	}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+
+	// wait_for is only valid with action='wait', must be a known mode, and excludes wait_for_query.
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "click", "window_id": 601, "x": 5, "y": 5, "wait_for": "stable"}); !errFlag || !strings.Contains(out, "only supported with action='wait'") {
+		t.Fatalf("expected wait_for rejected on non-wait action, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "wait", "window_id": 601, "wait_for": "bogus"}); !errFlag || !strings.Contains(out, "invalid wait_for") {
+		t.Fatalf("expected invalid wait_for rejected, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "wait", "window_id": 601, "wait_for": "settle", "wait_for_query": "x"}); !errFlag || !strings.Contains(out, "mutually exclusive") {
+		t.Fatalf("expected wait_for + wait_for_query rejected, got err=%v out=%s", errFlag, out)
+	}
+
+	// Under --background-only, action='key' must carry an explicit target like hotkey.
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "key", "key": "enter"}); !errFlag || !strings.Contains(out, "--background-only") {
+		t.Fatalf("expected untargeted key blocked in background-only mode, got err=%v out=%s", errFlag, out)
+	}
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "key", "window_id": 601, "key": "enter"}); errFlag {
+		t.Fatalf("expected targeted key allowed in background-only mode, got %s", out)
+	}
+	sim.mu.Lock()
+	last := sim.actCalls[len(sim.actCalls)-1]
+	sim.mu.Unlock()
+	if last["action"] != "key" || last["background"] != true {
+		t.Fatalf("expected key action forwarded as background, got %#v", last)
+	}
+
+	// Valid visual wait forwards wait_for/poll_ms/stable_ms/timeout_ms.
+	if out, errFlag := host.callTool("ui_act", map[string]any{"action": "wait", "window_id": 601, "wait_for": "SETTLE", "poll_ms": 100, "stable_ms": 300, "timeout_ms": 2000}); errFlag {
+		t.Fatalf("valid wait_for failed: %s", out)
+	}
+	sim.mu.Lock()
+	last = sim.actCalls[len(sim.actCalls)-1]
+	sim.mu.Unlock()
+	if last["wait_for"] != "settle" || last["poll_ms"] != 100 || last["stable_ms"] != 300 || last["timeout_ms"] != 2000 {
+		t.Fatalf("unexpected forwarded wait_for params: %#v", last)
 	}
 }

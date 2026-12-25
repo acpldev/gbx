@@ -28,25 +28,141 @@ import (
 //go:embed cua_helper_windows.cs
 var windowsCUAHelperSource string
 
+var errWindowsCUABackendClosed = errors.New("Windows CUA backend closed")
+
 type windowsCUABackend struct {
-	mu         sync.Mutex
-	binPath    string
+	initOnce   sync.Once
+	sem        chan struct{}
+	closedCh   chan struct{}
+	closeOnce  sync.Once
+	binPath    atomic.Value // string
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
+	stdoutR    *os.File
 	lines      <-chan cuaHelperLine
 	readerDone <-chan struct{}
 	readerStop chan struct{}
-	stderr     boundedTailBuffer
+	stderr     *boundedTailBuffer
 	cacheDir   string
 	generation atomic.Uint64
+
+	compileBudget time.Duration
+	waitTimeout   time.Duration
 }
 
 func newDefaultCUABackend() CUABackend {
-	return &windowsCUABackend{stderr: boundedTailBuffer{max: 16 << 10}}
+	b := &windowsCUABackend{}
+	b.initSync()
+	return b
+}
+
+func (b *windowsCUABackend) initSync() {
+	b.initOnce.Do(func() {
+		b.sem = make(chan struct{}, 1)
+		b.closedCh = make(chan struct{})
+	})
+}
+
+func (b *windowsCUABackend) acquire(ctx context.Context) error {
+	b.initSync()
+	select {
+	case <-b.closedCh:
+		return errWindowsCUABackendClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case b.sem <- struct{}{}:
+		select {
+		case <-b.closedCh:
+			<-b.sem
+			return errWindowsCUABackendClosed
+		default:
+		}
+		if err := ctx.Err(); err != nil {
+			<-b.sem
+			return err
+		}
+		return nil
+	case <-b.closedCh:
+		return errWindowsCUABackendClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *windowsCUABackend) release() {
+	<-b.sem
+}
+
+func (b *windowsCUABackend) cachedBinPath() string {
+	if v := b.binPath.Load(); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func (b *windowsCUABackend) setCachedBinPath(p string) {
+	b.binPath.Store(p)
+}
+
+func (b *windowsCUABackend) stopWaitTimeout() time.Duration {
+	if b.waitTimeout > 0 {
+		return b.waitTimeout
+	}
+	return cuaStopWaitTimeout
+}
+
+func (b *windowsCUABackend) compileContext(parent context.Context) (context.Context, context.CancelFunc) {
+	b.initSync()
+	budget := b.compileBudget
+	if budget <= 0 {
+		budget = cuaCompileTimeout
+	}
+	compileCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), budget)
+	stopParent := context.AfterFunc(parent, func() {
+		if errors.Is(parent.Err(), context.Canceled) {
+			cancel()
+		}
+	})
+	stopClosed := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		select {
+		case <-b.closedCh:
+			cancel()
+		case <-stopClosed:
+		}
+	}()
+	return compileCtx, func() {
+		stopParent()
+		stopOnce.Do(func() {
+			close(stopClosed)
+		})
+		cancel()
+	}
 }
 
 func (b *windowsCUABackend) Generation() uint64 {
 	return b.generation.Load()
+}
+
+func (b *windowsCUABackend) Prepare(ctx context.Context) error {
+	if p := b.cachedBinPath(); p != "" {
+		if _, err := os.Stat(p); err == nil {
+			return nil
+		}
+	}
+	if err := b.acquire(ctx); err != nil {
+		return err
+	}
+	defer b.release()
+	_, err := b.ensureBinary(ctx)
+	return err
 }
 
 func findDotNetCSC() (cscPath string, fxDir string, err error) {
@@ -88,10 +204,19 @@ func resolveDotNetRef(fxDir string, dll string, subdirs ...string) string {
 }
 
 func (b *windowsCUABackend) ensureBinary(ctx context.Context) (string, error) {
-	if b.binPath != "" {
-		if _, err := os.Stat(b.binPath); err == nil {
-			return b.binPath, nil
+	b.initSync()
+	if p := b.cachedBinPath(); p != "" {
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
 		}
+	}
+	select {
+	case <-b.closedCh:
+		return "", errWindowsCUABackendClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	cacheDir := b.cacheDir
 	if cacheDir == "" {
@@ -109,16 +234,19 @@ func (b *windowsCUABackend) ensureBinary(ctx context.Context) (string, error) {
 	hash := hex.EncodeToString(sum[:8])
 	binPath := filepath.Join(cacheDir, "cua-helper-win-"+hash+".exe")
 	if info, err := os.Stat(binPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-		b.binPath = binPath
+		b.setCachedBinPath(binPath)
 		return binPath, nil
 	}
 
-	release, ready, err := acquireCompileLock(ctx, binPath)
+	compileCtx, compileCancel := b.compileContext(ctx)
+	defer compileCancel()
+
+	release, ready, err := acquireCompileLock(compileCtx, binPath)
 	if err != nil {
 		return "", fmt.Errorf("wait for Windows CUA helper build lock: %w", err)
 	}
 	if ready {
-		b.binPath = binPath
+		b.setCachedBinPath(binPath)
 		return binPath, nil
 	}
 	defer release()
@@ -155,8 +283,10 @@ func (b *windowsCUABackend) ensureBinary(ctx context.Context) (string, error) {
 		"/out:" + tmpOut,
 		srcFile,
 	}
-	compileCmd := exec.CommandContext(ctx, csc, args...)
+	compileCmd := exec.CommandContext(compileCtx, csc, args...)
+	compileCmd.Env = commandEnv()
 	compileCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	compileCmd.WaitDelay = time.Second
 	compileErr := boundedTailBuffer{max: 8 << 10}
 	compileCmd.Stderr = &compileErr
 	compileCmd.Stdout = &compileErr
@@ -168,7 +298,7 @@ func (b *windowsCUABackend) ensureBinary(ctx context.Context) (string, error) {
 			return "", err
 		}
 	}
-	b.binPath = binPath
+	b.setCachedBinPath(binPath)
 	return binPath, nil
 }
 
@@ -181,24 +311,38 @@ func (b *windowsCUABackend) ensureProcess(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	select {
+	case <-b.closedCh:
+		return errWindowsCUABackendClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cmd := exec.Command(binPath)
 	cmd.Env = commandEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.WaitDelay = b.stopWaitTimeout()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		return err
 	}
-	b.stderr.Reset()
-	cmd.Stderr = &b.stderr
+	cmd.Stdout = stdoutW
+	stderrBuf := &boundedTailBuffer{max: 16 << 10}
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return fmt.Errorf("start Windows CUA helper: %w", err)
 	}
+	_ = stdoutW.Close()
+
 	lines := make(chan cuaHelperLine, 4)
 	readerDone := make(chan struct{})
 	readerStop := make(chan struct{})
@@ -216,10 +360,12 @@ func (b *windowsCUABackend) ensureProcess(ctx context.Context) error {
 				return
 			}
 		}
-	}(stdout, readerStop)
+	}(stdoutR, readerStop)
 
 	b.cmd = cmd
 	b.stdin = stdin
+	b.stdoutR = stdoutR
+	b.stderr = stderrBuf
 	b.lines = lines
 	b.readerDone = readerDone
 	b.readerStop = readerStop
@@ -236,35 +382,56 @@ func (b *windowsCUABackend) stopLocked() {
 		_ = b.stdin.Close()
 		b.stdin = nil
 	}
+	if b.cmd != nil && b.cmd.Process != nil {
+		_ = b.cmd.Process.Kill()
+	}
+	if b.stdoutR != nil {
+		_ = b.stdoutR.Close()
+		b.stdoutR = nil
+	}
+	if b.readerDone != nil {
+		timer := time.NewTimer(500 * time.Millisecond)
+		select {
+		case <-b.readerDone:
+			timer.Stop()
+		case <-timer.C:
+		}
+		b.readerDone = nil
+	}
 	if b.cmd != nil {
-		if b.cmd.Process != nil {
-			_ = b.cmd.Process.Kill()
-		}
-		if b.readerDone != nil {
-			timer := time.NewTimer(500 * time.Millisecond)
-			select {
-			case <-b.readerDone:
-				timer.Stop()
-			case <-timer.C:
-			}
-			b.readerDone = nil
-		}
-		_ = b.cmd.Wait()
+		cmd := b.cmd
 		b.cmd = nil
+		waitDone := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(waitDone)
+		}()
+		waitTimer := time.NewTimer(b.stopWaitTimeout())
+		select {
+		case <-waitDone:
+			waitTimer.Stop()
+		case <-waitTimer.C:
+		}
 	}
 	b.lines = nil
 }
 
 func (b *windowsCUABackend) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.initSync()
+	b.closeOnce.Do(func() {
+		close(b.closedCh)
+	})
+	b.sem <- struct{}{}
+	defer b.release()
 	b.stopLocked()
 	return nil
 }
 
 func (b *windowsCUABackend) Call(ctx context.Context, op string, params map[string]any) (json.RawMessage, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if err := b.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer b.release()
 
 	if err := b.ensureProcess(ctx); err != nil {
 		return nil, err
@@ -279,6 +446,9 @@ func (b *windowsCUABackend) Call(ctx context.Context, op string, params map[stri
 	payload = append(payload, '\n')
 	if _, err := b.stdin.Write(payload); err != nil {
 		b.stopLocked()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if startErr := b.ensureProcess(ctx); startErr != nil {
 			return nil, startErr
 		}
@@ -293,9 +463,15 @@ func (b *windowsCUABackend) Call(ctx context.Context, op string, params map[stri
 	case <-ctx.Done():
 		b.stopLocked()
 		return nil, ctx.Err()
+	case <-b.closedCh:
+		b.stopLocked()
+		return nil, errWindowsCUABackendClosed
 	case res := <-b.lines:
 		if res.err != nil {
-			errMsg := strings.TrimSpace(b.stderr.String())
+			var errMsg string
+			if b.stderr != nil {
+				errMsg = strings.TrimSpace(b.stderr.String())
+			}
 			b.stopLocked()
 			if errMsg != "" {
 				return nil, fmt.Errorf("Windows CUA helper exited: %w (%s)", res.err, errMsg)

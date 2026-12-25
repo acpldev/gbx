@@ -1149,3 +1149,324 @@ func TestWorkspaceRemovePreservesPersistedFlagsAndBackgroundOnly(t *testing.T) {
 		t.Fatalf("expected only repoB remaining in persisted workspaces, got %+v", reloaded.Workspaces)
 	}
 }
+
+type blockingLogWriter struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	blockAt  int
+	writes   int
+	blocked  chan struct{}
+	unblock  chan struct{}
+	unblOnce sync.Once
+}
+
+func newBlockingLogWriter(blockAfterWrites int) *blockingLogWriter {
+	return &blockingLogWriter{
+		blockAt: blockAfterWrites,
+		blocked: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+}
+
+func (w *blockingLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	shouldBlock := w.writes > w.blockAt
+	if shouldBlock && w.writes == w.blockAt+1 {
+		close(w.blocked)
+	}
+	w.mu.Unlock()
+
+	if shouldBlock {
+		<-w.unblock
+	}
+	w.mu.Lock()
+	_, _ = w.buf.Write(p)
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *blockingLogWriter) Unblock() {
+	w.unblOnce.Do(func() {
+		close(w.unblock)
+	})
+}
+
+func (w *blockingLogWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestAsyncLoggerNeverBlocksOnFullStderrPipeAndTracksDrops(t *testing.T) {
+	t.Run("blocked_writer_drops_without_stalling_rpc_or_shutdown", func(t *testing.T) {
+		bw := newBlockingLogWriter(1)
+		t.Cleanup(bw.Unblock)
+
+		srv, err := mcpserver.New(mcpserver.Config{
+			ConfigPath: filepath.Join(t.TempDir(), "mcp.json"),
+			LogOut:     bw,
+		})
+		if err != nil {
+			t.Fatalf("mcpserver.New: %v", err)
+		}
+
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		serveCtx, serveCancel := context.WithCancel(context.Background())
+		serveDone := make(chan error, 1)
+		go func() {
+			err := srv.Serve(serveCtx, inR, outW)
+			_ = outW.Close()
+			serveDone <- err
+		}()
+
+		br := bufio.NewReader(outR)
+		sendAndRead := func(req string) {
+			t.Helper()
+			if _, err := io.WriteString(inW, req+"\n"); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			lineCh := make(chan string, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				line, err := br.ReadString('\n')
+				if err != nil {
+					errCh <- err
+					return
+				}
+				lineCh <- line
+			}()
+			select {
+			case err := <-errCh:
+				t.Fatalf("read response: %v", err)
+			case <-lineCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("RPC stalled waiting on blocked stderr writer")
+			}
+		}
+
+		sendAndRead(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}`)
+		// Ensure logger goroutine has entered the blocked Write before flooding.
+		select {
+		case <-bw.blocked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("blockingLogWriter did not enter blocked state")
+		}
+
+		// Issue 400 tools/call requests (~800 log lines > 256 queue capacity).
+		for i := 2; i <= 401; i++ {
+			sendAndRead(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}`, i))
+		}
+		if srv.DroppedLogs() == 0 {
+			t.Fatal("expected DroppedLogs() > 0 while stderr writer is blocked")
+		}
+
+		// Shut down while stderr writer is STILL blocked: Serve() must return promptly.
+		_ = inW.Close()
+		serveCancel()
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Fatalf("Serve returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Serve hung on shutdown while stderr writer was blocked")
+		}
+		_ = outR.Close()
+
+		// Unblock writer and verify the logger emits the dropped-message warning when draining.
+		bw.Unblock()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(bw.String(), "warning: dropped") {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("expected drop warning notice after writer unblocked, got:\n%s", bw.String())
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("real_os_pipe_exceeding_64kb_never_deadlocks", func(t *testing.T) {
+			pipeR, pipeW, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe: %v", err)
+			}
+			t.Cleanup(func() {
+				_ = pipeR.Close()
+				_ = pipeW.Close()
+			})
+
+			srv, err := mcpserver.New(mcpserver.Config{
+				ConfigPath: filepath.Join(t.TempDir(), "mcp.json"),
+				LogOut:     pipeW,
+			})
+			if err != nil {
+				t.Fatalf("mcpserver.New: %v", err)
+			}
+
+			// Build 1200 tools/call requests (~2400 log lines > 140KB, well past macOS
+			// 64KB pipe buffer + async queue) while nobody ever reads from pipeR.
+			var reqs strings.Builder
+			reqs.WriteString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}` + "\n")
+			for i := 2; i <= 1201; i++ {
+				fmt.Fprintf(&reqs, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}`+"\n", i)
+			}
+
+			var out bytes.Buffer
+			done := make(chan error, 1)
+			go func() {
+				done <- srv.Serve(context.Background(), strings.NewReader(reqs.String()), &out)
+			}()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Serve failed on saturated stderr pipe: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Serve deadlocked on unread 64KB stderr pipe")
+			}
+			if lines := strings.Split(strings.TrimSpace(out.String()), "\n"); len(lines) != 1201 {
+				t.Fatalf("expected 1201 JSON-RPC responses, got %d", len(lines))
+			}
+			if srv.DroppedLogs() == 0 {
+				t.Fatalf("expected DroppedLogs() > 0 after overflowing 64KB pipe + async queue")
+			}
+		})
+	}
+}
+
+type closeUnblockedCUABackend struct {
+	entered   chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (b *closeUnblockedCUABackend) Call(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+	select {
+	case <-b.entered:
+	default:
+		close(b.entered)
+	}
+	// Deliberately ignore ctx.Done() and block until Close() is called, verifying
+	// that Serve() runs closeCUA() before waiting on in-flight wg.Wait().
+	<-b.closed
+	return nil, fmt.Errorf("closed")
+}
+
+func (b *closeUnblockedCUABackend) Close() error {
+	b.closeOnce.Do(func() {
+		close(b.closed)
+	})
+	return nil
+}
+
+func TestServeShutdownClosesCUABeforeWaitingForStuckCall(t *testing.T) {
+	cua := &closeUnblockedCUABackend{
+		entered: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	srv, err := mcpserver.New(mcpserver.Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		ConfigPath:      filepath.Join(t.TempDir(), "mcp.json"),
+		CUABackend:      cua,
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, outR) }()
+
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		err := srv.Serve(serveCtx, inR, outW)
+		_ = outW.Close()
+		serveDone <- err
+	}()
+
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}`+"\n")
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_list_windows","arguments":{}}}`+"\n")
+
+	select {
+	case <-cua.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stuck ui_list_windows call did not enter CUABackend.Call")
+	}
+
+	serveCancel()
+	_ = inW.Close()
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("Serve returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve deadlocked waiting on wg.Wait() before closeCUA() ran")
+	}
+	_ = outR.Close()
+}
+
+func TestServerQuietAndLogFileConfig(t *testing.T) {
+	repo := t.TempDir()
+	req := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}` + "\n"
+
+	// Quiet=true suppresses both LogOut and LogFile creation.
+	var quietErr bytes.Buffer
+	quietLogFile := filepath.Join(t.TempDir(), "nested", "quiet.log")
+	quietSrv, err := mcpserver.New(mcpserver.Config{
+		Workspaces:     []string{repo},
+		LockWorkspaces: true,
+		ConfigPath:     filepath.Join(t.TempDir(), "mcp.json"),
+		LogOut:         &quietErr,
+		LogFile:        quietLogFile,
+		Quiet:          true,
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New quiet: %v", err)
+	}
+	var quietOut bytes.Buffer
+	if err := quietSrv.Serve(context.Background(), strings.NewReader(req), &quietOut); err != nil {
+		t.Fatalf("quiet Serve failed: %v", err)
+	}
+	if quietErr.Len() != 0 {
+		t.Fatalf("expected empty LogOut in Quiet mode, got %q", quietErr.String())
+	}
+	if _, err := os.Stat(quietLogFile); !os.IsNotExist(err) {
+		t.Fatalf("expected Quiet mode not to create LogFile, stat err=%v", err)
+	}
+
+	// LogFile writes async logs to disk and leaves LogOut untouched.
+	var fileModeStderr bytes.Buffer
+	logPath := filepath.Join(t.TempDir(), "logs", "mcp.log")
+	fileSrv, err := mcpserver.New(mcpserver.Config{
+		Workspaces:     []string{repo},
+		LockWorkspaces: true,
+		ConfigPath:     filepath.Join(t.TempDir(), "mcp.json"),
+		LogOut:         &fileModeStderr,
+		LogFile:        logPath,
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New log-file: %v", err)
+	}
+	var fileOut bytes.Buffer
+	if err := fileSrv.Serve(context.Background(), strings.NewReader(req), &fileOut); err != nil {
+		t.Fatalf("log-file Serve failed: %v", err)
+	}
+	if fileModeStderr.Len() != 0 {
+		t.Fatalf("expected empty LogOut when LogFile is set, got %q", fileModeStderr.String())
+	}
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read LogFile: %v", err)
+	}
+	if !strings.Contains(string(rawLog), "[gbx-mcp] ready") || !strings.Contains(string(rawLog), "[gbx-mcp] initialize") {
+		t.Fatalf("expected ready and initialize entries in LogFile, got:\n%s", string(rawLog))
+	}
+}

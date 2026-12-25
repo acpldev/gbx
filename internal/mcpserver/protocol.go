@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,9 +21,12 @@ import (
 )
 
 const (
-	maxRPCMessageBytes    = 16 << 20 // 16 MiB bound per JSON-RPC frame
-	defaultProtocolVer    = "2025-06-18"
-	initialRootsWaitLimit = 3 * time.Second
+	maxRPCMessageBytes     = 16 << 20 // 16 MiB bound per JSON-RPC frame
+	defaultProtocolVer     = "2025-06-18"
+	initialRootsWaitLimit  = 3 * time.Second
+	defaultLogQueueSize    = 256
+	defaultLogDrainLimit   = 500 * time.Millisecond
+	serveShutdownWaitLimit = 3 * time.Second
 )
 
 var supportedProtocolVersions = map[string]bool{
@@ -50,6 +55,9 @@ type Config struct {
 	BackgroundOnlySet    bool
 	AllowedApps          []string
 	AllowedAppsSet       bool
+	ServeURL             string
+	ServeToken           string
+	ServeSocket          string
 	CUABackend           CUABackend
 	BrowserPageBackend   BrowserPageBackend
 	MobileBackend        MobileBackend
@@ -57,6 +65,8 @@ type Config struct {
 	ConfigPath           string
 	Version              string
 	LogOut               io.Writer
+	Quiet                bool
+	LogFile              string
 	// WatchInterval and ProgressInterval override the mcp.json poll and
 	// long-command progress cadences (tests).
 	WatchInterval    time.Duration
@@ -70,8 +80,7 @@ type Server struct {
 
 	writeMu          sync.Mutex
 	out              io.Writer
-	logMu            sync.Mutex
-	logOut           io.Writer
+	logger           *asyncLogger
 	useContentLength atomic.Bool
 
 	protoVersion      atomic.Value // negotiated protocol version string
@@ -103,8 +112,10 @@ type Server struct {
 	mobile         MobileBackend
 	allowedApps    []string
 	backgroundOnly bool
+	serveBridge    *serveBridge
 
 	refGuard cuaRefGuard
+	winCache cuaWindowCache
 }
 
 type toolHandler func(ctx context.Context, raw json.RawMessage) (string, error)
@@ -265,10 +276,14 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Version == "" {
 		cfg.Version = "dev"
 	}
+	logger, err := newAsyncLogger(cfg)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
 		cfg:               cfg,
 		workspaces:        wm,
-		logOut:            cfg.LogOut,
+		logger:            logger,
 		batchOnlyPinned:   batchPinned,
 		noFileToolsPinned: noFilePinned,
 		pending:           make(map[int64]chan rpcMessage),
@@ -298,6 +313,14 @@ func New(cfg Config) (*Server, error) {
 			s.mobile = mob
 		}
 	}
+	if strings.TrimSpace(cfg.ServeURL) != "" || strings.TrimSpace(cfg.ServeSocket) != "" {
+		bridge, err := newServeBridge(cfg)
+		if err != nil {
+			s.closeLogger()
+			return nil, err
+		}
+		s.serveBridge = bridge
+	}
 	s.batchOnly.Store(cfg.BatchOnly)
 	s.noFileTools.Store(cfg.NoFileTools)
 	s.registerTools()
@@ -308,14 +331,208 @@ func isFileWriteTool(name string) bool {
 	return name == "edit_file" || name == "write_file"
 }
 
+type asyncLogger struct {
+	out        io.Writer
+	closer     io.Closer
+	queueSize  int
+	drainLimit time.Duration
+
+	mu      sync.Mutex
+	ch      chan string
+	done    chan struct{}
+	started bool
+	closed  bool
+
+	dropped         atomic.Uint64
+	droppedReported atomic.Uint64
+}
+
+func expandUserLogPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if trimmed == "~" {
+				return home
+			}
+			return filepath.Join(home, trimmed[2:])
+		}
+	}
+	return filepath.Clean(trimmed)
+}
+
+func newAsyncLogger(cfg Config) (*asyncLogger, error) {
+	if cfg.Quiet {
+		return nil, nil
+	}
+	if logPath := expandUserLogPath(cfg.LogFile); logPath != "" {
+		dir := filepath.Dir(logPath)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("create MCP log directory: %w", err)
+			}
+		}
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("open MCP log file %q: %w", logPath, err)
+		}
+		return &asyncLogger{out: f, closer: f}, nil
+	}
+	if cfg.LogOut == nil {
+		return nil, nil
+	}
+	return &asyncLogger{out: cfg.LogOut}, nil
+}
+
+func (l *asyncLogger) effectiveQueueSize() int {
+	if l.queueSize > 0 {
+		return l.queueSize
+	}
+	return defaultLogQueueSize
+}
+
+func (l *asyncLogger) effectiveDrainLimit() time.Duration {
+	if l.drainLimit > 0 {
+		return l.drainLimit
+	}
+	return defaultLogDrainLimit
+}
+
+func (l *asyncLogger) takeUnreportedDrops() uint64 {
+	total := l.dropped.Load()
+	for {
+		prev := l.droppedReported.Load()
+		if total <= prev {
+			return 0
+		}
+		if l.droppedReported.CompareAndSwap(prev, total) {
+			return total - prev
+		}
+		total = l.dropped.Load()
+	}
+}
+
+func (l *asyncLogger) log(line string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	if !l.started {
+		l.ch = make(chan string, l.effectiveQueueSize())
+		l.done = make(chan struct{})
+		l.started = true
+		go l.run(l.ch, l.done)
+	}
+	select {
+	case l.ch <- line:
+		l.mu.Unlock()
+	default:
+		l.mu.Unlock()
+		l.dropped.Add(1)
+	}
+}
+
+func (l *asyncLogger) run(ch <-chan string, done chan struct{}) {
+	defer close(done)
+	for line := range ch {
+		if dropped := l.takeUnreportedDrops(); dropped > 0 {
+			notice := fmt.Sprintf("[%s] [gbx-mcp] warning: dropped %d log messages (log output backpressure)\n",
+				time.Now().Format("15:04:05.000"), dropped)
+			_, _ = io.WriteString(l.out, notice)
+		}
+		_, _ = io.WriteString(l.out, line)
+	}
+	if dropped := l.takeUnreportedDrops(); dropped > 0 {
+		notice := fmt.Sprintf("[%s] [gbx-mcp] warning: dropped %d log messages (log output backpressure)\n",
+			time.Now().Format("15:04:05.000"), dropped)
+		_, _ = io.WriteString(l.out, notice)
+	}
+	if l.closer != nil {
+		_ = l.closer.Close()
+	}
+}
+
+func (l *asyncLogger) close() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.closed = true
+	started := l.started
+	ch := l.ch
+	done := l.done
+	if started {
+		close(ch)
+	}
+	l.mu.Unlock()
+
+	if !started {
+		if l.closer != nil {
+			_ = l.closer.Close()
+		}
+		return
+	}
+
+	timer := time.NewTimer(l.effectiveDrainLimit())
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
 func (s *Server) logf(format string, args ...any) {
-	s.logMu.Lock()
-	defer s.logMu.Unlock()
-	if s.logOut == nil {
+	if s == nil || s.logger == nil {
 		return
 	}
 	ts := time.Now().Format("15:04:05.000")
-	_, _ = fmt.Fprintf(s.logOut, "[%s] [gbx-mcp] "+format+"\n", append([]any{ts}, args...)...)
+	line := fmt.Sprintf("[%s] [gbx-mcp] "+format+"\n", append([]any{ts}, args...)...)
+	s.logger.log(line)
+}
+
+// DroppedLogs returns the cumulative count of diagnostic log messages dropped
+// because the async log buffer was full (for example, a blocked stderr pipe).
+func (s *Server) DroppedLogs() uint64 {
+	if s == nil || s.logger == nil {
+		return 0
+	}
+	return s.logger.dropped.Load()
+}
+
+func (s *Server) closeLogger() {
+	if s != nil && s.logger != nil {
+		s.logger.close()
+	}
+}
+
+func waitGroupBounded(wg *sync.WaitGroup, limit time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	if limit <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // Serve runs the stdio JSON-RPC loop until in reaches EOF or ctx is cancelled.
@@ -324,9 +541,22 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	s.logf("ready (version=%s workspaces=%d batch_only=%v no_file_tools=%v computer_use=%v computer_use_only=%v background_only=%v lock=%v no_exec=%v)",
 		s.cfg.Version, len(s.workspaces.List()), s.batchOnly.Load(), s.noFileTools.Load(), s.cfg.EnableComputerUse, s.cfg.ComputerUseOnly, s.backgroundOnly, s.cfg.LockWorkspaces, s.cfg.DisableExec)
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer s.cancelAllInFlight()
-	defer s.closeCUA()
+
+	// Defers run in LIFO order on exit:
+	//   1. cancel() + cancelAllInFlight()              (interrupt all RPC contexts)
+	//   2. stopWatch() + <-watchDone                   (stop mcp.json watcher)
+	//   3. closeCUA / closeServeBridge                 (tear down helpers/bridges before wg.Wait so stuck calls cannot block cleanup)
+	//   4. waitGroupBounded(&wg, serveShutdownWaitLimit) (wait for handlers to unwind without deadlocking)
+	//   5. closeLogger()                               (bounded drain/close of async logger)
+	defer s.closeLogger()
+
+	var wg sync.WaitGroup
+	defer waitGroupBounded(&wg, serveShutdownWaitLimit)
+
+	defer func() {
+		s.closeCUA()
+		s.closeServeBridge()
+	}()
 
 	// Unblock reader if context cancels while blocked on pipe/stdio.
 	msgCh := make(chan readResult, 16)
@@ -348,11 +578,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 	}()
 
-	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	// Declared after wg.Wait so it runs first: the watcher stops before the
-	// server waits for in-flight requests.
+	// Declared after backend cleanup so it runs before backends are closed.
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	watchDone := make(chan struct{})
 	go func() {
@@ -362,6 +588,13 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	defer func() {
 		stopWatch()
 		<-watchDone
+	}()
+
+	// Declared last so it runs FIRST on EOF or error: cancels every in-flight
+	// tools/call context immediately so backends and handlers unwind cleanly.
+	defer func() {
+		cancel()
+		s.cancelAllInFlight()
 	}()
 
 	for {
@@ -374,6 +607,21 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			}
 			if res.err != nil {
 				if errors.Is(res.err, io.EOF) {
+					// Give brief one-shot piped calls (e.g. `printf ... | gbx mcp-server`)
+					// a short window to flush responses before cancelling long-running calls.
+					allDone := make(chan struct{})
+					go func() {
+						wg.Wait()
+						close(allDone)
+					}()
+					drain := time.NewTimer(2 * time.Second)
+					select {
+					case <-allDone:
+						drain.Stop()
+					case <-drain.C:
+					case <-ctx.Done():
+						drain.Stop()
+					}
 					return nil
 				}
 				return res.err
@@ -928,6 +1176,13 @@ func (s *Server) hasTool(name string) bool {
 }
 
 func (s *Server) invokeTool(ctx context.Context, name string, args json.RawMessage) (toolOutput, error) {
+	if out, handled, err := s.tryForwardCUATool(ctx, name, args); handled {
+		return out, err
+	}
+	return s.invokeLocalTool(ctx, name, args)
+}
+
+func (s *Server) invokeLocalTool(ctx context.Context, name string, args json.RawMessage) (toolOutput, error) {
 	if rh, ok := s.richToolMap[name]; ok {
 		return rh(ctx, args)
 	}
@@ -937,6 +1192,12 @@ func (s *Server) invokeTool(ctx context.Context, name string, args json.RawMessa
 	}
 	txt, err := h(ctx, args)
 	return toolOutput{Text: txt}, err
+}
+
+func (s *Server) closeServeBridge() {
+	if s.serveBridge != nil {
+		s.serveBridge.Close()
+	}
 }
 
 func (s *Server) closeCUA() {

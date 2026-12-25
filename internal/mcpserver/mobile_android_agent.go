@@ -44,16 +44,18 @@ type androidAgentLine struct {
 }
 
 type execAndroidTouchClient struct {
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	lines  <-chan androidAgentLine
-	done   <-chan struct{}
-	stop   chan struct{}
-	closed bool
-	width  int
-	height int
-	rot    int
+	sem      chan struct{} // 1-slot cancellable command lock ([M-P1-4])
+	stateMu  sync.Mutex
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	lines    <-chan androidAgentLine
+	done     <-chan struct{}
+	stop     chan struct{}
+	closedCh chan struct{}
+	closed   bool
+	width    int
+	height   int
+	rot      int
 }
 
 type androidTailBuffer struct {
@@ -192,12 +194,16 @@ func startExecAndroidTouchClient(ctx context.Context, runner mobileCmdRunner, ad
 		}
 	}(stop)
 
+	sem := make(chan struct{}, 1)
+	sem <- struct{}{}
 	client := &execAndroidTouchClient{
-		cmd:   cmd,
-		stdin: stdin,
-		lines: lines,
-		done:  done,
-		stop:  stop,
+		sem:      sem,
+		cmd:      cmd,
+		stdin:    stdin,
+		lines:    lines,
+		done:     done,
+		stop:     stop,
+		closedCh: make(chan struct{}),
 	}
 
 	// Wait for initial "READY <w> <h> <rot>" banner (skipping harmless ART warning lines).
@@ -236,25 +242,59 @@ func startExecAndroidTouchClient(ctx context.Context, runner mobileCmdRunner, ad
 }
 
 func (c *execAndroidTouchClient) DisplayInfo() (int, int, int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 	return c.width, c.height, c.rot
 }
 
+// acquireCommandLock takes the 1-slot command semaphore. Unlike a sync.Mutex it
+// gives up as soon as ctx is done or the client is closed, so a caller queued
+// behind a stuck command never outlives its own deadline.
+func (c *execAndroidTouchClient) acquireCommandLock(ctx context.Context) error {
+	select {
+	case <-c.closedCh:
+		return errors.New("android touch agent is closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.sem:
+		c.stateMu.Lock()
+		closed := c.closed
+		c.stateMu.Unlock()
+		if closed {
+			c.sem <- struct{}{}
+			return errors.New("android touch agent is closed")
+		}
+		return nil
+	}
+}
+
+func (c *execAndroidTouchClient) releaseCommandLock() {
+	c.sem <- struct{}{}
+}
+
 func (c *execAndroidTouchClient) Command(ctx context.Context, line string) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
+	if err := c.acquireCommandLock(ctx); err != nil {
+		return "", err
+	}
+	defer c.releaseCommandLock()
+
+	c.stateMu.Lock()
+	stdin := c.stdin
+	closed := c.closed
+	c.stateMu.Unlock()
+	if closed || stdin == nil {
 		return "", errors.New("android touch agent is closed")
 	}
-	if _, err := io.WriteString(c.stdin, strings.TrimSpace(line)+"\n"); err != nil {
-		c.closeLocked()
+	if _, err := io.WriteString(stdin, strings.TrimSpace(line)+"\n"); err != nil {
+		_ = c.Close()
 		return "", fmt.Errorf("write to android touch agent: %w", err)
 	}
 	for {
 		select {
+		case <-c.closedCh:
+			return "", errors.New("android touch agent is closed")
 		case <-ctx.Done():
-			c.closeLocked()
+			_ = c.Close()
 			return "", ctx.Err()
 		case msg := <-c.lines:
 			text := strings.TrimSpace(msg.text)
@@ -262,7 +302,9 @@ func (c *execAndroidTouchClient) Command(ctx context.Context, line string) (stri
 				payload := strings.TrimSpace(strings.TrimPrefix(text, "OK"))
 				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(line)), "DISPLAY") {
 					if w, h, rot := parseAgentDisplayTuple(payload); w > 0 && h > 0 {
+						c.stateMu.Lock()
 						c.width, c.height, c.rot = w, h, rot
+						c.stateMu.Unlock()
 					}
 				}
 				return payload, nil
@@ -272,7 +314,7 @@ func (c *execAndroidTouchClient) Command(ctx context.Context, line string) (stri
 				return "", formatAndroidInjectError(errors.New(errMsg))
 			}
 			if msg.err != nil {
-				c.closeLocked()
+				_ = c.Close()
 				return "", fmt.Errorf("android touch agent terminated unexpectedly: %w", msg.err)
 			}
 		}
@@ -280,51 +322,55 @@ func (c *execAndroidTouchClient) Command(ctx context.Context, line string) (stri
 }
 
 func (c *execAndroidTouchClient) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closeLocked()
-	return nil
-}
-
-func (c *execAndroidTouchClient) closeLocked() {
+	c.stateMu.Lock()
 	if c.closed {
-		return
+		c.stateMu.Unlock()
+		return nil
 	}
 	c.closed = true
-	if c.stdin != nil {
-		_, _ = io.WriteString(c.stdin, "QUIT\n")
-		_ = c.stdin.Close()
-		c.stdin = nil
+	if c.closedCh != nil {
+		close(c.closedCh)
 	}
-	if c.stop != nil {
-		close(c.stop)
-		c.stop = nil
+	stdin := c.stdin
+	c.stdin = nil
+	stop := c.stop
+	c.stop = nil
+	cmd := c.cmd
+	done := c.done
+	c.stateMu.Unlock()
+
+	if stdin != nil {
+		_, _ = io.WriteString(stdin, "QUIT\n")
+		_ = stdin.Close()
 	}
-	if c.cmd != nil && c.cmd.Process != nil {
+	if stop != nil {
+		close(stop)
+	}
+	if cmd != nil && cmd.Process != nil {
 		// Wait for the stdout reader goroutine to stop before calling cmd.Wait()
 		// (required by os/exec.StdoutPipe). If the child stays silent and keeps
 		// stdout open, kill the process tree so ReadString receives EOF.
-		if c.done != nil {
+		if done != nil {
 			grace := time.NewTimer(200 * time.Millisecond)
 			select {
-			case <-c.done:
+			case <-done:
 				grace.Stop()
 			case <-grace.C:
-				process.KillTree(c.cmd)
+				process.KillTree(cmd)
 				killWait := time.NewTimer(500 * time.Millisecond)
 				select {
-				case <-c.done:
+				case <-done:
 					killWait.Stop()
 				case <-killWait.C:
 				}
 			}
 		}
-		// Closing c.stop may let the reader exit while a misbehaving child is
+		// Closing stop may let the reader exit while a misbehaving child is
 		// still running (for example flooding stdout while ignoring QUIT). Bound
 		// cmd.Wait() with a short grace window and kill the process tree if needed.
 		waitDone := make(chan struct{})
 		go func() {
-			_ = c.cmd.Wait()
+			_ = cmd.Wait()
 			close(waitDone)
 		}()
 		waitGrace := time.NewTimer(200 * time.Millisecond)
@@ -332,10 +378,11 @@ func (c *execAndroidTouchClient) closeLocked() {
 		case <-waitDone:
 			waitGrace.Stop()
 		case <-waitGrace.C:
-			process.KillTree(c.cmd)
+			process.KillTree(cmd)
 			<-waitDone
 		}
 	}
+	return nil
 }
 
 func parseAgentDisplayTuple(s string) (int, int, int) {

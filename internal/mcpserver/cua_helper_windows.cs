@@ -291,7 +291,7 @@ namespace GbxWindowsCua
             "move_window", "resize_window", "minimize_window", "unminimize_window", "close_window",
             "open_app", "quit_app",
             "click", "double_click", "right_click", "move", "drag", "scroll",
-            "type", "hotkey", "wait"
+            "type", "hotkey", "key", "wait"
         };
 
         private static readonly HashSet<string> BlockedApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -372,6 +372,8 @@ namespace GbxWindowsCua
                         case "act":
                             result = HandleAct(p);
                             break;
+                        case "ocr_image":
+                            throw new Exception("host-native OCR (op=ocr_image) is currently implemented via Apple Vision on macOS; on Windows hosts use mobile_inspect or mobile_screenshot(detect_visual=true)");
                         case "selftest":
                             result = HandleSelfTest();
                             break;
@@ -419,6 +421,7 @@ namespace GbxWindowsCua
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["accessibility"] = true;
             res["screen_recording"] = true;
+            res["helper_pid"] = Process.GetCurrentProcess().Id;
             res["frontmost_app"] = front;
             return res;
         }
@@ -693,11 +696,30 @@ namespace GbxWindowsCua
             return list;
         }
 
+        private static bool MatchesTitleSelector(string winTitle, string exactTitle, string containsTitle)
+        {
+            string exact = (exactTitle ?? "").Trim();
+            string sub = (containsTitle ?? "").Trim();
+            string wt = (winTitle ?? "").Trim();
+            if (exact.Length > 0 && !string.Equals(wt, exact, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (sub.Length > 0 && wt.ToLowerInvariant().IndexOf(sub.ToLowerInvariant()) < 0)
+            {
+                return false;
+            }
+            return true;
+        }
+
         private static WindowEntry ResolveTargetWindow(Dictionary<string, object> p, List<string> allowed, bool requireMatch)
         {
             long wid = GetLong(p, "window_id", 0);
             int pid = GetInt(p, "pid", 0);
             string app = GetString(p, "app", "").Trim();
+            string exactTitle = GetString(p, "title", "").Trim();
+            string containsTitle = GetString(p, "title_contains", "").Trim();
+            bool hasTitle = exactTitle.Length > 0 || containsTitle.Length > 0;
             List<WindowEntry> all = EnumerateWindows(true, "", allowed);
 
             if (wid != 0)
@@ -707,6 +729,17 @@ namespace GbxWindowsCua
                     if (all[i].WindowId == wid)
                     {
                         return all[i];
+                    }
+                }
+                if (hasTitle)
+                {
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        WindowEntry w = all[i];
+                        if (w.WindowId != wid && (pid <= 0 || w.Pid == pid) && MatchesTitleSelector(w.Title, exactTitle, containsTitle))
+                        {
+                            return w;
+                        }
                     }
                 }
                 if (requireMatch)
@@ -720,7 +753,7 @@ namespace GbxWindowsCua
                 WindowEntry best = null;
                 for (int i = 0; i < all.Count; i++)
                 {
-                    if (all[i].Pid == pid)
+                    if (all[i].Pid == pid && (!hasTitle || MatchesTitleSelector(all[i].Title, exactTitle, containsTitle)))
                     {
                         if (best == null || all[i].IsOnScreen)
                         {
@@ -753,9 +786,10 @@ namespace GbxWindowsCua
                 for (int i = 0; i < all.Count; i++)
                 {
                     WindowEntry w = all[i];
-                    if (string.Equals(w.App, app, StringComparison.OrdinalIgnoreCase) ||
+                    if ((string.Equals(w.App, app, StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(w.BundleName, app, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(w.BundleId, app, StringComparison.OrdinalIgnoreCase))
+                        string.Equals(w.BundleId, app, StringComparison.OrdinalIgnoreCase)) &&
+                        (!hasTitle || MatchesTitleSelector(w.Title, exactTitle, containsTitle)))
                     {
                         if (best == null || w.IsOnScreen)
                         {
@@ -772,9 +806,10 @@ namespace GbxWindowsCua
                     for (int i = 0; i < all.Count; i++)
                     {
                         WindowEntry w = all[i];
-                        if (w.App.ToLowerInvariant().IndexOf(lower) >= 0 ||
+                        if ((w.App.ToLowerInvariant().IndexOf(lower) >= 0 ||
                             w.BundleId.IndexOf(lower) >= 0 ||
-                            w.Title.ToLowerInvariant().IndexOf(lower) >= 0)
+                            w.Title.ToLowerInvariant().IndexOf(lower) >= 0) &&
+                            (!hasTitle || MatchesTitleSelector(w.Title, exactTitle, containsTitle)))
                         {
                             best = w;
                             if (w.IsOnScreen)
@@ -791,6 +826,34 @@ namespace GbxWindowsCua
                 if (requireMatch)
                 {
                     throw new Exception("no window found matching app '" + app + "'");
+                }
+                return null;
+            }
+            if (hasTitle)
+            {
+                WindowEntry best = null;
+                for (int i = 0; i < all.Count; i++)
+                {
+                    WindowEntry w = all[i];
+                    if (MatchesTitleSelector(w.Title, exactTitle, containsTitle))
+                    {
+                        if (best == null || w.IsOnScreen)
+                        {
+                            best = w;
+                            if (best.IsOnScreen)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (best != null)
+                {
+                    return best;
+                }
+                if (requireMatch)
+                {
+                    throw new Exception("no window found matching title selector");
                 }
                 return null;
             }
@@ -828,6 +891,7 @@ namespace GbxWindowsCua
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["accessibility"] = true;
             res["screen_recording"] = true;
+            res["helper_pid"] = Process.GetCurrentProcess().Id;
             res["windows"] = winMaps;
             return res;
         }
@@ -1917,6 +1981,39 @@ namespace GbxWindowsCua
                 sy = (int)Math.Round(_lastShot.OriginY + _lastShot.CropY + y * _lastShot.ScaleY);
                 return;
             }
+            if (space == "percent" || space == "fraction")
+            {
+                if (win == null || win.Width <= 0 || win.Height <= 0)
+                {
+                    throw new Exception("coord_space='" + space + "' requires a target window with non-empty bounds");
+                }
+                double div = 1.0;
+                if (space == "percent")
+                {
+                    double explicitDiv = GetDouble(p, "percent_divisor", 0);
+                    if (explicitDiv > 0)
+                    {
+                        div = explicitDiv;
+                    }
+                    else
+                    {
+                        string[] keys = new string[] { "x", "y", "from_x", "from_y", "to_x", "to_y", "dx", "dy" };
+                        double maxAbs = 0;
+                        for (int ki = 0; ki < keys.Length; ki++)
+                        {
+                            if (p.ContainsKey(keys[ki]))
+                            {
+                                double av = Math.Abs(GetDouble(p, keys[ki], 0));
+                                if (av > maxAbs) maxAbs = av;
+                            }
+                        }
+                        div = maxAbs > 1.0 ? 100.0 : 1.0;
+                    }
+                }
+                sx = (int)Math.Round(win.X + (x / div) * win.Width);
+                sy = (int)Math.Round(win.Y + (y / div) * win.Height);
+                return;
+            }
             if (space == "window")
             {
                 if (win == null)
@@ -2763,6 +2860,7 @@ namespace GbxWindowsCua
                                     }
                                 }
                                 method = "foreground_clipboard_paste";
+                                detail["clipboard_used"] = true;
                             }
                             else
                             {
@@ -2778,9 +2876,15 @@ namespace GbxWindowsCua
                         break;
                     }
                     case "hotkey":
+                    case "key":
                     {
                         List<string> keys = GetStringList(p, "keys");
-                        if (keys.Count == 0) throw new Exception("hotkey requires non-empty 'keys'");
+                        if (keys.Count == 0)
+                        {
+                            string single = GetString(p, "key", "").Trim();
+                            if (single.Length > 0) keys.Add(single);
+                        }
+                        if (keys.Count == 0) throw new Exception(action + " requires non-empty 'keys' or 'key'");
                         List<ushort> vks = new List<ushort>(keys.Count);
                         for (int i = 0; i < keys.Count; i++)
                         {
@@ -2790,7 +2894,7 @@ namespace GbxWindowsCua
                         {
                             if (win == null)
                             {
-                                throw new Exception("background hotkey requires a target window");
+                                throw new Exception("background " + action + " requires a target window");
                             }
                             if (vks.Count == 1)
                             {
@@ -2875,7 +2979,7 @@ namespace GbxWindowsCua
                     }
                     default:
                     {
-                        string hint = action == "key" ? " (did you mean 'hotkey'?)" : "";
+                        string hint = (action == "shortcut" || action == "press_key") ? " (did you mean 'key' or 'hotkey'?)" : "";
                         throw new Exception("unsupported action '" + action + "'" + hint + "; valid actions: " + string.Join(", ", ValidActions));
                     }
                 }
@@ -2896,8 +3000,13 @@ namespace GbxWindowsCua
             bool screenshotAfter = GetBool(p, "screenshot_after", false);
             if ((inspectAfter || screenshotAfter) && action != "wait")
             {
-                int settle = ClampInt(GetInt(p, "wait_ms", 120), 0, 5000);
-                if (settle > 0) Thread.Sleep(settle);
+                bool hasExplicitWait = p != null && p.ContainsKey("wait_ms");
+                int settle = ClampInt(GetInt(p, "wait_ms", 120), 0, 10000);
+                if (settle > 0)
+                {
+                    Thread.Sleep(settle);
+                    if (hasExplicitWait) detail["settled_ms"] = settle;
+                }
             }
 
             bool usedForeground = didForeground || didMoveCursor || action == "activate" || action == "raise" || action == "move" || action == "drag";

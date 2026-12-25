@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 // CUABackend executes native desktop inspection and input actions for the
@@ -67,7 +70,7 @@ var validUIActActions = []string{
 	"move_window", "resize_window", "minimize_window", "unminimize_window", "close_window",
 	"open_app", "quit_app",
 	"click", "double_click", "right_click", "move", "drag", "scroll",
-	"type", "hotkey", "wait",
+	"type", "hotkey", "key", "wait",
 }
 
 var validUIActActionSet = func() map[string]bool {
@@ -124,17 +127,26 @@ func (s *Server) isAppAllowed(appName, bundleName, bundleID string) bool {
 	return false
 }
 
+type cuaOccludingWindow struct {
+	WindowID int    `json:"window_id"`
+	PID      int    `json:"pid"`
+	App      string `json:"app"`
+	BundleID string `json:"bundle_id"`
+}
+
 type cuaWindowInfo struct {
-	WindowID     int     `json:"window_id"`
-	PID          int     `json:"pid"`
-	App          string  `json:"app"`
-	BundleName   string  `json:"bundle_name,omitempty"`
-	BundleID     string  `json:"bundle_id"`
-	Title        string  `json:"title"`
-	Frontmost    bool    `json:"frontmost"`
-	IsOnScreen   bool    `json:"is_on_screen"`
-	Layer        int     `json:"layer"`
-	DisplayScale float64 `json:"display_scale"`
+	WindowID     int                 `json:"window_id"`
+	PID          int                 `json:"pid"`
+	App          string              `json:"app"`
+	BundleName   string              `json:"bundle_name,omitempty"`
+	BundleID     string              `json:"bundle_id"`
+	Title        string              `json:"title"`
+	Frontmost    bool                `json:"frontmost"`
+	IsOnScreen   bool                `json:"is_on_screen"`
+	Layer        int                 `json:"layer"`
+	ZOrder       *int                `json:"z_order,omitempty"`
+	OccludedBy   *cuaOccludingWindow `json:"occluded_by,omitempty"`
+	DisplayScale float64             `json:"display_scale"`
 	Bounds       struct {
 		X      float64 `json:"x"`
 		Y      float64 `json:"y"`
@@ -149,6 +161,7 @@ type uiListWindowsArgs struct {
 	App              string `json:"app"`
 	IncludeOffscreen bool   `json:"include_offscreen"`
 	IncludeSmall     bool   `json:"include_small"`
+	IncludeFloating  bool   `json:"include_floating"`
 }
 
 type uiInspectArgs struct {
@@ -156,6 +169,8 @@ type uiInspectArgs struct {
 	WindowID           *int   `json:"window_id"`
 	App                string `json:"app"`
 	PID                *int   `json:"pid"`
+	Title              string `json:"title"`
+	TitleContains      string `json:"title_contains"`
 	Query              string `json:"query"`
 	InteractiveOnly    *bool  `json:"interactive_only"`
 	IncludeMenus       *bool  `json:"include_menus"`
@@ -180,6 +195,8 @@ type uiScreenshotArgs struct {
 	WindowID        *int         `json:"window_id"`
 	App             string       `json:"app"`
 	PID             *int         `json:"pid"`
+	Title           string       `json:"title"`
+	TitleContains   string       `json:"title_contains"`
 	FullScreen      bool         `json:"full_screen"`
 	Annotate        bool         `json:"annotate"`
 	InteractiveOnly *bool        `json:"interactive_only"`
@@ -189,48 +206,63 @@ type uiScreenshotArgs struct {
 	MaxDim          *int         `json:"max_dim"`
 	Format          string       `json:"format"`
 	Quality         *float64     `json:"quality"`
+	Engine          string       `json:"engine"`
+	SaveTemp        bool         `json:"save_temp"`
+	OutputPath      string       `json:"output_path"`
 	BackgroundOnly  *bool        `json:"background_only"`
 }
 
 type uiActArgs struct {
-	Action          string   `json:"action"`
-	Ref             string   `json:"ref"`
-	WindowID        *int     `json:"window_id"`
-	PID             *int     `json:"pid"`
-	App             string   `json:"app"`
-	CoordSpace      string   `json:"coord_space"`
-	X               *float64 `json:"x"`
-	Y               *float64 `json:"y"`
-	Width           *float64 `json:"width"`
-	Height          *float64 `json:"height"`
-	FromX           *float64 `json:"from_x"`
-	FromY           *float64 `json:"from_y"`
-	ToX             *float64 `json:"to_x"`
-	ToY             *float64 `json:"to_y"`
-	DX              *float64 `json:"dx"`
-	DY              *float64 `json:"dy"`
-	Text            string   `json:"text"`
-	Method          string   `json:"method"`
-	Clear           *bool    `json:"clear"`
-	PressEnter      *bool    `json:"press_enter"`
-	Keys            []string `json:"keys"`
-	Modifiers       []string `json:"modifiers"`
-	MenuPath        []string `json:"menu_path"`
-	Background      *bool    `json:"background"`
-	BackgroundOnly  *bool    `json:"background_only"`
-	Activate        *bool    `json:"activate"`
-	RestoreFocus    *bool    `json:"restore_focus"`
-	RestoreCursor   *bool    `json:"restore_cursor"`
-	FallbackClick   *bool    `json:"fallback_click"`
-	HoldMS          *int     `json:"hold_ms"`
-	DurationMS      *int     `json:"duration_ms"`
-	WaitMS          *int     `json:"wait_ms"`
-	WaitForQuery    string   `json:"wait_for_query"`
-	WaitUntil       string   `json:"wait_until"`
-	TimeoutMS       *int     `json:"timeout_ms"`
-	InspectAfter    bool     `json:"inspect_after"`
-	ScreenshotAfter bool     `json:"screenshot_after"`
-	FullScreen      bool     `json:"full_screen"`
+	Action             string   `json:"action"`
+	Ref                string   `json:"ref"`
+	WindowID           *int     `json:"window_id"`
+	PID                *int     `json:"pid"`
+	App                string   `json:"app"`
+	Title              string   `json:"title"`
+	TitleContains      string   `json:"title_contains"`
+	CoordSpace         string   `json:"coord_space"`
+	X                  *float64 `json:"x"`
+	Y                  *float64 `json:"y"`
+	Width              *float64 `json:"width"`
+	Height             *float64 `json:"height"`
+	FromX              *float64 `json:"from_x"`
+	FromY              *float64 `json:"from_y"`
+	ToX                *float64 `json:"to_x"`
+	ToY                *float64 `json:"to_y"`
+	DX                 *float64 `json:"dx"`
+	DY                 *float64 `json:"dy"`
+	Steps              *int     `json:"steps"`
+	Unit               string   `json:"unit"`
+	VerifyChange       *bool    `json:"verify_change"`
+	FallbackForeground *bool    `json:"fallback_foreground"`
+	Text               string   `json:"text"`
+	Method             string   `json:"method"`
+	Clear              *bool    `json:"clear"`
+	PressEnter         *bool    `json:"press_enter"`
+	Key                string   `json:"key"`
+	Keys               []string `json:"keys"`
+	Modifiers          []string `json:"modifiers"`
+	MenuPath           []string `json:"menu_path"`
+	Background         *bool    `json:"background"`
+	BackgroundOnly     *bool    `json:"background_only"`
+	Activate           *bool    `json:"activate"`
+	OnOccluded         string   `json:"on_occluded"`
+	RestoreFocus       *bool    `json:"restore_focus"`
+	RestoreCursor      *bool    `json:"restore_cursor"`
+	FallbackClick      *bool    `json:"fallback_click"`
+	HoldMS             *int     `json:"hold_ms"`
+	DurationMS         *int     `json:"duration_ms"`
+	WaitMS             *int     `json:"wait_ms"`
+	WaitFor            string   `json:"wait_for"`
+	WaitForQuery       string   `json:"wait_for_query"`
+	WaitUntil          string   `json:"wait_until"`
+	Threshold          *float64 `json:"threshold"`
+	StableMS           *int     `json:"stable_ms"`
+	PollMS             *int     `json:"poll_ms"`
+	TimeoutMS          *int     `json:"timeout_ms"`
+	InspectAfter       bool     `json:"inspect_after"`
+	ScreenshotAfter    bool     `json:"screenshot_after"`
+	FullScreen         bool     `json:"full_screen"`
 }
 
 func decodeStrictCUAArgs(raw json.RawMessage, dst any) error {
@@ -253,7 +285,7 @@ func decodeStrictCUAArgs(raw json.RawMessage, dst any) error {
 func (s *Server) registerCUATools() {
 	s.addTool(ToolDef{
 		Name:        "ui_list_windows",
-		Description: "List visible macOS / Windows desktop windows (with window_id, app, bundle_id, title, bounds, display_scale) and check Accessibility / UI Automation permission status. Always start desktop automation here.",
+		Description: "List visible macOS / Windows desktop windows (with window_id, app, bundle_id, title, bounds, z_order, occluded_by, display_scale, screen_locked, frontmost_app, helper_pid, helper_generation) and check Accessibility / UI Automation permission status. Always start desktop automation here.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"app": {
 				Type:        "string",
@@ -266,6 +298,10 @@ func (s *Server) registerCUATools() {
 			"include_small": {
 				Type:        "boolean",
 				Description: "Include small utility/popover windows under 30x30 points (default false).",
+			},
+			"include_floating": {
+				Type:        "boolean",
+				Description: "Include floating/overlay windows with layer > 0 (default false).",
 			},
 		}),
 		Annotations: readOnlyAnnotations("List Desktop Windows"),
@@ -291,6 +327,14 @@ func (s *Server) registerCUATools() {
 			"pid": {
 				Type:        "integer",
 				Description: "Target process ID when window_id is omitted.",
+			},
+			"title": {
+				Type:        "string",
+				Description: "Optional exact case-insensitive window title selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
+			},
+			"title_contains": {
+				Type:        "string",
+				Description: "Optional case-insensitive window title substring selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
 			},
 			"query": {
 				Type:        "string",
@@ -348,6 +392,14 @@ func (s *Server) registerCUATools() {
 				Type:        "integer",
 				Description: "Target process ID when window_id is omitted.",
 			},
+			"title": {
+				Type:        "string",
+				Description: "Optional exact case-insensitive window title selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
+			},
+			"title_contains": {
+				Type:        "string",
+				Description: "Optional case-insensitive window title substring selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
+			},
 			"full_screen": {
 				Type:        "boolean",
 				Description: "Capture the main display instead of a single window (disabled when --allow-app restricts apps; automatically masks visible sensitive system/auth windows).",
@@ -391,6 +443,19 @@ func (s *Server) registerCUATools() {
 				Type:        "number",
 				Description: "JPEG encoding quality between 0.3 and 1.0 (default 0.85).",
 			},
+			"engine": {
+				Type:        "string",
+				Description: "Capture engine: 'auto' (default: ScreenCaptureKit with automatic blank-frame fallback to screencapture), 'screencapturekit', or 'screencapture'.",
+				Enum:        []string{"auto", "screencapturekit", "screencapture"},
+			},
+			"save_temp": {
+				Type:        "boolean",
+				Description: "Save the encoded screenshot to a temporary file and return saved_path (default false).",
+			},
+			"output_path": {
+				Type:        "string",
+				Description: "Optional absolute regular file path to save the encoded screenshot to (rejects symlinks, directories, and '..' traversal segments).",
+			},
 			"background_only": {
 				Type:        "boolean",
 				Description: "Require strictly background capture for this call (cannot disable server --background-only).",
@@ -401,7 +466,7 @@ func (s *Server) registerCUATools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_act",
-		Description: "Perform a desktop UI action on macOS or Windows. Background-first by default: prefers Accessibility / UI Automation actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles (prefer sN:eM) or window_id, background AX/UIA hit-testing for coordinate 'click' (with automatic overlapping renderer PID discovery and one-shot tree-rebuild retry; on macOS, custom-drawn points without an AX element return an actionable error instead of silently dropping cg_pid mouse events), background menu shortcuts for 'hotkey', and PID/window-targeted 'type'/'scroll'. Pass background_only=true per call (or server --background-only) to strictly forbid foreground activation/HID. Actions requiring foreground HID ('drag', 'move', or background=false/activate=true) report foreground_required=true and automatically restore focus/cursor by default. Supports 'drag' with either (from_x, from_y, to_x, to_y) or (x, y, dx, dy), plus screenshot_after/inspect_after.",
+		Description: "Perform a desktop UI action on macOS or Windows. Background-first by default: prefers Accessibility / UI Automation actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles (prefer sN:eM) or window_id, background AX/UIA hit-testing for coordinate 'click' (with automatic overlapping renderer PID discovery and one-shot tree-rebuild retry; on macOS, custom-drawn points without an AX element return an actionable error instead of silently dropping cg_pid mouse events), background menu shortcuts for 'hotkey'/'key', and PID/window-targeted 'type'/'scroll'. Pass background_only=true per call (or server --background-only) to strictly forbid foreground activation/HID. Actions requiring foreground HID ('drag', 'move', or background=false/activate=true) report foreground_required=true and automatically restore focus/cursor by default. Supports coord_space='window'|'image'|'screen'|'percent'|'fraction', title/title_contains window rebinding, visual frame-diff wait_for='stable'|'change'|'settle', 'drag' with either (from_x, from_y, to_x, to_y) or (x, y, dx, dy), plus screenshot_after/inspect_after.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
@@ -424,10 +489,18 @@ func (s *Server) registerCUATools() {
 				Type:        "string",
 				Description: "Target application name or bundle_id.",
 			},
+			"title": {
+				Type:        "string",
+				Description: "Optional exact case-insensitive window title selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
+			},
+			"title_contains": {
+				Type:        "string",
+				Description: "Optional case-insensitive window title substring selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
+			},
 			"coord_space": {
 				Type:        "string",
-				Description: "Coordinate system for x/y: 'window' (default when window_id/app set), 'image' (pixels on last ui_screenshot; rejected if window moved/resized), or 'screen' (global logical points).",
-				Enum:        []string{"window", "image", "screen"},
+				Description: "Coordinate system for x/y: 'window' (default when window_id/app set), 'image' (pixels on last ui_screenshot; rejected if window moved/resized), 'screen' (global logical points), 'percent' (window-relative 0..100 if any value > 1, else 0..1), or 'fraction' (window-relative 0..1).",
+				Enum:        []string{"window", "image", "screen", "percent", "fraction"},
 			},
 			"x": {
 				Type:        "number",
@@ -445,7 +518,21 @@ func (s *Server) registerCUATools() {
 			"to_y":   {Type: "number", Description: "Drag end Y in coord_space."},
 			"dx":     {Type: "number", Description: "Horizontal scroll lines (for action='scroll') or drag X delta (for action='drag' with x/y)."},
 			"dy":     {Type: "number", Description: "Vertical scroll lines (negative = scroll down, positive = scroll up) or drag Y delta (for action='drag' with x/y)."},
-			"text":   {Type: "string", Description: "UTF-8/CJK text for 'set_value' or 'type'."},
+			"steps":  {Type: "integer", Description: "For action='scroll', split dx/dy across N incremental scroll events (default 1, range 1-30)."},
+			"unit": {
+				Type:        "string",
+				Description: "Scroll delta unit for action='scroll': 'line' (default) or 'pixel'.",
+				Enum:        []string{"line", "pixel"},
+			},
+			"verify_change": {
+				Type:        "boolean",
+				Description: "For action='scroll', compare lightweight before/after window pixel fingerprints and report scrolled=true/false (default false).",
+			},
+			"fallback_foreground": {
+				Type:        "boolean",
+				Description: "For background action='scroll' (when not in background_only mode), automatically fall back to foreground HID scroll if background scroll did not move the content (default false; implies verify_change=true).",
+			},
+			"text": {Type: "string", Description: "UTF-8/CJK text for 'set_value' or 'type'."},
 			"method": {
 				Type:        "string",
 				Description: "Text entry strategy for 'type': 'auto' (default: AX/UIA value -> PID/WM_CHAR unicode keystrokes in background, or paste in foreground), 'keystrokes', or 'paste' (foreground clipboard paste; blocked in --background-only mode).",
@@ -453,9 +540,13 @@ func (s *Server) registerCUATools() {
 			},
 			"clear":       {Type: "boolean", Description: "Clear existing text before typing/setting value."},
 			"press_enter": {Type: "boolean", Description: "Send Enter/Confirm after setting value or typing."},
+			"key": {
+				Type:        "string",
+				Description: "Single key name for action='key' or 'hotkey' (e.g. 'enter', 'escape', 'tab', 'space', 'backspace', 'up', 'down'); normalized into keys=[key] when keys is omitted.",
+			},
 			"keys": {
 				Type:        "array",
-				Description: "Key chord for 'hotkey', e.g. ['cmd','l'], ['cmd','shift','g'], ['enter'], ['escape'].",
+				Description: "Key chord for 'hotkey' or 'key', e.g. ['cmd','l'], ['cmd','shift','g'], ['enter'], ['escape'].",
 				Items:       &JSONSchema{Type: "string"},
 			},
 			"modifiers": {
@@ -480,6 +571,11 @@ func (s *Server) registerCUATools() {
 				Type:        "boolean",
 				Description: "Explicitly bring the target app to the foreground before acting (default false; blocked in --background-only mode).",
 			},
+			"on_occluded": {
+				Type:        "string",
+				Description: "Occlusion policy for foreground HID actions targeting a window: 'raise' (default: raise the target window, re-verify occlusion, and abort with an error if still occluded), 'error' (abort immediately without raising), or 'warn' (legacy best-effort delivery with occluded=true warning).",
+				Enum:        []string{"raise", "error", "warn"},
+			},
 			"restore_focus": {
 				Type:        "boolean",
 				Description: "Restore the previously active application after a foreground action finishes (default true when foreground activation occurs, except for activate/raise/open_app).",
@@ -502,7 +598,12 @@ func (s *Server) registerCUATools() {
 			},
 			"wait_ms": {
 				Type:        "integer",
-				Description: "Wait duration in ms (for action='wait', max 10000; or post-action settle delay, default 120).",
+				Description: "Wait duration in ms (for action='wait', max 10000; or post-action settle delay, max 10000, reported as settled_ms).",
+			},
+			"wait_for": {
+				Type:        "string",
+				Description: "For action='wait', visual window frame-diff wait mode: 'stable' (wait until target window stops animating for stable_ms), 'change' (wait until window visual change exceeds threshold), or 'settle' (wait for change first, then stability).",
+				Enum:        []string{"stable", "change", "settle"},
 			},
 			"wait_for_query": {
 				Type:        "string",
@@ -513,7 +614,19 @@ func (s *Server) registerCUATools() {
 				Description: "Condition for wait_for_query: 'present' (default) or 'gone'.",
 				Enum:        []string{"present", "gone"},
 			},
-			"timeout_ms":       {Type: "integer", Description: "Timeout in ms for wait_for_query (default 5000, max 15000)."},
+			"threshold": {
+				Type:        "number",
+				Description: "Normalized frame-diff threshold (0.0005..0.5, default 0.012) for wait_for='stable'|'change'|'settle'.",
+			},
+			"stable_ms": {
+				Type:        "integer",
+				Description: "Continuous quiet window in ms required for wait_for='stable'|'settle' (default 500, range 100-5000).",
+			},
+			"poll_ms": {
+				Type:        "integer",
+				Description: "Frame polling interval in ms for wait_for='stable'|'change'|'settle' (default 180, range 50-1000).",
+			},
+			"timeout_ms":       {Type: "integer", Description: "Timeout in ms for wait_for / wait_for_query (default 5000, max 15000)."},
 			"inspect_after":    {Type: "boolean", Description: "Return updated ui_inspect nodes after the action."},
 			"screenshot_after": {Type: "boolean", Description: "Capture and return updated window screenshot after the action."},
 			"full_screen":      {Type: "boolean", Description: "When screenshot_after=true, capture full screen (disabled under --allow-app)."},
@@ -564,22 +677,126 @@ func (s *Server) isSnapshotRefBlocked(ref string) bool {
 	return s.refGuard.IsBlocked(s.cuaGeneration(), ref)
 }
 
-func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, app string, pid int) (*cuaWindowInfo, error) {
+func matchesCUAWindowTitle(w cuaWindowInfo, title, titleContains string) bool {
+	exact := strings.TrimSpace(title)
+	sub := strings.TrimSpace(titleContains)
+	if exact != "" && !strings.EqualFold(strings.TrimSpace(w.Title), exact) {
+		return false
+	}
+	if sub != "" && !strings.Contains(strings.ToLower(w.Title), strings.ToLower(sub)) {
+		return false
+	}
+	return true
+}
+
+func matchesCUAAppHint(w cuaWindowInfo, app string) bool {
+	lower := strings.ToLower(strings.TrimSpace(app))
+	if lower == "" {
+		return true
+	}
+	return strings.ToLower(w.App) == lower ||
+		strings.ToLower(w.BundleName) == lower ||
+		strings.ToLower(w.BundleID) == lower ||
+		strings.Contains(strings.ToLower(w.App), lower) ||
+		strings.Contains(strings.ToLower(w.BundleName), lower) ||
+		strings.Contains(strings.ToLower(w.BundleID), lower)
+}
+
+func (s *Server) validateWindowAppPolicy(target *cuaWindowInfo) error {
+	if target == nil {
+		if len(s.allowedApps) > 0 {
+			return fmt.Errorf("no permitted window found for --allow-app (%s)", strings.Join(s.allowedApps, ", "))
+		}
+		return nil
+	}
+	if isBlockedCUAApp(target.App, target.BundleID) || isBlockedCUAApp(target.BundleName, target.BundleID) {
+		return fmt.Errorf("access to sensitive system application %q (%s) is blocked", target.App, target.BundleID)
+	}
+	if !s.isAppAllowed(target.App, target.BundleName, target.BundleID) {
+		return fmt.Errorf("application %q (%s) is not permitted by --allow-app (%s)", target.App, target.BundleID, strings.Join(s.allowedApps, ", "))
+	}
+	return nil
+}
+
+func isCUAWindowNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "window_id") && strings.Contains(lower, "not found")
+}
+
+func (s *Server) findReboundWindow(windows []cuaWindowInfo, oldWID int, appHint string, pid int, title, titleContains string) *cuaWindowInfo {
+	if strings.TrimSpace(title) == "" && strings.TrimSpace(titleContains) == "" {
+		return nil
+	}
+	var best *cuaWindowInfo
+	for i := range windows {
+		w := &windows[i]
+		if w.WindowID <= 0 || w.WindowID == oldWID {
+			continue
+		}
+		if !s.isAppAllowed(w.App, w.BundleName, w.BundleID) {
+			continue
+		}
+		if pid > 0 && w.PID != pid {
+			continue
+		}
+		if strings.TrimSpace(appHint) != "" && !matchesCUAAppHint(*w, appHint) {
+			continue
+		}
+		if !matchesCUAWindowTitle(*w, title, titleContains) {
+			continue
+		}
+		if best == nil || (w.IsOnScreen && !best.IsOnScreen) || (w.Frontmost && !best.Frontmost) {
+			best = w
+		}
+	}
+	return best
+}
+
+func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, app string, pid int, title string, titleContains string) (*cuaWindowInfo, bool, error) {
 	// Reject explicitly blocked app names up front.
 	if app != "" && isBlockedCUAApp(app, app) {
-		return nil, fmt.Errorf("access to sensitive system application %q is blocked", app)
+		return nil, false, fmt.Errorf("access to sensitive system application %q is blocked", app)
 	}
-	raw, err := s.callCUA(ctx, "list_windows", map[string]any{"include_offscreen": true})
+	gen := s.cuaGeneration()
+	hasTitleFilter := strings.TrimSpace(title) != "" || strings.TrimSpace(titleContains) != ""
+	var prevCachedApp string
+
+	// [D-P1-4] Fast O(1) window cache check when window_id > 0: avoids a redundant
+	// full-machine list_windows IPC before every ui_act / ui_screenshot / ui_inspect.
+	if windowID > 0 {
+		if cached, ok := s.winCache.Lookup(gen, windowID); ok {
+			if err := s.validateWindowAppPolicy(&cached); err != nil {
+				return nil, false, err
+			}
+			prevCachedApp = firstNonEmptyCUA(cached.BundleID, cached.App)
+			if !hasTitleFilter || matchesCUAWindowTitle(cached, title, titleContains) {
+				return &cached, false, nil
+			}
+		}
+	}
+
+	listParams := map[string]any{"include_offscreen": true}
+	if windowID > 0 {
+		listParams["include_floating"] = true
+		listParams["include_small"] = true
+	}
+	raw, err := s.callCUA(ctx, "list_windows", listParams)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var listed struct {
 		Windows []cuaWindowInfo `json:"windows"`
 	}
 	if err := json.Unmarshal(raw, &listed); err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	s.winCache.RecordAll(s.cuaGeneration(), listed.Windows)
+
 	var target *cuaWindowInfo
+	rebound := false
 	switch {
 	case windowID > 0:
 		for i := range listed.Windows {
@@ -588,26 +805,57 @@ func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, ap
 				break
 			}
 		}
-		if target == nil {
-			return nil, fmt.Errorf("window_id %d not found (window may have closed or rebuilt; call ui_list_windows to refresh)", windowID)
+		if target != nil {
+			if err := s.validateWindowAppPolicy(target); err != nil {
+				return nil, false, err
+			}
+			if hasTitleFilter && !matchesCUAWindowTitle(*target, title, titleContains) {
+				appHint := firstNonEmptyCUA(app, target.BundleID, target.App)
+				if rb := s.findReboundWindow(listed.Windows, windowID, appHint, pid, title, titleContains); rb != nil {
+					return rb, true, nil
+				}
+			}
+			return target, false, nil
 		}
+		s.winCache.Evict(s.cuaGeneration(), windowID)
+		if hasTitleFilter {
+			appHint := firstNonEmptyCUA(app, prevCachedApp)
+			if rb := s.findReboundWindow(listed.Windows, windowID, appHint, pid, title, titleContains); rb != nil {
+				return rb, true, nil
+			}
+			if prevCachedApp != "" && strings.TrimSpace(app) == "" {
+				if rb := s.findReboundWindow(listed.Windows, windowID, "", pid, title, titleContains); rb != nil {
+					return rb, true, nil
+				}
+			}
+		}
+		return nil, false, fmt.Errorf("window_id %d not found (window may have closed or rebuilt; call ui_list_windows to refresh)", windowID)
+
 	case pid > 0:
 		for i := range listed.Windows {
-			if listed.Windows[i].PID == pid && (target == nil || listed.Windows[i].IsOnScreen) {
-				target = &listed.Windows[i]
-				if target.IsOnScreen {
-					break
+			w := &listed.Windows[i]
+			if w.PID == pid && (!hasTitleFilter || matchesCUAWindowTitle(*w, title, titleContains)) {
+				if target == nil || w.IsOnScreen {
+					target = w
+					if target.IsOnScreen {
+						break
+					}
 				}
 			}
 		}
 		if target == nil {
-			return nil, fmt.Errorf("no window found for pid %d", pid)
+			if hasTitleFilter {
+				return nil, false, fmt.Errorf("no window found for pid %d matching title selector", pid)
+			}
+			return nil, false, fmt.Errorf("no window found for pid %d", pid)
 		}
+
 	case strings.TrimSpace(app) != "":
 		lower := strings.ToLower(strings.TrimSpace(app))
 		for i := range listed.Windows {
 			w := &listed.Windows[i]
-			if strings.ToLower(w.App) == lower || strings.ToLower(w.BundleName) == lower || strings.ToLower(w.BundleID) == lower {
+			if (strings.ToLower(w.App) == lower || strings.ToLower(w.BundleName) == lower || strings.ToLower(w.BundleID) == lower) &&
+				(!hasTitleFilter || matchesCUAWindowTitle(*w, title, titleContains)) {
 				target = w
 				if w.IsOnScreen {
 					break
@@ -617,7 +865,8 @@ func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, ap
 		if target == nil {
 			for i := range listed.Windows {
 				w := &listed.Windows[i]
-				if strings.Contains(strings.ToLower(w.App), lower) || strings.Contains(strings.ToLower(w.BundleName), lower) || strings.Contains(strings.ToLower(w.BundleID), lower) {
+				if (strings.Contains(strings.ToLower(w.App), lower) || strings.Contains(strings.ToLower(w.BundleName), lower) || strings.Contains(strings.ToLower(w.BundleID), lower)) &&
+					(!hasTitleFilter || matchesCUAWindowTitle(*w, title, titleContains)) {
 					target = w
 					if w.IsOnScreen {
 						break
@@ -626,8 +875,33 @@ func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, ap
 			}
 		}
 		if target == nil {
-			return nil, fmt.Errorf("no window found matching app %q", app)
+			if hasTitleFilter {
+				return nil, false, fmt.Errorf("no window found matching app %q and title selector", app)
+			}
+			return nil, false, fmt.Errorf("no window found matching app %q", app)
 		}
+
+	case hasTitleFilter:
+		for i := range listed.Windows {
+			w := &listed.Windows[i]
+			if !matchesCUAWindowTitle(*w, title, titleContains) {
+				continue
+			}
+			if !s.isAppAllowed(w.App, w.BundleName, w.BundleID) {
+				if target == nil {
+					target = w
+				}
+				continue
+			}
+			target = w
+			if w.IsOnScreen {
+				break
+			}
+		}
+		if target == nil {
+			return nil, false, fmt.Errorf("no window found matching title selector %q", firstNonEmptyCUA(title, titleContains))
+		}
+
 	default:
 		for i := range listed.Windows {
 			if listed.Windows[i].Frontmost && listed.Windows[i].IsOnScreen {
@@ -640,17 +914,54 @@ func (s *Server) ensureTargetWindowAllowed(ctx context.Context, windowID int, ap
 		}
 	}
 
-	if target != nil {
-		if isBlockedCUAApp(target.App, target.BundleID) || isBlockedCUAApp(target.BundleName, target.BundleID) {
-			return nil, fmt.Errorf("access to sensitive system application %q (%s) is blocked", target.App, target.BundleID)
-		}
-		if !s.isAppAllowed(target.App, target.BundleName, target.BundleID) {
-			return nil, fmt.Errorf("application %q (%s) is not permitted by --allow-app (%s)", target.App, target.BundleID, strings.Join(s.allowedApps, ", "))
-		}
-	} else if len(s.allowedApps) > 0 {
-		return nil, fmt.Errorf("no permitted window found for --allow-app (%s)", strings.Join(s.allowedApps, ", "))
+	if err := s.validateWindowAppPolicy(target); err != nil {
+		return nil, false, err
 	}
-	return target, nil
+	return target, rebound, nil
+}
+
+func (s *Server) retryCUAOpOnStaleWindow(ctx context.Context, op string, params map[string]any, wid int, app string, pid int, title string, titleContains string) (json.RawMessage, int, bool, error) {
+	respRaw, err := s.callCUA(ctx, op, params)
+	if err == nil || wid <= 0 || !isCUAWindowNotFoundError(err) {
+		return respRaw, 0, false, err
+	}
+	var prevApp string
+	if cached, ok := s.winCache.Lookup(s.cuaGeneration(), wid); ok {
+		prevApp = firstNonEmptyCUA(cached.BundleID, cached.App)
+	}
+	s.winCache.Evict(s.cuaGeneration(), wid)
+	if strings.TrimSpace(title) == "" && strings.TrimSpace(titleContains) == "" {
+		return nil, 0, false, err
+	}
+	target, _, rerr := s.ensureTargetWindowAllowed(ctx, wid, firstNonEmptyCUA(app, prevApp), pid, title, titleContains)
+	if rerr != nil || target == nil || target.WindowID <= 0 || target.WindowID == wid {
+		return nil, 0, false, err
+	}
+	retryParams := make(map[string]any, len(params))
+	for k, v := range params {
+		retryParams[k] = v
+	}
+	retryParams["window_id"] = target.WindowID
+	respRaw, err = s.callCUA(ctx, op, retryParams)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return respRaw, target.WindowID, true, nil
+}
+
+func (s *Server) cacheWindowFromResponseMap(obj map[string]any) {
+	rawWin, ok := obj["window"].(map[string]any)
+	if !ok || len(rawWin) == 0 {
+		return
+	}
+	b, err := json.Marshal(rawWin)
+	if err != nil {
+		return
+	}
+	var info cuaWindowInfo
+	if json.Unmarshal(b, &info) == nil && info.WindowID > 0 {
+		s.winCache.RecordOne(s.cuaGeneration(), info)
+	}
 }
 
 func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -665,6 +976,9 @@ func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (st
 	if args.IncludeSmall {
 		params["include_small"] = true
 	}
+	if args.IncludeFloating {
+		params["include_floating"] = true
+	}
 	respRaw, err := s.callCUA(ctx, "list_windows", params)
 	if err != nil {
 		return "", err
@@ -672,24 +986,41 @@ func (s *Server) toolUIListWindows(ctx context.Context, raw json.RawMessage) (st
 	var parsed struct {
 		Accessibility   bool            `json:"accessibility"`
 		ScreenRecording bool            `json:"screen_recording"`
+		ScreenLocked    *bool           `json:"screen_locked,omitempty"`
+		FrontmostApp    map[string]any  `json:"frontmost_app,omitempty"`
+		HelperPID       int             `json:"helper_pid,omitempty"`
 		Windows         []cuaWindowInfo `json:"windows"`
 	}
 	if err := json.Unmarshal(respRaw, &parsed); err != nil {
 		return "", err
 	}
+	s.winCache.RecordAll(s.cuaGeneration(), parsed.Windows)
 	filtered := make([]cuaWindowInfo, 0, len(parsed.Windows))
 	for _, w := range parsed.Windows {
 		if s.isAppAllowed(w.App, w.BundleName, w.BundleID) {
 			filtered = append(filtered, w)
 		}
 	}
-	return marshalToolJSON(map[string]any{
+	out := map[string]any{
 		"accessibility":    parsed.Accessibility,
 		"screen_recording": parsed.ScreenRecording,
 		"background_only":  s.backgroundOnly,
 		"allowed_apps":     nonNilStrings(s.allowedApps),
 		"windows":          filtered,
-	})
+	}
+	if parsed.HelperPID > 0 {
+		out["helper_pid"] = parsed.HelperPID
+	}
+	if gen := s.cuaGeneration(); gen > 0 {
+		out["helper_generation"] = gen
+	}
+	if parsed.ScreenLocked != nil {
+		out["screen_locked"] = *parsed.ScreenLocked
+	}
+	if len(parsed.FrontmostApp) > 0 {
+		out["frontmost_app"] = parsed.FrontmostApp
+	}
+	return marshalToolJSON(out)
 }
 
 func (a *uiInspectArgs) toParams() map[string]any {
@@ -705,6 +1036,12 @@ func (a *uiInspectArgs) toParams() map[string]any {
 	}
 	if a.PID != nil {
 		params["pid"] = *a.PID
+	}
+	if s := strings.TrimSpace(a.Title); s != "" {
+		params["title"] = s
+	}
+	if s := strings.TrimSpace(a.TitleContains); s != "" {
+		params["title_contains"] = s
 	}
 	if a.Query != "" {
 		params["query"] = a.Query
@@ -785,22 +1122,38 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 		return marshalToolJSON(obj)
 	}
 
-	wid := derefInt(args.WindowID)
+	origWID := derefInt(args.WindowID)
+	wid := origWID
 	pid := derefInt(args.PID)
-	target, err := s.ensureTargetWindowAllowed(ctx, wid, args.App, pid)
+	target, rebound, err := s.ensureTargetWindowAllowed(ctx, wid, args.App, pid, args.Title, args.TitleContains)
 	if err != nil {
 		return "", err
 	}
-	if target != nil && wid == 0 {
+	reboundWID := 0
+	if target != nil && (wid == 0 || rebound) {
 		params["window_id"] = target.WindowID
+		wid = target.WindowID
+		if rebound {
+			reboundWID = target.WindowID
+		}
 	}
-	respRaw, err := s.callCUA(ctx, "inspect", params)
+	respRaw, retryWID, retried, err := s.retryCUAOpOnStaleWindow(ctx, "inspect", params, wid, args.App, pid, args.Title, args.TitleContains)
 	if err != nil {
 		return "", err
+	}
+	if retried {
+		reboundWID = retryWID
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(respRaw, &obj); err != nil {
 		return string(respRaw), nil
+	}
+	s.cacheWindowFromResponseMap(obj)
+	if reboundWID > 0 {
+		obj["rebound_window_id"] = reboundWID
+		if origWID > 0 && origWID != reboundWID {
+			obj["previous_window_id"] = origWID
+		}
 	}
 	s.recordFilteredSnapshotRefs(respInt(obj["snapshot"]), nil)
 	return marshalToolJSON(obj)
@@ -825,6 +1178,12 @@ func (a *uiScreenshotArgs) toParams() map[string]any {
 	}
 	if a.PID != nil {
 		params["pid"] = *a.PID
+	}
+	if s := strings.TrimSpace(a.Title); s != "" {
+		params["title"] = s
+	}
+	if s := strings.TrimSpace(a.TitleContains); s != "" {
+		params["title_contains"] = s
 	}
 	if a.FullScreen {
 		params["full_screen"] = true
@@ -858,10 +1217,55 @@ func (a *uiScreenshotArgs) toParams() map[string]any {
 	if a.Quality != nil {
 		params["quality"] = *a.Quality
 	}
+	if s := strings.TrimSpace(a.Engine); s != "" {
+		params["engine"] = strings.ToLower(s)
+	}
+	if a.SaveTemp {
+		params["save_temp"] = true
+	}
+	if s := strings.TrimSpace(a.OutputPath); s != "" {
+		params["output_path"] = filepath.Clean(s)
+	}
 	if a.BackgroundOnly != nil {
 		params["background_only"] = *a.BackgroundOnly
 	}
 	return params
+}
+
+func validateSafeCUAOutputPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("invalid output_path: NUL byte is not allowed")
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(trimmed, `\`, "/"), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid output_path %q: path traversal ('..') is not allowed", trimmed)
+		}
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("invalid output_path %q: must be an absolute file path", trimmed)
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == "/" || cleaned == "." {
+		return "", fmt.Errorf("invalid output_path %q: must point to a regular file", trimmed)
+	}
+	if info, err := os.Lstat(cleaned); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("invalid output_path %q: symlinks are not allowed", cleaned)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("invalid output_path %q: path is a directory", cleaned)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("invalid output_path %q: path is not a regular file", cleaned)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("invalid output_path %q: %w", cleaned, err)
+	}
+	return cleaned, nil
 }
 
 func (s *Server) toolUIScreenshot(ctx context.Context, raw json.RawMessage) (toolOutput, error) {
@@ -878,32 +1282,72 @@ func (s *Server) toolUIScreenshot(ctx context.Context, raw json.RawMessage) (too
 	if args.PID != nil && *args.PID <= 0 {
 		return toolOutput{}, fmt.Errorf("pid must be a positive integer, got %d", *args.PID)
 	}
+	engineLower := strings.ToLower(strings.TrimSpace(args.Engine))
+	if engineLower != "" && engineLower != "auto" && engineLower != "screencapturekit" && engineLower != "screencapture" {
+		return toolOutput{}, fmt.Errorf("invalid engine %q; expected 'auto', 'screencapturekit', or 'screencapture'", args.Engine)
+	}
+	if strings.TrimSpace(args.OutputPath) != "" {
+		cleanPath, err := validateSafeCUAOutputPath(args.OutputPath)
+		if err != nil {
+			return toolOutput{}, err
+		}
+		args.OutputPath = cleanPath
+	}
 	params := args.toParams()
+	origWID := derefInt(args.WindowID)
+	wid := origWID
+	pid := derefInt(args.PID)
+	reboundWID := 0
 	if args.FullScreen {
 		if len(s.allowedApps) > 0 {
 			return toolOutput{}, errors.New("full_screen capture is disabled when --allow-app restricts target apps; specify window_id or app")
 		}
 	} else {
-		wid := derefInt(args.WindowID)
-		pid := derefInt(args.PID)
-		target, err := s.ensureTargetWindowAllowed(ctx, wid, args.App, pid)
+		target, rebound, err := s.ensureTargetWindowAllowed(ctx, wid, args.App, pid, args.Title, args.TitleContains)
 		if err != nil {
 			return toolOutput{}, err
 		}
-		if target != nil && wid == 0 {
+		if target != nil && (wid == 0 || rebound) {
 			params["window_id"] = target.WindowID
+			wid = target.WindowID
+			if rebound {
+				reboundWID = target.WindowID
+			}
 		}
 	}
 
-	respRaw, err := s.callCUA(ctx, "screenshot", params)
+	var (
+		respRaw json.RawMessage
+		err     error
+	)
+	if args.FullScreen {
+		respRaw, err = s.callCUA(ctx, "screenshot", params)
+	} else {
+		var retryWID int
+		var retried bool
+		respRaw, retryWID, retried, err = s.retryCUAOpOnStaleWindow(ctx, "screenshot", params, wid, args.App, pid, args.Title, args.TitleContains)
+		if retried {
+			reboundWID = retryWID
+		}
+	}
 	if err != nil {
 		return toolOutput{}, err
 	}
-	if args.Annotate {
-		var m map[string]any
-		if json.Unmarshal(respRaw, &m) == nil {
+	var m map[string]any
+	if json.Unmarshal(respRaw, &m) == nil {
+		s.cacheWindowFromResponseMap(m)
+		if args.Annotate {
 			if snap := respInt(m["snapshot"]); snap > 0 {
 				s.recordFilteredSnapshotRefs(snap, nil)
+			}
+		}
+		if reboundWID > 0 {
+			m["rebound_window_id"] = reboundWID
+			if origWID > 0 && origWID != reboundWID {
+				m["previous_window_id"] = origWID
+			}
+			if updated, merr := json.Marshal(m); merr == nil {
+				respRaw = updated
 			}
 		}
 	}
@@ -932,6 +1376,21 @@ func extractScreenshotOutput(respRaw json.RawMessage) (toolOutput, error) {
 	return toolOutput{Text: txt, Images: imgs}, nil
 }
 
+func desktopPercentDivisor(a *uiActArgs) float64 {
+	maxAbs := 0.0
+	for _, p := range []*float64{a.X, a.Y, a.FromX, a.FromY, a.ToX, a.ToY, a.DX, a.DY} {
+		if p != nil {
+			if v := math.Abs(*p); v > maxAbs {
+				maxAbs = v
+			}
+		}
+	}
+	if maxAbs > 1.0 {
+		return 100.0
+	}
+	return 1.0
+}
+
 func (a *uiActArgs) toParams(action string) (map[string]any, error) {
 	params := map[string]any{"action": action}
 	if s := strings.TrimSpace(a.Ref); s != "" {
@@ -945,6 +1404,12 @@ func (a *uiActArgs) toParams(action string) (map[string]any, error) {
 	}
 	if s := strings.TrimSpace(a.App); s != "" {
 		params["app"] = s
+	}
+	if s := strings.TrimSpace(a.Title); s != "" {
+		params["title"] = s
+	}
+	if s := strings.TrimSpace(a.TitleContains); s != "" {
+		params["title_contains"] = s
 	}
 	if s := strings.TrimSpace(a.CoordSpace); s != "" {
 		params["coord_space"] = strings.ToLower(s)
@@ -1005,6 +1470,18 @@ func (a *uiActArgs) toParams(action string) (map[string]any, error) {
 			params["dy"] = int(math.Round(*a.DY))
 		}
 	}
+	if a.Steps != nil {
+		params["steps"] = *a.Steps
+	}
+	if s := strings.TrimSpace(a.Unit); s != "" {
+		params["unit"] = strings.ToLower(s)
+	}
+	if a.VerifyChange != nil {
+		params["verify_change"] = *a.VerifyChange
+	}
+	if a.FallbackForeground != nil {
+		params["fallback_foreground"] = *a.FallbackForeground
+	}
 	if a.Text != "" {
 		params["text"] = a.Text
 	}
@@ -1019,6 +1496,11 @@ func (a *uiActArgs) toParams(action string) (map[string]any, error) {
 	}
 	if len(a.Keys) > 0 {
 		params["keys"] = a.Keys
+	} else if k := strings.TrimSpace(a.Key); k != "" {
+		params["keys"] = []string{k}
+	}
+	if k := strings.TrimSpace(a.Key); k != "" {
+		params["key"] = k
 	}
 	if len(a.Modifiers) > 0 {
 		params["modifiers"] = a.Modifiers
@@ -1034,6 +1516,9 @@ func (a *uiActArgs) toParams(action string) (map[string]any, error) {
 	}
 	if a.Activate != nil {
 		params["activate"] = *a.Activate
+	}
+	if s := strings.TrimSpace(a.OnOccluded); s != "" {
+		params["on_occluded"] = strings.ToLower(s)
 	}
 	if a.RestoreFocus != nil {
 		params["restore_focus"] = *a.RestoreFocus
@@ -1053,11 +1538,23 @@ func (a *uiActArgs) toParams(action string) (map[string]any, error) {
 	if a.WaitMS != nil {
 		params["wait_ms"] = *a.WaitMS
 	}
+	if s := strings.TrimSpace(a.WaitFor); s != "" {
+		params["wait_for"] = strings.ToLower(s)
+	}
 	if strings.TrimSpace(a.WaitForQuery) != "" {
 		params["wait_for_query"] = a.WaitForQuery
 	}
 	if s := strings.TrimSpace(a.WaitUntil); s != "" {
 		params["wait_until"] = strings.ToLower(s)
+	}
+	if a.Threshold != nil {
+		params["threshold"] = *a.Threshold
+	}
+	if a.StableMS != nil {
+		params["stable_ms"] = *a.StableMS
+	}
+	if a.PollMS != nil {
+		params["poll_ms"] = *a.PollMS
 	}
 	if a.TimeoutMS != nil {
 		params["timeout_ms"] = *a.TimeoutMS
@@ -1077,8 +1574,8 @@ func (a *uiActArgs) toParams(action string) (map[string]any, error) {
 func unsupportedUIActionError(action string) error {
 	hint := ""
 	switch action {
-	case "key", "shortcut", "press_key":
-		hint = ` (did you mean "hotkey"?)`
+	case "shortcut", "press_key", "keyevent":
+		hint = ` (did you mean "key" or "hotkey"?)`
 	case "tap":
 		hint = ` (did you mean "press" or "click"?)`
 	case "swipe":
@@ -1116,13 +1613,52 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 		return toolOutput{}, errors.New("resize_window requires both 'x' and 'y' when repositioning the window origin")
 	}
 
-	wid := derefInt(args.WindowID)
+	origWID := derefInt(args.WindowID)
+	wid := origWID
 	pid := derefInt(args.PID)
 	app := args.App
 	ref := args.Ref
+	hasTitleSel := strings.TrimSpace(args.Title) != "" || strings.TrimSpace(args.TitleContains) != ""
+
 	coordLower := strings.ToLower(strings.TrimSpace(args.CoordSpace))
-	if coordLower != "" && coordLower != "window" && coordLower != "image" && coordLower != "screen" {
-		return toolOutput{}, fmt.Errorf("invalid coord_space %q; expected 'window', 'image', or 'screen'", args.CoordSpace)
+	if coordLower != "" && coordLower != "window" && coordLower != "image" && coordLower != "screen" && coordLower != "percent" && coordLower != "fraction" {
+		return toolOutput{}, fmt.Errorf("invalid coord_space %q; expected 'window', 'image', 'screen', 'percent', or 'fraction'", args.CoordSpace)
+	}
+	if coordLower == "fraction" {
+		const eps = 1e-6
+		for _, p := range []*float64{args.X, args.Y, args.FromX, args.FromY, args.ToX, args.ToY} {
+			if p != nil && (*p < -eps || *p > 1+eps) {
+				return toolOutput{}, fmt.Errorf("coord_space='fraction' expects coordinates in 0..1 (got %.4g); use coord_space='percent' for 0..100", *p)
+			}
+		}
+		for _, d := range []*float64{args.DX, args.DY} {
+			if d != nil && math.Abs(*d) > 1+eps {
+				return toolOutput{}, fmt.Errorf("coord_space='fraction' expects dx/dy in -1..1 (got %.4g); use coord_space='percent' for -100..100", *d)
+			}
+		}
+	}
+	onOccluded := strings.ToLower(strings.TrimSpace(args.OnOccluded))
+	if onOccluded != "" && onOccluded != "raise" && onOccluded != "error" && onOccluded != "warn" {
+		return toolOutput{}, fmt.Errorf("invalid on_occluded %q; expected 'raise', 'error', or 'warn'", args.OnOccluded)
+	}
+	if args.Steps != nil && (*args.Steps < 1 || *args.Steps > 30) {
+		return toolOutput{}, fmt.Errorf("steps must be between 1 and 30, got %d", *args.Steps)
+	}
+	unitLower := strings.ToLower(strings.TrimSpace(args.Unit))
+	if unitLower != "" && unitLower != "line" && unitLower != "pixel" {
+		return toolOutput{}, fmt.Errorf("invalid unit %q; expected 'line' or 'pixel'", args.Unit)
+	}
+	waitForLower := strings.ToLower(strings.TrimSpace(args.WaitFor))
+	if waitForLower != "" {
+		if action != "wait" {
+			return toolOutput{}, fmt.Errorf("wait_for is only supported with action='wait' (got action=%q)", action)
+		}
+		if waitForLower != "stable" && waitForLower != "change" && waitForLower != "settle" {
+			return toolOutput{}, fmt.Errorf("invalid wait_for %q; expected 'stable', 'change', or 'settle'", args.WaitFor)
+		}
+		if strings.TrimSpace(args.WaitForQuery) != "" {
+			return toolOutput{}, errors.New("wait_for and wait_for_query are mutually exclusive; pass only one")
+		}
 	}
 
 	if args.FullScreen && args.ScreenshotAfter && len(s.allowedApps) > 0 {
@@ -1146,17 +1682,20 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 		if args.Background != nil && !*args.Background {
 			return toolOutput{}, errors.New("background=false is blocked in --background-only mode")
 		}
+		if args.FallbackForeground != nil && *args.FallbackForeground {
+			return toolOutput{}, errors.New("fallback_foreground=true requires foreground input, which is blocked in --background-only mode")
+		}
 		if action == "type" {
 			if strings.EqualFold(strings.TrimSpace(args.Method), "paste") {
 				return toolOutput{}, errors.New("type with method='paste' modifies the global clipboard and is blocked in --background-only mode; use method='auto' or action='set_value'")
 			}
 			hasCoords := args.X != nil && args.Y != nil
-			if strings.TrimSpace(ref) == "" && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" && !hasCoords {
-				return toolOutput{}, errors.New("type in --background-only mode requires ref, window_id, app, pid, or coordinates so text is never sent to the user's active window")
+			if strings.TrimSpace(ref) == "" && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" && !hasTitleSel && !hasCoords {
+				return toolOutput{}, errors.New("type in --background-only mode requires ref, window_id, app, title, pid, or coordinates so text is never sent to the user's active window")
 			}
 		}
-		if action == "hotkey" && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" {
-			return toolOutput{}, errors.New("hotkey in --background-only mode requires window_id, app, or pid so keystrokes are never sent to the user's active window")
+		if (action == "hotkey" || action == "key") && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" && !hasTitleSel {
+			return toolOutput{}, fmt.Errorf("%s in --background-only mode requires window_id, app, title, or pid so keystrokes are never sent to the user's active window", action)
 		}
 	}
 
@@ -1164,14 +1703,18 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 	if err != nil {
 		return toolOutput{}, err
 	}
+	if coordLower == "percent" {
+		params["percent_divisor"] = desktopPercentDivisor(&args)
+	}
 	if effectiveBackgroundOnly {
 		params["background"] = true
 		params["activate"] = false
 		params["background_only"] = true
 	}
 
-	hasWaitQuery := strings.TrimSpace(args.WaitForQuery) != ""
+	hasWaitTarget := strings.TrimSpace(args.WaitForQuery) != "" || waitForLower != ""
 	validatedTarget := false
+	reboundWID := 0
 
 	// Enforce app allowlist & sensitive-app blocklist before executing actions.
 	if action == "open_app" || action == "quit_app" {
@@ -1189,52 +1732,114 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 			return toolOutput{}, fmt.Errorf("application %q is not permitted by --allow-app (%s)", trimmedApp, strings.Join(s.allowedApps, ", "))
 		}
 		validatedTarget = true
-	} else if action != "wait" || hasWaitQuery {
+	} else if action != "wait" || hasWaitTarget {
 		if strings.TrimSpace(ref) == "" && coordLower != "image" {
-			if coordLower == "screen" && len(s.allowedApps) > 0 && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" {
+			if coordLower == "screen" && len(s.allowedApps) > 0 && wid == 0 && pid == 0 && strings.TrimSpace(app) == "" && !hasTitleSel {
 				return toolOutput{}, errors.New("global coord_space='screen' without window_id/app is disallowed when --allow-app is configured")
 			}
-			if wid > 0 || pid > 0 || strings.TrimSpace(app) != "" || coordLower != "screen" {
-				target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
+			if wid > 0 || pid > 0 || strings.TrimSpace(app) != "" || hasTitleSel || coordLower != "screen" {
+				target, rebound, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid, args.Title, args.TitleContains)
 				if err != nil {
 					return toolOutput{}, err
 				}
 				validatedTarget = true
-				if target != nil && wid == 0 && (action == "activate" || action == "raise" || action == "menu" ||
+				if target != nil && ((wid == 0 && (action == "activate" || action == "raise" || action == "menu" ||
 					action == "move_window" || action == "resize_window" || action == "minimize_window" ||
-					action == "unminimize_window" || action == "close_window" || coordLower != "screen") {
+					action == "unminimize_window" || action == "close_window" || coordLower != "screen" || hasTitleSel)) || rebound) {
 					params["window_id"] = target.WindowID
 					wid = target.WindowID
+					if rebound {
+						reboundWID = target.WindowID
+					}
 				}
 			}
-		} else if coordLower == "image" && (wid > 0 || pid > 0 || strings.TrimSpace(app) != "") {
-			if _, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid); err != nil {
+		} else if coordLower == "image" && (wid > 0 || pid > 0 || strings.TrimSpace(app) != "" || hasTitleSel) {
+			target, rebound, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid, args.Title, args.TitleContains)
+			if err != nil {
 				return toolOutput{}, err
 			}
 			validatedTarget = true
+			if rebound && target != nil {
+				params["window_id"] = target.WindowID
+				wid = target.WindowID
+				reboundWID = target.WindowID
+			}
 		}
 	}
 
 	// Guard post-action inspect_after / screenshot_after even when action='wait' or coord_space='screen'.
 	if (args.InspectAfter || (args.ScreenshotAfter && !args.FullScreen)) && !validatedTarget && strings.TrimSpace(ref) == "" && coordLower != "image" {
-		target, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid)
+		target, rebound, err := s.ensureTargetWindowAllowed(ctx, wid, app, pid, args.Title, args.TitleContains)
 		if err != nil {
 			return toolOutput{}, err
 		}
-		if target != nil && wid == 0 {
+		if target != nil && (wid == 0 || rebound) {
 			params["window_id"] = target.WindowID
+			wid = target.WindowID
+			if rebound {
+				reboundWID = target.WindowID
+			}
 		}
 	}
 
-	respRaw, err := s.callCUA(ctx, "act", params)
+	// [D-P2-1] When post-action wait_ms is requested WITHOUT inspect_after/screenshot_after,
+	// sleep outside the CUA helper lock in Go (up to 10000ms) so concurrent read-only calls
+	// are not stalled, and report settled_ms consistently.
+	goPostWaitMS := 0
+	if action != "wait" && args.WaitMS != nil {
+		clamped := *args.WaitMS
+		if clamped < 0 {
+			clamped = 0
+		} else if clamped > 10000 {
+			clamped = 10000
+		}
+		if !args.InspectAfter && !args.ScreenshotAfter {
+			goPostWaitMS = clamped
+			params["wait_ms"] = 0
+		} else {
+			params["wait_ms"] = clamped
+		}
+	}
+
+	respRaw, retryWID, retried, err := s.retryCUAOpOnStaleWindow(ctx, "act", params, wid, app, pid, args.Title, args.TitleContains)
 	if err != nil {
 		return toolOutput{}, err
 	}
+	if retried {
+		reboundWID = retryWID
+		wid = retryWID
+	}
+	if action == "close_window" && wid > 0 {
+		s.winCache.Evict(s.cuaGeneration(), wid)
+	} else if action == "quit_app" && strings.TrimSpace(app) != "" {
+		s.winCache.EvictApp(s.cuaGeneration(), app)
+	}
+
+	if goPostWaitMS > 0 {
+		timer := time.NewTimer(time.Duration(goPostWaitMS) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return toolOutput{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+
 	var m map[string]any
 	if err := json.Unmarshal(respRaw, &m); err != nil {
 		return toolOutput{Text: string(respRaw)}, nil
 	}
+	if goPostWaitMS > 0 {
+		m["settled_ms"] = goPostWaitMS
+	}
+	if reboundWID > 0 {
+		m["rebound_window_id"] = reboundWID
+		if origWID > 0 && origWID != reboundWID {
+			m["previous_window_id"] = origWID
+		}
+	}
 	if insp, ok := m["inspect"].(map[string]any); ok {
+		s.cacheWindowFromResponseMap(insp)
 		inspScope, _ := insp["scope"].(string)
 		inspScope = strings.ToLower(strings.TrimSpace(inspScope))
 		var blocked map[string]string
@@ -1245,6 +1850,7 @@ func (s *Server) toolUIAct(ctx context.Context, raw json.RawMessage) (toolOutput
 	}
 	var imgs []imageContent
 	if shot, ok := m["screenshot"].(map[string]any); ok {
+		s.cacheWindowFromResponseMap(shot)
 		b64, _ := shot["image_base64"].(string)
 		mime, _ := shot["mime_type"].(string)
 		delete(shot, "image_base64")

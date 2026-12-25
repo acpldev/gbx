@@ -373,6 +373,9 @@ func resolveOverlayPoint(x, y float64, space string, meta mobileShotMeta) (int, 
 		}
 		return int(math.Round(px * float64(meta.ImageWidth))),
 			int(math.Round(py * float64(meta.ImageHeight)))
+	case "fraction":
+		return int(math.Round(x * float64(meta.ImageWidth))),
+			int(math.Round(y * float64(meta.ImageHeight)))
 	default: // "image"
 		return int(math.Round(x)), int(math.Round(y))
 	}

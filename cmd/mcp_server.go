@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/mcpserver"
@@ -22,8 +23,13 @@ type mcpServerOptions struct {
 	computerUseOnly   bool
 	backgroundOnly    bool
 	allowedApps       []string
+	serveURL          string
+	serveToken        string
+	serveSocket       string
 	worktreeDir       string
 	configPath        string
+	quiet             bool
+	logFile           string
 	save              bool
 }
 
@@ -55,6 +61,20 @@ Workspace discovery & persistence:
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_ = os.Unsetenv("GBX_SERVE_TOKEN")
 			_ = os.Unsetenv("GBX_SERVE_INSTANCE_ID")
+
+			serveURL := strings.TrimSpace(opts.serveURL)
+			if serveURL == "" {
+				serveURL = strings.TrimSpace(os.Getenv(envMCPServeURL))
+			}
+			serveSocket := strings.TrimSpace(opts.serveSocket)
+			if serveSocket == "" {
+				serveSocket = strings.TrimSpace(os.Getenv(envMCPServeSocket))
+			}
+			serveToken := strings.TrimSpace(opts.serveToken)
+			if serveToken == "" {
+				serveToken = strings.TrimSpace(os.Getenv(envMCPServeToken))
+			}
+			_ = os.Unsetenv(envMCPServeToken)
 
 			batchChanged := cmd.Flags().Changed("batch-only")
 			noFileChanged := cmd.Flags().Changed("no-file-tools")
@@ -159,10 +179,15 @@ Workspace discovery & persistence:
 				BackgroundOnlySet:    bgOnlySet,
 				AllowedApps:          opts.allowedApps,
 				AllowedAppsSet:       allowAppsChanged,
+				ServeURL:             serveURL,
+				ServeToken:           serveToken,
+				ServeSocket:          serveSocket,
 				WorktreeDir:          opts.worktreeDir,
 				ConfigPath:           opts.configPath,
 				Version:              Version,
 				LogOut:               cmd.ErrOrStderr(),
+				Quiet:                opts.quiet,
+				LogFile:              strings.TrimSpace(opts.logFile),
 			})
 			if err != nil {
 				return err
@@ -188,8 +213,13 @@ Workspace discovery & persistence:
 	flags.BoolVar(&opts.computerUseOnly, "computer-use-only", false, locale.T("仅暴露桌面、浏览器页面读取与移动端控制工具（ui_*、browser_read_page、mobile_* 与对应批处理，省略文件/Git/命令工具且无需工作区），适合已有原生编码工具的宿主（如 Grok Build / Claude Code / Gemini CLI）", "Expose only desktop, browser page reader & mobile computer-use tools (ui_*, browser_read_page, mobile_*, and read_batch/run_batch; omits file/Git/exec tools and needs no workspace), ideal for agents with built-in coding tools (Grok Build, Claude Code, Gemini CLI)"))
 	flags.BoolVar(&opts.backgroundOnly, "background-only", false, locale.T("严格后台免打扰模式：禁止任何前台激活、物理鼠标拖动/移动与全局剪贴板粘贴（也可设 GBX_CUA_BACKGROUND_ONLY=1）", "Strict background-only mode: forbid foreground app activation, physical cursor drag/move, and global clipboard paste (or set GBX_CUA_BACKGROUND_ONLY=1)"))
 	flags.StringArrayVar(&opts.allowedApps, "allow-app", nil, locale.T("限定 Computer Use 允许操作的应用名称或 Bundle ID（可重复指定，留空则允许除系统安全弹窗外的常规应用）", "Restrict Computer Use to specific app names or bundle IDs (repeatable; empty allows non-sensitive apps)"))
+	flags.StringVar(&opts.serveURL, "serve-url", "", locale.T("显式将 run_command 与 ui_*/browser_read_page/mobile_*（无模型直执行）转发到指定的本地 gbx serve HTTP 回环地址（如 http://127.0.0.1:8080，需配合 --serve-token 或 GBX_MCP_SERVE_TOKEN；也可设 GBX_MCP_SERVE_URL）", "Explicitly forward run_command and ui_*/browser_read_page/mobile_* (provider-free host execution) to a loopback gbx serve HTTP URL (e.g. http://127.0.0.1:8080, paired with --serve-token or GBX_MCP_SERVE_TOKEN; or set GBX_MCP_SERVE_URL)"))
+	flags.StringVar(&opts.serveToken, "serve-token", "", locale.T("转发到 --serve-url 时使用的鉴权 token（推荐通过环境变量 GBX_MCP_SERVE_TOKEN 传入）", "Bearer token for --serve-url forwarding (prefer GBX_MCP_SERVE_TOKEN env var)"))
+	flags.StringVar(&opts.serveSocket, "serve-socket", "", locale.T("显式将 run_command 与 ui_*/browser_read_page/mobile_*（无模型直执行）转发到由 gbx serve --socket 启动的本地 Unix Socket（也可设 GBX_MCP_SERVE_SOCKET）", "Explicitly forward run_command and ui_*/browser_read_page/mobile_* (provider-free host execution) to a local Unix socket served via `gbx serve --socket` (or set GBX_MCP_SERVE_SOCKET)"))
 	flags.StringVar(&opts.worktreeDir, "worktree-dir", "", locale.T("隔离 Git Worktree 的存放根目录（默认 ~/.gbx/serve）", "Base directory for managed Git worktrees (default: ~/.gbx/serve)"))
 	flags.StringVar(&opts.configPath, "config", "", locale.T("MCP 工作区配置文件路径（默认 ~/.gbx/mcp.json）", "Path to MCP workspace config file (default: ~/.gbx/mcp.json)"))
+	flags.BoolVar(&opts.quiet, "quiet", false, locale.T("静默模式：关闭 MCP 诊断日志输出（不向 stderr 或日志文件写入）", "Quiet mode: disable MCP diagnostic log output (suppress stderr and log file writes)"))
+	flags.StringVar(&opts.logFile, "log-file", "", locale.T("将 MCP 诊断日志异步追加写入指定文件而非 stderr", "Append MCP diagnostic logs asynchronously to this file instead of stderr"))
 	flags.BoolVar(&opts.save, "save", false, locale.T("将本次指定的 --workspace / --workspace-root 保存到 ~/.gbx/mcp.json 后退出", "Save --workspace / --workspace-root to ~/.gbx/mcp.json and exit"))
 	return cmd
 }
