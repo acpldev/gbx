@@ -175,15 +175,28 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 			"Grok Build CLI not found. Install Grok Build first (https://x.ai/cli)",
 		))
 	}
+	subcmd, infoOnly := inspectGrokInvocation(args)
 	args = applyGrokBypassMode(args, cfg.BypassMode)
 	if !localOnly {
 		// Best-effort zero-config registration of built-in desktop/mobile
 		// Computer Use for terminal Grok Build sessions.
 		_ = ensureGrokComputerUseConfig()
 	}
+	var gbxGrokHome string
+	if !infoOnly {
+		shareAuth := native || subcmd == "login" || subcmd == "logout"
+		var homeErr error
+		gbxGrokHome, homeErr = groklaunch.ResolveGBXGrokHome(shareAuth)
+		if homeErr != nil {
+			fmt.Fprintf(os.Stderr, "gbx: prepare ~/.gbx/sessions: %v\n", homeErr)
+		}
+	}
 	if native || localOnly {
 		cmd := process.Command(grokPath, args...)
 		cmd.Env = groklaunch.WithNoUpdateEnv(os.Environ())
+		if gbxGrokHome != "" {
+			cmd.Env = withEnvOverride(cmd.Env, "GROK_HOME", gbxGrokHome)
+		}
 		if computerUseDisabledByEnv() {
 			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
 		}
@@ -199,7 +212,7 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 			oauthproxy.CloseLog()
 		}
 	}()
-	return groklaunch.Run(grokPath, p, args)
+	return groklaunch.RunWithProfile(grokPath, p, gbxGrokHome, args)
 }
 
 func withEnvOverride(env []string, key, value string) []string {
@@ -225,7 +238,14 @@ func acpLocaleT(zh, en string) string {
 	return locale.T(zh, en)
 }
 
-func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string) (*exec.Cmd, bool, bool, func(), error) {
+func resolveACPGrokHome(sharedSessions, shareAuth bool) (string, error) {
+	if sharedSessions {
+		return "", nil
+	}
+	return groklaunch.ResolveGBXGrokHome(shareAuth)
+}
+
+func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string, sharedSessions bool) (*exec.Cmd, bool, bool, func(), error) {
 	cfg, err := loadGBXConfig()
 	if err != nil {
 		return nil, false, false, nil, fmt.Errorf("load gbx config: %w", err)
@@ -249,9 +269,16 @@ func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string) 
 		))
 	}
 	_ = ensureGrokComputerUseConfig()
+	acpGrokHome, homeErr := resolveACPGrokHome(sharedSessions, native)
+	if homeErr != nil {
+		fmt.Fprintf(os.Stderr, "gbx acp: prepare ~/.gbx/sessions: %v\n", homeErr)
+	}
 	if native {
 		cmd := process.Command(grokPath, grokArgs...)
 		cmd.Env = groklaunch.WithNoUpdateEnv(os.Environ())
+		if acpGrokHome != "" {
+			cmd.Env = withEnvOverride(cmd.Env, "GROK_HOME", acpGrokHome)
+		}
 		if computerUseDisabledByEnv() {
 			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
 		}
@@ -265,7 +292,7 @@ func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string) 
 		return nil, false, false, nil, err
 	}
 	oauthproxy.ConfigureLogLevel(configuredLogLevel(cfg.LogLevel))
-	launch, err := groklaunch.Prepare(ctx, grokPath, p)
+	launch, err := groklaunch.PrepareWithProfile(ctx, grokPath, p, acpGrokHome)
 	if err != nil {
 		oauthproxy.CloseLog()
 		return nil, false, false, nil, err

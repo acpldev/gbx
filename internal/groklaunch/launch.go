@@ -521,6 +521,12 @@ func NativeBrowserEnv(inherited []string, permissionMode string) []string {
 
 // Prepare resolves the provider runtime and creates an isolated Grok launch.
 func Prepare(ctx context.Context, grokPath string, p provider.Provider) (*Launch, error) {
+	return PrepareWithProfile(ctx, grokPath, p, "")
+}
+
+// PrepareWithProfile resolves the provider runtime and creates a Grok launch
+// pinned to profile as GROK_HOME when profile is non-empty.
+func PrepareWithProfile(ctx context.Context, grokPath string, p provider.Provider, profile string) (*Launch, error) {
 	sweepStaleSessionFiles()
 
 	sessionName := newGrokSessionName()
@@ -532,7 +538,7 @@ func Prepare(ctx context.Context, grokPath string, p provider.Provider) (*Launch
 		oauthproxy.LogInfoEvent("session_start", "session", sessionName, "agent", "grokbuild", "provider", p.Name,
 			"oauth", p.OAuthProvider, "protocol", provider.ProtocolLabelForProvider(p))
 	}
-	return prepare(ctx, grokPath, p, sessionName, false, "")
+	return prepare(ctx, grokPath, p, sessionName, false, profile)
 }
 
 // PrepareBrowser gives the ACP worker its own Grok profile and keeps the
@@ -599,6 +605,8 @@ func buildLaunchFromSession(grokPath string, session *providersession.Session, s
 	env := os.Environ()
 	if browser {
 		env, resolved.Env = browserEnvironment(env, resolved.Env, profile)
+	} else if profile != "" {
+		env = WithGrokHome(env, profile)
 	}
 	var configJSON string
 	if len(overlay) > 0 {
@@ -687,7 +695,13 @@ func shouldSilenceBanner(args []string) bool {
 
 // Run launches the Grok Build CLI with settings derived from p, forwarding extra args.
 func Run(grokPath string, p provider.Provider, args []string) error {
-	launch, err := Prepare(context.Background(), grokPath, p)
+	return RunWithProfile(grokPath, p, "", args)
+}
+
+// RunWithProfile launches the Grok Build CLI with settings derived from p and
+// GROK_HOME pinned to profile when profile is non-empty.
+func RunWithProfile(grokPath string, p provider.Provider, profile string, args []string) error {
+	launch, err := PrepareWithProfile(context.Background(), grokPath, p, profile)
 	if err != nil {
 		return err
 	}

@@ -470,6 +470,7 @@ func TestDefaultLauncherDefaultProviderUsesGrok(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("GROK_HOME", "")
 	t.Setenv("GROK_SANDBOX", "off")
 	bin := t.TempDir()
 	// Windows resolves commands only with a PATHEXT extension.
@@ -498,8 +499,12 @@ func TestDefaultLauncherDefaultProviderUsesGrok(t *testing.T) {
 		t.Fatalf("args = %v", cmd.Args)
 	}
 	env := strings.Join(cmd.Env, "\n")
-	if strings.Contains(env, "GROK_SANDBOX=off") || !strings.Contains(env, "GROK_SANDBOX=workspace") || !strings.Contains(env, "GROK_DISABLE_AUTOUPDATER=1") || strings.Contains(env, "GROK_CONFIG=") {
+	wantGrokHome := "GROK_HOME=" + filepath.Join(home, ".gbx", "grok")
+	if strings.Contains(env, "GROK_SANDBOX=off") || !strings.Contains(env, "GROK_SANDBOX=workspace") || !strings.Contains(env, "GROK_DISABLE_AUTOUPDATER=1") || !strings.Contains(env, wantGrokHome) || strings.Contains(env, "GROK_CONFIG=") {
 		t.Fatalf("unexpected env = %s", env)
+	}
+	if target, err := os.Readlink(filepath.Join(home, ".gbx", "grok", "sessions")); err != nil || filepath.Clean(target) != filepath.Clean(filepath.Join(home, ".gbx", "sessions")) {
+		t.Fatalf("expected ~/.gbx/grok/sessions -> ~/.gbx/sessions, got (%q, %v)", target, err)
 	}
 
 	// Session worktrees with a synthesized .grok/sandbox.toml profile must select GROK_SANDBOX=gbx_worktree.

@@ -213,13 +213,18 @@ func defaultLauncherWithPool(ctx context.Context, spec LaunchSpec, pool *runtime
 	}
 	mode := effectivePermissionMode(spec.PermissionMode)
 	name := strings.TrimSpace(spec.Provider)
-	if name == "" || provider.IsDefaultProvider(name) {
+	isNative := name == "" || provider.IsDefaultProvider(name)
+	gbxGrokHome, _ := groklaunch.ResolveGBXGrokHome(isNative)
+	if isNative {
 		if strings.TrimSpace(cfg.LegacyClaudeDefault) != "" {
 			return nil, nil, errors.New("the default Claude account has been retired; run gbx use default to select Grok Build's own login, or choose another provider")
 		}
 		args := buildArgs(spec)
 		cmd := process.Command(grokPath, args...)
-		cmd.Env = scrubMCPServeEnv(applyComputerUseEnv(applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(groklaunch.NativeBrowserEnv(os.Environ(), mode)), spec.Workspace, sandbox), spec.DisableComputerUse))
+		cmd.Env = groklaunch.WithGrokHome(
+			scrubMCPServeEnv(applyComputerUseEnv(applyWorkspaceSandboxEnv(groklaunch.ScrubServeEnv(groklaunch.NativeBrowserEnv(os.Environ(), mode)), spec.Workspace, sandbox), spec.DisableComputerUse)),
+			gbxGrokHome,
+		)
 		return cmd, func() {}, nil
 	}
 	p, ok := cfg.Providers[name]
@@ -240,13 +245,13 @@ func defaultLauncherWithPool(ctx context.Context, spec LaunchSpec, pool *runtime
 		}
 		release = rel
 		exclusive = excl
-		launch, err = groklaunch.PrepareBrowserWithSession(grokPath, session, "", mode)
+		launch, err = groklaunch.PrepareBrowserWithSession(grokPath, session, gbxGrokHome, mode)
 		if err != nil {
 			release()
 			return nil, nil, err
 		}
 	} else {
-		launch, err = groklaunch.PrepareBrowserWithMode(ctx, grokPath, p, "", mode)
+		launch, err = groklaunch.PrepareBrowserWithMode(ctx, grokPath, p, gbxGrokHome, mode)
 		if err != nil {
 			return nil, nil, err
 		}

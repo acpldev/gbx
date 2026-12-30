@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -111,10 +113,19 @@ func TestACPCommandRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acp --help failed: %v", err)
 	}
-	for _, want := range []string{"--mode", "--provider", "--model", "--effort", "--no-leader"} {
+	for _, want := range []string{"--mode", "--provider", "--model", "--effort", "--no-leader", "--shared-sessions"} {
 		if !contains(out, want) {
 			t.Fatalf("expected acp --help to contain %q, got:\n%s", want, out)
 		}
+	}
+	cmd := newACPCommand()
+	noLeader, err := cmd.Flags().GetBool("no-leader")
+	if err != nil || !noLeader {
+		t.Fatalf("expected --no-leader default true, got (%v, %v)", noLeader, err)
+	}
+	shared, err := cmd.Flags().GetBool("shared-sessions")
+	if err != nil || shared {
+		t.Fatalf("expected --shared-sessions default false, got (%v, %v)", shared, err)
 	}
 }
 
@@ -695,5 +706,68 @@ func TestACPProxyConfigOptionUpdateAndLargeLines(t *testing.T) {
 	got := acpReadJSONLine(t, h.agentRead)
 	if got["params"].(map[string]any)["text"].(string) != bigText {
 		t.Fatalf("large payload was altered")
+	}
+}
+
+func TestPrepareACPGrokHomeIsolatesSessionsAndLinksSharedConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GROK_HOME", "")
+
+	srcGrok := filepath.Join(home, ".grok")
+	if err := os.MkdirAll(filepath.Join(srcGrok, "skills", "my-skill"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcGrok, "sessions", "sess-grok-1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"config.toml":          "[mcp_servers.demo]\ncommand = \"echo\"\n",
+		"AGENTS.md":            "# user instructions\n",
+		"trusted_folders.toml": "trusted = [\"/tmp\"]\n",
+		"auth.json":            "{\"token\":\"native\"}\n",
+		"active_sessions.json": "[\"sess-grok-1\"]\n",
+	} {
+		if err := os.WriteFile(filepath.Join(srcGrok, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Default gbx acp uses unified ~/.gbx/grok with sessions -> ~/.gbx/sessions.
+	acpHome, err := resolveACPGrokHome(false, false)
+	if err != nil {
+		t.Fatalf("resolveACPGrokHome: %v", err)
+	}
+	wantHome := filepath.Join(home, ".gbx", "grok")
+	wantSessions := filepath.Join(home, ".gbx", "sessions")
+	if acpHome != wantHome {
+		t.Fatalf("acpHome = %q, want %q", acpHome, wantHome)
+	}
+	target, err := os.Readlink(filepath.Join(acpHome, "sessions"))
+	if err != nil || filepath.Clean(target) != filepath.Clean(wantSessions) {
+		t.Fatalf("acpHome/sessions symlink = (%q, %v), want %q", target, err, wantSessions)
+	}
+	if _, err := os.Stat(filepath.Join(wantSessions, "sess-grok-1")); !os.IsNotExist(err) {
+		t.Fatalf("external ~/.grok/sessions leaked into ~/.gbx/sessions: err=%v", err)
+	}
+	for _, shared := range []string{"config.toml", "AGENTS.md", "trusted_folders.toml", "skills"} {
+		if _, err := os.Stat(filepath.Join(acpHome, shared)); err != nil {
+			t.Fatalf("expected shared entry %q in %s: %v", shared, acpHome, err)
+		}
+	}
+	for _, isolated := range []string{"active_sessions.json", "auth.json"} {
+		if _, err := os.Lstat(filepath.Join(acpHome, isolated)); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to stay isolated (not linked into %s), lstat err=%v", isolated, acpHome, err)
+		}
+	}
+
+	// --shared-sessions and explicit GROK_HOME opt out of ~/.gbx/grok isolation.
+	if got, err := resolveACPGrokHome(true, false); err != nil || got != "" {
+		t.Fatalf("expected empty acpHome when sharedSessions=true, got (%q, %v)", got, err)
+	}
+	t.Setenv("GROK_HOME", filepath.Join(home, "custom-grok"))
+	if got, err := resolveACPGrokHome(false, false); err != nil || got != "" {
+		t.Fatalf("expected empty acpHome when GROK_HOME is set, got (%q, %v)", got, err)
 	}
 }

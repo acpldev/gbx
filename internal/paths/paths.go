@@ -106,3 +106,25 @@ func MCPConfigPath() (string, error) {
 	}
 	return filepath.Join(dir, "mcp.json"), nil
 }
+
+// SessionsDir returns ~/.gbx/sessions, the unified GBX Grok Build session
+// store shared across CLI (`gbx`), ACP (`gbx acp`), and WebUI (`gbx serve`).
+func SessionsDir() (string, error) {
+	dir, err := GBXDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "sessions"), nil
+}
+
+// GrokHomeDir returns ~/.gbx/grok, the GBX-managed GROK_HOME whose `sessions`
+// subdirectory links to ~/.gbx/sessions while mirroring user config/skills/
+// instructions from ~/.grok so GBX never shares session history with
+// standalone `grok` or IDE built-in Grok ACP agents.
+func GrokHomeDir() (string, error) {
+	dir, err := GBXDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "grok"), nil
+}

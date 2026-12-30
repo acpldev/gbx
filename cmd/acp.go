@@ -28,12 +28,13 @@ const (
 )
 
 type acpOptions struct {
-	providerName string
-	mode         string
-	model        string
-	effort       string
-	noLeader     bool
-	debugLog     string
+	providerName   string
+	mode           string
+	model          string
+	effort         string
+	noLeader       bool
+	sharedSessions bool
+	debugLog       string
 }
 
 func newACPCommand() *cobra.Command {
@@ -62,7 +63,8 @@ In addition to injecting gbx provider, model, and proxy settings, gbx acp expose
 	cmd.Flags().StringVar(&opts.mode, "mode", "", acpLocaleT("初始 Session Mode：default | auto | plan | yolo", "Initial Session Mode: default | auto | plan | yolo"))
 	cmd.Flags().StringVarP(&opts.model, "model", "m", "", acpLocaleT("指定默认模型 ID", "Default model ID to pass to Grok Build"))
 	cmd.Flags().StringVar(&opts.effort, "effort", "", acpLocaleT("指定默认推理强度（none|minimal|low|medium|high|xhigh|max）", "Default reasoning effort (none|minimal|low|medium|high|xhigh|max)"))
-	cmd.Flags().BoolVar(&opts.noLeader, "no-leader", false, acpLocaleT("向 grok agent 传递 --no-leader，隔离独立进程", "Pass --no-leader to grok agent for an isolated process"))
+	cmd.Flags().BoolVar(&opts.noLeader, "no-leader", true, acpLocaleT("向 grok agent 传递 --no-leader，隔离独立进程（默认开启，可设 --no-leader=false 关闭）", "Pass --no-leader to grok agent for an isolated process (default true; pass --no-leader=false to disable)"))
+	cmd.Flags().BoolVar(&opts.sharedSessions, "shared-sessions", false, acpLocaleT("与独立 grok / IDE 内置 Grok ACP 共享 ~/.grok 会话历史（默认关闭，使用 ~/.gbx/sessions 统一存放 gbx 会话以避免 GoLand 等 IDE 中出现重复会话）", "Share ~/.grok session history with standalone grok / IDE built-in Grok ACP (default false; stores gbx sessions under ~/.gbx/sessions to avoid duplicate chats in JetBrains/Zed)"))
 	cmd.Flags().StringVar(&opts.debugLog, "debug-log", "", acpLocaleT("将 ACP 关键协议帧写入指定日志文件（也可通过 GBX_ACP_DEBUG_LOG 设置）", "Write key ACP JSON-RPC frames to a debug log file (or set GBX_ACP_DEBUG_LOG)"))
 	return cmd
 }
@@ -150,7 +152,7 @@ func runACPCommand(ctx context.Context, opts *acpOptions) error {
 	}
 
 	grokArgs := buildACPGrokArgs(opts)
-	cmd, bypassEnabled, managedProvider, cleanup, err := prepareGrokACPCommand(ctx, opts.providerName, grokArgs)
+	cmd, bypassEnabled, managedProvider, cleanup, err := prepareGrokACPCommand(ctx, opts.providerName, grokArgs, opts.sharedSessions)
 	if err != nil {
 		return err
 	}
