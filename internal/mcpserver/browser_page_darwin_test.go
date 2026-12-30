@@ -468,3 +468,176 @@ function run() { return runHarness(); }
 		t.Fatalf("unexpected list_tabs windows/tabs output: %+v", out.ListOut)
 	}
 }
+
+func TestDarwinBrowserTabJXAActionsAndGuards(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	harness := strings.Replace(darwinBrowserReadPageJXA, "function run(argv)", "function browserMain(argv)", 1) + `
+function runHarness() {
+  let activeIdx = 1;
+  let closedIDs = [];
+  let reloadedIDs = [];
+  let histOps = [];
+  const tabs = [
+    {
+      _id: "t1", _url: "http://localhost:3000/home", _title: "Home",
+      id: function() { return this._id; },
+      url: function() { return this._url; },
+      title: function() { return this._title; },
+      reload: function() { reloadedIDs.push(this._id); },
+      goBack: function() { histOps.push("back:" + this._id); this._url = "http://localhost:3000/prev"; },
+      goForward: function() { histOps.push("forward:" + this._id); this._url = "http://localhost:3000/next"; },
+      close: function() { closedIDs.push(this._id); }
+    },
+    {
+      _id: "t2", _url: "http://localhost:3000/docs", _title: "Docs",
+      id: function() { return this._id; },
+      url: function() { return this._url; },
+      title: function() { return this._title; },
+      reload: function() { reloadedIDs.push(this._id); },
+      goBack: function() { histOps.push("back:" + this._id); },
+      goForward: function() { histOps.push("forward:" + this._id); },
+      close: function() { closedIDs.push(this._id); }
+    }
+  ];
+  for (const tb of tabs) {
+    Object.defineProperty(tb, "url", {
+      get: function() { return function() { return tb._url; }; },
+      set: function(v) { tb._url = v; },
+      configurable: true
+    });
+  }
+  const win = {
+    id: function() { return "win-1"; },
+    name: function() { return "Home - Google Chrome"; },
+    bounds: function() { return { x: 10, y: 20, width: 1200, height: 800 }; },
+    tabs: Object.assign(function() { return tabs; }, {
+      push: function(item) {
+        tabs.push(item);
+      }
+    }),
+    get activeTabIndex() { return function() { return activeIdx; }; },
+    set activeTabIndex(v) { activeIdx = v; }
+  };
+  const fakeChrome = {
+    windows: function() { return [win]; },
+    Tab: function(props) {
+      const nt = {
+        _id: "t" + (tabs.length + 1),
+        _url: props.url || "about:blank",
+        _title: "New Tab",
+        id: function() { return this._id; },
+        title: function() { return this._title; },
+        close: function() { closedIDs.push(this._id); }
+      };
+      Object.defineProperty(nt, "url", {
+        get: function() { return function() { return nt._url; }; },
+        set: function(v) { nt._url = v; },
+        configurable: true
+      });
+      return nt;
+    }
+  };
+  getRunningBrowserInfo = function() {
+    return { frontBID: "com.google.chrome", runningSet: { "com.google.chrome": true }, pidToApp: {} };
+  };
+  collectCGWindowMap = function() {
+    return {
+      byWindowID: { 555: { window_id: 555, bundle_id: "com.google.Chrome", app: "Google Chrome", title: "Home - Google Chrome", bounds: { x: 10, y: 20, width: 1200, height: 800 }, z_order: 0 } },
+      byBundleID: { "com.google.chrome": [{ window_id: 555, bundle_id: "com.google.Chrome", app: "Google Chrome", title: "Home - Google Chrome", bounds: { x: 10, y: 20, width: 1200, height: 800 }, z_order: 0 }] }
+    };
+  };
+  openBrowserApplication = function() { return fakeChrome; };
+
+  const cand = [{ app_name: "Google Chrome", bundle_id: "com.google.Chrome", family: "chromium" }];
+  const openRes = JSON.parse(browserMain([JSON.stringify({ mode: "tab", tab_action: "open", candidates: cand, explicit: true, window_id: 555, url: "http://localhost:3000/new", active: true })]));
+  const actRes = JSON.parse(browserMain([JSON.stringify({ mode: "tab", tab_action: "activate", candidates: cand, explicit: true, tab_id: "t2" })]));
+  const navGuardErr = JSON.parse(browserMain([JSON.stringify({ mode: "tab", tab_action: "navigate", candidates: cand, explicit: true, tab_id: "t2", expected_url_contains: "/wrong", url: "http://localhost:3000/x" })]));
+  const navRes = JSON.parse(browserMain([JSON.stringify({ mode: "tab", tab_action: "navigate", candidates: cand, explicit: true, tab_id: "t2", expected_url_contains: "/docs", url: "http://localhost:3000/updated" })]));
+  const reloadRes = JSON.parse(browserMain([JSON.stringify({ mode: "tab", tab_action: "reload", candidates: cand, explicit: true, tab_id: "t1" })]));
+  const backRes = JSON.parse(browserMain([JSON.stringify({ mode: "tab", tab_action: "back", candidates: cand, explicit: true, tab_id: "t1" })]));
+  const fwdRes = JSON.parse(browserMain([JSON.stringify({ mode: "tab", tab_action: "forward", candidates: cand, explicit: true, tab_id: "t1" })]));
+  const closeRes = JSON.parse(browserMain([JSON.stringify({ mode: "tab", tab_action: "close", candidates: cand, explicit: true, tab_id: "t3" })]));
+
+  return JSON.stringify({ openRes, actRes, navGuardErr, navRes, reloadRes, backRes, fwdRes, closeRes, activeIdx, closedIDs, reloadedIDs, histOps });
+}
+function run() { return runHarness(); }
+`
+
+	cmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-")
+	cmd.Stdin = strings.NewReader(harness)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("osascript tab harness failed: %v\nstderr=%s", err, stderr.String())
+	}
+
+	var out struct {
+		OpenRes struct {
+			OK       bool   `json:"ok"`
+			TabID    string `json:"tab_id"`
+			URL      string `json:"url"`
+			WindowID int    `json:"window_id"`
+		} `json:"openRes"`
+		ActRes struct {
+			OK     bool   `json:"ok"`
+			Active bool   `json:"active"`
+			TabID  string `json:"tab_id"`
+		} `json:"actRes"`
+		NavGuardErr struct {
+			OK        bool   `json:"ok"`
+			ErrorCode string `json:"error_code"`
+		} `json:"navGuardErr"`
+		NavRes struct {
+			OK  bool   `json:"ok"`
+			URL string `json:"url"`
+		} `json:"navRes"`
+		ReloadRes struct {
+			OK     bool   `json:"ok"`
+			Action string `json:"action"`
+		} `json:"reloadRes"`
+		BackRes struct {
+			OK  bool   `json:"ok"`
+			URL string `json:"url"`
+		} `json:"backRes"`
+		FwdRes struct {
+			OK  bool   `json:"ok"`
+			URL string `json:"url"`
+		} `json:"fwdRes"`
+		CloseRes struct {
+			OK     bool   `json:"ok"`
+			Closed bool   `json:"closed"`
+			TabID  string `json:"tab_id"`
+		} `json:"closeRes"`
+		ActiveIdx   int      `json:"activeIdx"`
+		ClosedIDs   []string `json:"closedIDs"`
+		ReloadedIDs []string `json:"reloadedIDs"`
+		HistOps     []string `json:"histOps"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); err != nil {
+		t.Fatalf("unmarshal tab harness output: %v (%s)", err, stdout.String())
+	}
+	if !out.OpenRes.OK || out.OpenRes.TabID != "t3" || out.OpenRes.URL != "http://localhost:3000/new" || out.OpenRes.WindowID != 555 {
+		t.Fatalf("unexpected openRes: %+v", out.OpenRes)
+	}
+	if !out.ActRes.OK || !out.ActRes.Active || out.ActRes.TabID != "t2" || out.ActiveIdx != 2 {
+		t.Fatalf("unexpected actRes=%+v activeIdx=%d", out.ActRes, out.ActiveIdx)
+	}
+	if out.NavGuardErr.OK || out.NavGuardErr.ErrorCode != "url_mismatch" {
+		t.Fatalf("expected url_mismatch guard on navigate, got %+v", out.NavGuardErr)
+	}
+	if !out.NavRes.OK || out.NavRes.URL != "http://localhost:3000/updated" {
+		t.Fatalf("unexpected navRes: %+v", out.NavRes)
+	}
+	if !out.ReloadRes.OK || len(out.ReloadedIDs) != 1 || out.ReloadedIDs[0] != "t1" {
+		t.Fatalf("unexpected reloadRes=%+v reloaded=%+v", out.ReloadRes, out.ReloadedIDs)
+	}
+	if !out.BackRes.OK || out.BackRes.URL != "http://localhost:3000/prev" || !out.FwdRes.OK || out.FwdRes.URL != "http://localhost:3000/next" {
+		t.Fatalf("unexpected back/forward: back=%+v fwd=%+v hist=%+v", out.BackRes, out.FwdRes, out.HistOps)
+	}
+	if !out.CloseRes.OK || !out.CloseRes.Closed || out.CloseRes.TabID != "t3" || len(out.ClosedIDs) != 1 || out.ClosedIDs[0] != "t3" {
+		t.Fatalf("unexpected closeRes=%+v closed=%+v", out.CloseRes, out.ClosedIDs)
+	}
+}

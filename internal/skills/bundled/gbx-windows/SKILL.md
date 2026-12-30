@@ -42,7 +42,7 @@ Automate Windows desktop applications cleanly using **GBX's built-in Windows UI 
 
 ## Scope Boundaries & Gotchas
 
-- **No AppleScript `browser_read_page` on Windows:** `browser_read_page` is macOS-only. On Windows browsers, use `ui_inspect(web_only=true, max_text_length=2000, max_nodes=1000)` for background reading/controls, or hand off to `gbx-chrome` (CDP / Playwright) for full DOM/Network control.
+- **Native CDP on Windows (zero install):** `browser_cdp`, `browser_tab`, `browser_read_page`, and `browser_eval` work natively on Windows via built-in Chrome DevTools Protocol (`browser_cdp(action="launch")` auto-discovers Chrome/Edge/Brave/Chromium without npm/Playwright). For already-open browser windows without a CDP port, use `ui_inspect(web_only=true, max_text_length=2000, max_nodes=1000)` and `ui_screenshot(web_only=true)`.
 - **Foreground fallback & `--background-only`:** Pass `activate: true` / `background: false` or `drag` only when a DirectX/OpenGL canvas ignores UIA and `PostMessage`. Keep `restore_focus: true` and `restore_cursor: true` (defaults). Under `--background-only` (`GBX_CUA_BACKGROUND_ONLY=1`) or per-call `background_only: true`, foreground activation, `drag`/`move`, clipboard `paste`, and multi-key foreground hotkeys are strictly blocked.
 - **Blocked sensitive Windows processes:** `consent.exe` (UAC), `CredentialUIBroker.exe`, `LogonUI.exe`, `LockApp.exe`, `SecHealthUI.exe`, `lsass.exe`, `winlogon.exe`, and `IsPassword` fields (`<redacted>`) are strictly blocked/redacted.
 

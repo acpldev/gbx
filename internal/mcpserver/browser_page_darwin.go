@@ -47,12 +47,17 @@ type darwinBrowserPayload struct {
 	MaxExtract            int                 `json:"max_extract_chars"`
 	Script                string              `json:"script,omitempty"`
 	MaxChars              int                 `json:"max_chars,omitempty"`
+	TabAction             string              `json:"tab_action,omitempty"`
+	URL                   string              `json:"url,omitempty"`
+	Active                *bool               `json:"active,omitempty"`
+	IgnoreCache           bool                `json:"ignore_cache,omitempty"`
 }
 
 type darwinBrowserEnvelope struct {
 	OK              bool                `json:"ok"`
 	ErrorCode       string              `json:"error_code"`
 	Error           string              `json:"error"`
+	Action          string              `json:"action"`
 	Browser         string              `json:"browser"`
 	BundleID        string              `json:"bundle_id"`
 	WindowID        int                 `json:"window_id"`
@@ -61,6 +66,7 @@ type darwinBrowserEnvelope struct {
 	TabID           string              `json:"tab_id"`
 	TabIndex        int                 `json:"tab_index"`
 	Active          *bool               `json:"active"`
+	Closed          bool                `json:"closed"`
 	Title           string              `json:"title"`
 	URL             string              `json:"url"`
 	Format          string              `json:"format"`
@@ -162,6 +168,7 @@ func (darwinBrowserPageBackend) ReadPage(ctx context.Context, req BrowserReadPag
 	}
 
 	res := BrowserReadPageResult{
+		Backend:         "applescript",
 		Browser:         env.Browser,
 		BundleID:        env.BundleID,
 		WindowID:        env.WindowID,
@@ -217,6 +224,7 @@ func (darwinBrowserPageBackend) EvalJS(ctx context.Context, req BrowserEvalReque
 		active = *env.Active
 	}
 	return BrowserEvalResult{
+		Backend:         "applescript",
 		Browser:         env.Browser,
 		BundleID:        env.BundleID,
 		WindowID:        env.WindowID,
@@ -232,6 +240,53 @@ func (darwinBrowserPageBackend) EvalJS(ctx context.Context, req BrowserEvalReque
 		Raw:             env.Raw,
 		TotalChars:      env.TotalChars,
 		Truncated:       env.Truncated,
+		Warning:         env.Warning,
+		Hint:            env.Hint,
+	}, nil
+}
+
+func (darwinBrowserPageBackend) TabAction(ctx context.Context, req BrowserTabRequest) (BrowserTabResult, error) {
+	payload := darwinBrowserPayload{
+		Mode:                  "tab",
+		TabAction:             req.Action,
+		URL:                   req.URL,
+		Active:                req.Active,
+		IgnoreCache:           req.IgnoreCache,
+		Candidates:            req.Candidates,
+		Explicit:              req.Explicit,
+		WindowID:              req.WindowID,
+		BrowserWindowID:       req.BrowserWindowID,
+		WindowIndex:           req.WindowIndex,
+		TabID:                 req.TabID,
+		TabIndex:              req.TabIndex,
+		URLContains:           req.URLContains,
+		TitleContains:         req.TitleContains,
+		ExpectedURLContains:   req.ExpectedURLContains,
+		ExpectedTitleContains: req.ExpectedTitleContains,
+		WindowHints:           req.WindowHints,
+	}
+	env, err := runDarwinBrowserJXA(ctx, payload)
+	if err != nil {
+		return BrowserTabResult{}, err
+	}
+	active := false
+	if env.Active != nil {
+		active = *env.Active
+	}
+	return BrowserTabResult{
+		Action:          firstNonEmptyCUA(env.Action, req.Action),
+		Backend:         "applescript",
+		Browser:         env.Browser,
+		BundleID:        env.BundleID,
+		WindowID:        env.WindowID,
+		BrowserWindowID: env.BrowserWindowID,
+		WindowIndex:     env.WindowIndex,
+		TabID:           env.TabID,
+		TabIndex:        env.TabIndex,
+		Active:          active,
+		Closed:          env.Closed,
+		Title:           env.Title,
+		URL:             env.URL,
 		Warning:         env.Warning,
 		Hint:            env.Hint,
 	}, nil
@@ -1006,7 +1061,8 @@ function run(argv) {
     return fail("invalid_request", "", "", "invalid JSON payload: " + e.message);
   }
 
-  const mode = req.mode === "eval" ? "eval" : "read";
+  const mode = req.mode === "eval" ? "eval" : (req.mode === "tab" ? "tab" : "read");
+  const tabAction = String(req.tab_action || "").toLowerCase();
   let preparedEval = null;
   if (mode === "eval") {
     preparedEval = prepareEvalScript(req.script, req.max_chars);
@@ -1083,6 +1139,7 @@ function run(argv) {
     !!wantBrowserWinID ||
     (hasTabFilter && (req.list_tabs || wantTabIdx === 0))
   );
+  const scanNeedsTabHit = !(mode === "tab" && tabAction === "open");
 
   function filterEligibleWindows(winsObj) {
     const eligible = [];
@@ -1217,12 +1274,19 @@ function run(argv) {
               matchedListResult = listed;
               break;
             }
-          } else {
+          } else if (scanNeedsTabHit) {
             const hit = findTargetTab(collected);
             if (hit && hit.tabObj) {
               selected = { spec: cand, app: app };
               selectedWins = collected;
               matchedTabHit = hit;
+              break;
+            }
+          } else {
+            const eligible = filterEligibleWindows(collected);
+            if (eligible.length > 0) {
+              selected = { spec: cand, app: app };
+              selectedWins = collected;
               break;
             }
           }
@@ -1290,6 +1354,60 @@ function run(argv) {
     });
   }
 
+  if (mode === "tab" && tabAction === "open") {
+    const eligible = filterEligibleWindows(selectedWins);
+    if (eligible.length === 0) {
+      return windowNotFoundError();
+    }
+    const targetWinObj = eligible[0];
+    const targetWin = targetWinObj.win;
+    const prevActiveIdx = targetWinObj.activeTabIndex;
+    const wantActive = req.active !== false;
+    const openURL = String(req.url || "about:blank");
+    try {
+      const tabProps = { url: openURL };
+      const created = app.Tab(tabProps);
+      targetWin.tabs.push(created);
+      const refreshedTabs = targetWin.tabs();
+      const newTabIndex = refreshedTabs.length;
+      const newTab = refreshedTabs[newTabIndex - 1] || created;
+      if (family === "safari") {
+        if (wantActive) {
+          try { targetWin.currentTab = newTab; } catch (e) {}
+        }
+      } else {
+        if (wantActive) {
+          try { targetWin.activeTabIndex = newTabIndex; } catch (e) {}
+        } else if (prevActiveIdx >= 1 && prevActiveIdx <= refreshedTabs.length) {
+          try { targetWin.activeTabIndex = prevActiveIdx; } catch (e) {}
+        }
+      }
+      const newTabID = getTabID(newTab, family);
+      const newTabURL = getTabURL(newTab) || openURL;
+      const newTabTitle = getTabTitle(newTab, family);
+      return JSON.stringify({
+        ok: true,
+        action: "open",
+        browser: spec.app_name,
+        bundle_id: spec.bundle_id,
+        window_id: targetWinObj.windowID || 0,
+        browser_window_id: targetWinObj.browserWindowID || "",
+        window_index: targetWinObj.windowIndex,
+        tab_id: newTabID || "",
+        tab_index: newTabIndex,
+        active: wantActive,
+        title: newTabTitle,
+        url: newTabURL
+      });
+    } catch (e) {
+      const msg = String(e && e.message || e);
+      if (isAutomationDenied(msg)) {
+        return fail("automation_denied", spec.app_name, openURL, msg);
+      }
+      return fail("error", spec.app_name, openURL, "failed to open tab in " + spec.app_name + ": " + msg);
+    }
+  }
+
   const hit = matchedTabHit || findTargetTab(selectedWins);
   if (!hit || hit.winNotFound) {
     return windowNotFoundError();
@@ -1327,6 +1445,156 @@ function run(argv) {
       tabURL,
       'target tab title "' + tabTitle + '" (URL "' + tabURL + '", ' + prov + ') does not match expected_title_contains "' + req.expected_title_contains + '"; JavaScript was not executed'
     );
+  }
+
+  if (mode === "tab") {
+    try {
+      if (tabAction === "activate") {
+        if (family === "safari") {
+          targetWinObj.win.currentTab = targetTab;
+        } else {
+          targetWinObj.win.activeTabIndex = targetTabObj.tabIndex;
+        }
+        return JSON.stringify({
+          ok: true,
+          action: "activate",
+          browser: spec.app_name,
+          bundle_id: spec.bundle_id,
+          window_id: targetWinObj.windowID || 0,
+          browser_window_id: targetWinObj.browserWindowID || "",
+          window_index: targetWinObj.windowIndex,
+          tab_id: targetTabObj.tabID || "",
+          tab_index: targetTabObj.tabIndex,
+          active: true,
+          title: tabTitle,
+          url: tabURL
+        });
+      }
+      if (tabAction === "navigate") {
+        const navURL = String(req.url || "");
+        targetTab.url = navURL;
+        const afterURL = getTabURL(targetTab) || navURL;
+        const afterTitle = getTabTitle(targetTab, family) || tabTitle;
+        return JSON.stringify({
+          ok: true,
+          action: "navigate",
+          browser: spec.app_name,
+          bundle_id: spec.bundle_id,
+          window_id: targetWinObj.windowID || 0,
+          browser_window_id: targetWinObj.browserWindowID || "",
+          window_index: targetWinObj.windowIndex,
+          tab_id: targetTabObj.tabID || "",
+          tab_index: targetTabObj.tabIndex,
+          active: targetTabObj.active,
+          title: afterTitle,
+          url: afterURL
+        });
+      }
+      if (tabAction === "reload") {
+        let reloaded = false;
+        if (family !== "safari") {
+          try { targetTab.reload(); reloaded = true; } catch (e) {}
+          if (!reloaded) {
+            try { app.reload(targetTab); reloaded = true; } catch (e) {}
+          }
+        }
+        if (!reloaded) {
+          try {
+            if (family === "safari") {
+              app.doJavaScript("location.reload()", { in: targetTab });
+              reloaded = true;
+            }
+          } catch (e) {}
+        }
+        if (!reloaded) {
+          targetTab.url = tabURL;
+        }
+        return JSON.stringify({
+          ok: true,
+          action: "reload",
+          browser: spec.app_name,
+          bundle_id: spec.bundle_id,
+          window_id: targetWinObj.windowID || 0,
+          browser_window_id: targetWinObj.browserWindowID || "",
+          window_index: targetWinObj.windowIndex,
+          tab_id: targetTabObj.tabID || "",
+          tab_index: targetTabObj.tabIndex,
+          active: targetTabObj.active,
+          title: tabTitle,
+          url: tabURL
+        });
+      }
+      if (tabAction === "back" || tabAction === "forward") {
+        let done = false;
+        if (family !== "safari") {
+          try {
+            if (tabAction === "back" && typeof targetTab.goBack === "function") {
+              targetTab.goBack();
+              done = true;
+            } else if (tabAction === "forward" && typeof targetTab.goForward === "function") {
+              targetTab.goForward();
+              done = true;
+            }
+          } catch (e) {}
+        }
+        if (!done) {
+          const histJS = tabAction === "back" ? "history.back()" : "history.forward()";
+          if (family === "safari") {
+            app.doJavaScript(histJS, { in: targetTab });
+          } else {
+            app.execute(targetTab, { javascript: histJS });
+          }
+        }
+        const afterURL = getTabURL(targetTab) || tabURL;
+        const afterTitle = getTabTitle(targetTab, family) || tabTitle;
+        return JSON.stringify({
+          ok: true,
+          action: tabAction,
+          browser: spec.app_name,
+          bundle_id: spec.bundle_id,
+          window_id: targetWinObj.windowID || 0,
+          browser_window_id: targetWinObj.browserWindowID || "",
+          window_index: targetWinObj.windowIndex,
+          tab_id: targetTabObj.tabID || "",
+          tab_index: targetTabObj.tabIndex,
+          active: targetTabObj.active,
+          title: afterTitle,
+          url: afterURL
+        });
+      }
+      if (tabAction === "close") {
+        try {
+          targetTab.close();
+        } catch (e) {
+          app.close(targetTab);
+        }
+        return JSON.stringify({
+          ok: true,
+          action: "close",
+          browser: spec.app_name,
+          bundle_id: spec.bundle_id,
+          window_id: targetWinObj.windowID || 0,
+          browser_window_id: targetWinObj.browserWindowID || "",
+          window_index: targetWinObj.windowIndex,
+          tab_id: targetTabObj.tabID || "",
+          tab_index: targetTabObj.tabIndex,
+          active: false,
+          closed: true,
+          title: tabTitle,
+          url: tabURL
+        });
+      }
+      return fail("error", spec.app_name, tabURL, "unsupported tab_action: " + tabAction);
+    } catch (e) {
+      const msg = String(e && e.message || e);
+      if (isAutomationDenied(msg)) {
+        return fail("automation_denied", spec.app_name, tabURL, msg);
+      }
+      if (isJSDisabled(msg, family)) {
+        return fail(family === "safari" ? "js_disabled_safari" : "js_disabled_chromium", spec.app_name, tabURL, msg);
+      }
+      return fail("error", spec.app_name, tabURL, "browser_tab " + tabAction + " failed in " + spec.app_name + ": " + msg);
+    }
   }
 
   if (isInternalURL(tabURL)) {

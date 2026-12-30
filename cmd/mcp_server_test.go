@@ -225,13 +225,13 @@ func TestMCPServerComputerUseOnlyStartsWithoutWorkspace(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("parse tools/list response: %v (%s)", err, lines[1])
 	}
-	if len(listResp.Result.Tools) != 12 {
-		t.Fatalf("expected exactly 12 CUA tools (desktop + browser + mobile + batch), got %+v", listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 14 {
+		t.Fatalf("expected exactly 14 CUA tools (desktop + browser + CDP + mobile + batch), got %+v", listResp.Result.Tools)
 	}
 	for _, tool := range listResp.Result.Tools {
 		switch tool.Name {
 		case "ui_list_windows", "ui_inspect", "ui_screenshot", "ui_act",
-			"browser_read_page", "browser_eval",
+			"browser_read_page", "browser_eval", "browser_tab", "browser_cdp",
 			"mobile_list_devices", "mobile_inspect", "mobile_screenshot", "mobile_act",
 			"run_batch", "read_batch":
 		default:

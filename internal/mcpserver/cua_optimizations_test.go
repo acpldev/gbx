@@ -285,6 +285,8 @@ func TestCUASchemaMatchesStrictDecodersAndHelperActions(t *testing.T) {
 		{"ui_act", func() any { return new(uiActArgs) }},
 		{"browser_read_page", func() any { return new(browserReadPageArgs) }},
 		{"browser_eval", func() any { return new(browserEvalArgs) }},
+		{"browser_tab", func() any { return new(browserTabArgs) }},
+		{"browser_cdp", func() any { return new(browserCDPArgs) }},
 	}
 	for _, tc := range checks {
 		td, ok := byName[tc.name]

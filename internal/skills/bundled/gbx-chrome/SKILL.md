@@ -1,108 +1,103 @@
 ---
 name: gbx-chrome
-description: Use when reading open browser tabs or automating Chrome, Safari, Arc, Brave, Edge, Chromium, Electron webviews, or debuggable Android WebViews — combining GBX macOS AppleScript reading & guarded JS eval (browser_read_page, browser_eval), browser-scoped Accessibility trees (ui_inspect web_only=true, role_root="dialog", roles, root_ref), viewport-only screenshots (ui_screenshot web_only=true), and protocol-level CDP/Playwright control. Do NOT trigger for native non-browser macOS/Windows desktop apps (use gbx-macos or gbx-windows), native Android/iOS mobile screens outside a debuggable WebView (use gbx-android or gbx-ios), or local Git repo coding/builds (use gbx-local-coding).
+description: Use when reading open browser tabs or automating Chrome, Safari, Arc, Brave, Edge, Chromium, Electron webviews, or debuggable Android WebViews — combining GBX built-in native Chrome DevTools Protocol (browser_cdp, zero external install), tab lifecycle control (browser_tab), macOS AppleScript reading & guarded JS eval (browser_read_page, browser_eval), browser-scoped Accessibility trees (ui_inspect web_only=true, role_root="dialog", roles, root_ref), and viewport-only screenshots (ui_screenshot web_only=true). Do NOT trigger for native non-browser macOS/Windows desktop apps (use gbx-macos or gbx-windows), native Android/iOS mobile screens outside a debuggable WebView (use gbx-android or gbx-ios), or local Git repo coding/builds (use gbx-local-coding).
 ---
 
 # GBX Chrome, Browser & Android WebView Automation
 
-Choose the lightest reliable layer first: **background AppleScript page reading & guarded JS evaluation (`browser_read_page`, `browser_eval`)** on macOS with stable window/tab IDs, **browser-scoped Accessibility (`ui_inspect` with `web_only=true`, `role_root="dialog"`, `roles`, `root_ref`) and viewport screenshots (`ui_screenshot` with `web_only=true`)** without a debug profile, and **CDP / Playwright** for multi-step DOM, Network, Console, or debuggable Android WebView automation.
+GBX ships a **zero-install native Chrome DevTools Protocol (CDP) engine (`browser_cdp`)** plus **tab lifecycle control (`browser_tab`)**, **background AppleScript page reading & guarded JS eval (`browser_read_page`, `browser_eval`)**, and **browser-scoped Accessibility (`ui_inspect` / `ui_screenshot` with `web_only=true`)** — no Node.js, npm, Playwright, or external MCP servers needed.
 
 ## Core Principles & Applicability
 
-- **Pick the lightest layer on Turn 1:**
-  - Need to list open windows/tabs (mapping AX `window_id` ↔ AppleScript `browser_window_id` ↔ `tab_id`) or read full rendered webpage content (`text`, `markdown`, `html`, CSS `selector`, `include_links`) from a running macOS browser? Call **`browser_read_page`** immediately — zero debug profile, zero focus stealing, works under `--background-only`.
-  - Need to run synchronous in-page JavaScript (e.g., inspect computed styles, iframe state, modal form values, or trigger JS helpers) in a running macOS browser tab? Call **`browser_eval`** pinned by `tab_id`, `window_id`, `url_contains`, or `expected_url_contains` — never drop down to raw `osascript` `execute active tab javascript`!
-  - Need clickable webpage handles without CDP (or working on Windows, or when macOS Chrome AppleScript JS is disabled)? Call **`ui_inspect(app=..., web_only=true)`** (defaults to `max_nodes=500`), **`ui_inspect(..., role_root="dialog")`** for open modals/React portals (walks from the end of `<body>` first so portals aren't truncated), **`ui_inspect(..., roles=["textarea","textfield","button"])`** for unlabeled form inputs, or **`ui_inspect(..., root_ref="s1:e42")`** for a specific subtree.
-  - Need layout-clean webpage screenshots without tab bar / address bar / bookmarks bar? Call **`ui_screenshot(window_id=..., web_only=true)`** (keeps `bounds`, `scale_x`/`scale_y`, `coord_space="image"`, and `annotate=true` aligned strictly to the webpage viewport).
-  - Need deep async DOM mutation, network/console capture, file uploads, or debuggable Android WebView inspection? Use **CDP / Playwright** over `127.0.0.1:9222`.
-- **Two Window ID Systems on macOS (Important!):**
-  - `ui_list_windows` returns macOS **WindowServer / AX `window_id`** (`CGWindowID`, e.g. `122408`).
-  - Chrome AppleScript `id of window` is Chromium's internal **`browser_window_id`** (SessionID, e.g. `"93001297"`), and `id of tab` is Chromium's stable **`tab_id`** (e.g. `"93001301"`). (In Safari, `browser_window_id` equals `window_id`.)
-  - **Never rely on drifting `window 1` / `tab 4` indices in multi-window sessions:** opening a new window shifts `window_index`. Both `browser_read_page` and `browser_eval` accept macOS AX `window_id` directly (correlating via `CGWindowList` bounds, title, and z-order), as well as `browser_window_id` and `tab_id` returned by `browser_read_page(list_tabs=true)`.
-- **Anti-footgun JS targeting & stale handle safety:**
-  - `browser_eval` **refuses to run blindly against an unverified active tab**: always pass `tab_id`, `url_contains`, `title_contains`, `expected_url_contains`, or `window_id + tab_index` (or explicit `allow_active_tab=true`). Pass `expected_url_contains` to abort *before* executing JS if the active tab changed.
-  - `ui_act` (`press`, `set_value`, `focus`, `type`, `click`, `scroll`) validates generation freshness and live element identity — superseded snapshot refs, detached elements, hidden portals, and role/label-mutated handles fail explicitly with stale-ref errors instead of silently clicking old coordinates.
-- **Background-first & zero-popup batching:** `browser_read_page`, `ui_list_windows`, `ui_inspect`, and `ui_screenshot` are `readOnlyHint: true` and group in `read_batch`. Group `ui_act` and `browser_eval` steps in `run_batch`.
-- **Credential, privacy, and protocol safety:** `browser_read_page` never reads cookies or storage and automatically redacts password/OTP inputs. Never log cookies, `Authorization` headers, `localStorage` tokens, or credential form values in `browser_eval` or CDP scripts, and bind `--remote-debugging-port` strictly to `127.0.0.1`.
+- **Pick the lightest reliable layer on Turn 1:**
+  - **Already-open macOS browser (no debug port needed):**
+    - Read rendered text/markdown/HTML or list windows/tabs (`window_id` ↔ `browser_window_id` ↔ `tab_id`): **`browser_read_page`**.
+    - Open, switch, navigate, reload, go back/forward, or close tabs in background: **`browser_tab`**.
+    - Run guarded synchronous in-page JS: **`browser_eval`** (pinned by `tab_id`, `window_id`, `url_contains`, or `expected_url_contains`).
+  - **Console logs, Network requests/headers/bodies, async JS Promises, CSS selector click/fill/upload/wait, full-page screenshots, viewport emulation, Windows/Linux browsers, or Android WebViews (zero install!):**
+    - Call **`browser_cdp`** directly! Auto-discovers `GBX_CDP_URL`, `127.0.0.1:9222`, and Chrome 136+ `DevToolsActivePort` (`chrome://inspect/#remote-debugging`), or launches an isolated local Chrome/Edge/Brave/Chromium instance in one call with **`browser_cdp(action="launch")`** (no npm/Playwright install).
+    - Once connected (or when passing `cdp_url`/`target_id`/`backend="cdp"`), **`browser_read_page`**, **`browser_eval`** (with async `await`!), and **`browser_tab`** all work seamlessly over CDP across macOS, Windows, and Linux.
+  - **Non-CDP clickable handles & modals (macOS & Windows):**
+    - **`ui_inspect(app=..., web_only=true)`** (default `max_nodes=500`), **`role_root="dialog"`** for React portals/modals, **`roles=["textarea","textfield","button"]`** for unlabeled inputs, **`root_ref="s1:e42"`** for subtrees, and **`ui_screenshot(web_only=true)`** for viewport-only captures without browser chrome.
+- **Two Window ID Systems on macOS:**
+  - `ui_list_windows` returns macOS AX/CG **`window_id`** (e.g. `122408`).
+  - Chrome AppleScript uses internal **`browser_window_id`** (e.g. `"93001297"`) and stable **`tab_id`** (e.g. `"93001301"`).
+  - Never rely on drifting `window 1` / `tab 4` indices in multi-window sessions: `browser_read_page`, `browser_eval`, and `browser_tab` all accept macOS AX `window_id`, `browser_window_id`, `tab_id`, or CDP `target_id`.
+- **Anti-footgun guards & privacy invariants:**
+  - `browser_eval` and `browser_tab(action="close")` refuse to act blindly on an unverified active tab unless targeted or guarded (`tab_id`/`target_id`/`url_contains`/`expected_url_contains` or explicit `allow_active_tab=true`).
+  - `browser_cdp` enforces **loopback-only** endpoints (`127.0.0.1`, `localhost`, `::1`), **redacts sensitive headers** (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, etc.) in `network` output, and blocks raw cookie-dump CDP methods (`Network.getCookies`, `Network.getAllCookies`, `Storage.getCookies`).
+  - `ui_act` strictly rejects superseded/detached/mutated accessibility handles with `stale ui ref` errors.
+- **Background-first & batching:** `browser_read_page`, `ui_list_windows`, `ui_inspect`, and `ui_screenshot` are `readOnlyHint: true` (group in `read_batch`). Group `browser_tab`, `browser_cdp`, `browser_eval`, and `ui_act` in `run_batch`.
 
 ## Workflow
 
-1. **Discover stable window & tab IDs on macOS (fastest path):**
-   - Call `browser_read_page(list_tabs=true)` (never needs JavaScript) to get both `windows[]` (mapping AX `window_id` ↔ `browser_window_id` ↔ `bounds`) and `tabs[]` (`window_id`, `browser_window_id`, `tab_id`, `window_index`, `tab_index`, `active`, `title`, `url`).
-   - Read a specific tab safely by `tab_id`, `window_id`, or `url_contains` (plus optional `expected_url_contains`): `browser_read_page(tab_id="93001301", format="markdown", selector="main")`.
-   - Paginate long pages via `offset` and `max_chars` (default `32000`, range `200..200000`) using returned `next_offset`.
-2. **Run guarded in-page JavaScript on macOS (`browser_eval`):**
-   - Pin by `tab_id` (preferred) or `window_id` + `expected_url_contains`, or `url_contains` (works on background tabs without activating them!):
-     `browser_eval(tab_id="93001301", expected_url_contains="localhost:3000", script="return document.querySelectorAll('iframe').length;")`.
-   - Both single expressions (`document.title`, `({w: innerWidth, h: innerHeight})`) and multi-statement bodies with `return` run inside a CSP-safe IIFE (no `eval`/`new Function` in the page).
-3. **Inspect & act in the background via Accessibility (macOS & Windows, no CDP needed):**
-   - Webpage subtree: `ui_inspect(window_id=122408, web_only=true)` (default `max_nodes=500`, max `1000`).
-   - Open modal / React portal: `ui_inspect(window_id=122408, role_root="dialog")` (jumps straight to the portal appended at the end of `<body>`, avoiding background-page truncation).
-   - Unlabeled form inputs (`<textarea>`, `<input>`): `ui_inspect(window_id=122408, role_root="dialog", roles=["textarea", "textfield", "button"])` or `query="textarea"` / `query="input"`.
-   - Drill into any subtree: `ui_inspect(root_ref="s1:e42")`.
-   - Interact using returned `sN:eM` refs via `ui_act(action="press"|"set_value"|"type"|"scroll", ref="s1:e12")`. If DOM mutates and `ui_act` returns a `stale ui ref` error, re-run `ui_inspect`.
-   - Layout verification without browser chrome: `ui_screenshot(window_id=122408, web_only=true)` (optionally with `annotate=true`).
-4. **Full protocol control via CDP / Playwright:**
-   - Check for an existing local CDP endpoint (`curl -fsS http://127.0.0.1:9222/json/version`), or launch an isolated debug profile (never point `--user-data-dir` at a live profile lock):
-     ```bash
-     # macOS:
-     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-       --remote-debugging-port=9222 --user-data-dir="$HOME/.cache/gbx-chrome-profile" &
-     # Linux:
-     google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.cache/gbx-chrome-profile" &
-     ```
-   - Connect Playwright (`chromium.connectOverCDP('http://127.0.0.1:9222')`), prefer ARIA/role locators (`getByRole`, `getByLabel`, `getByPlaceholder`, `getByText`), and use protocol waits (`networkidle`, response URLs, locator visibility) rather than blind `sleep`.
-5. **Debuggable Android WebViews via `adb` + CDP:**
+1. **Everyday macOS browser tabs (zero setup, already logged in):**
+   - List tabs & ID mappings: `browser_read_page(list_tabs=true)`.
+   - Open / switch / navigate / reload / back / forward / close:
+     - `browser_tab(action="open", url="http://localhost:3000", window_id=122408)`
+     - `browser_tab(action="navigate", tab_id="93001301", expected_url_contains="localhost:3000", url="http://localhost:3000/settings")`
+     - `browser_tab(action="activate", url_contains="localhost:3000")`
+     - `browser_tab(action="close", tab_id="93001301", expected_url_contains="localhost:3000")`
+   - Read / evaluate: `browser_read_page(tab_id="93001301", format="markdown", selector="main")` and `browser_eval(tab_id="93001301", expected_url_contains="localhost:3000", script="return document.title;")`.
+2. **Native CDP DevTools diagnostics & full automation (`browser_cdp`, macOS / Windows / Linux):**
+   - Check existing endpoints or installed browsers: `browser_cdp(action="status")`.
+   - Connect to an existing browser (`127.0.0.1:9222` or Chrome 136+ `chrome://inspect/#remote-debugging`): `browser_cdp(action="connect")` — or launch a zero-install managed Chrome/Edge/Brave/Chromium instance: `browser_cdp(action="launch", url="http://localhost:3000", headless=false)` (uses isolated `~/.gbx/cdp-profile`, or `ephemeral=true` for a clean temp profile; automatically defaults to `headless=true` under `--background-only`).
+   - Attach to a tab early so Console & Network events buffer continuously: `browser_cdp(action="attach", url_contains="localhost:3000")`.
+   - Inspect **Console logs & uncaught JS exceptions**: `browser_cdp(action="console", level="error")`.
+   - Inspect **Network requests, status codes, failures & response bodies**:
+     - List failures: `browser_cdp(action="network", failed_only=true, include_headers=true)`
+     - Fetch a specific response body: `browser_cdp(action="network", request_id="<id>", include_body=true)`
+   - Interact via CSS selectors + async JS + screenshots:
+     - `browser_cdp(action="fill", selector="textarea[name=note]", text="Hello", press_enter=false)`
+     - `browser_cdp(action="click", selector="button[type=submit]")`
+     - `browser_cdp(action="wait_for", selector=".toast-success", state="visible", timeout_ms=5000)`
+     - `browser_cdp(action="eval", script="const r = await fetch('/api/health'); return {status: r.status, body: await r.text()};")`
+     - `browser_cdp(action="screenshot", full_page=true)` or `browser_cdp(action="screenshot", selector=".modal")`
+     - `browser_cdp(action="set_files", selector="input[type=file]", files=["/abs/path/file.png"])`
+     - `browser_cdp(action="emulate", width=390, height=844, device_scale_factor=3, mobile=true)`
+     - `browser_cdp(action="send", cdp_method="Performance.getMetrics")` (raw CDP escape hatch)
+   - Clean up managed browser when done: `browser_cdp(action="close_browser")`.
+3. **Debuggable Android WebViews via `adb` + native `browser_cdp` (no Playwright needed):**
    ```bash
    adb -s <serial> shell grep -a webview_devtools_remote /proc/net/unix
    adb -s <serial> forward tcp:9222 localabstract:webview_devtools_remote_<pid>
-   curl -fsS http://127.0.0.1:9222/json/list
-   # Release when done:
-   adb -s <serial> forward --remove tcp:9222
    ```
+   Then call `browser_cdp(action="connect", cdp_url="http://127.0.0.1:9222")` → `targets` / `console` / `network` / `eval` / `screenshot`, and release with `adb -s <serial> forward --remove tcp:9222`.
 
 ## Tool Usage Guide
 
-| Tool | When | Key params / What to extract |
+| Tool | When | Key params / Capabilities |
 | :--- | :--- | :--- |
-| `browser_read_page` | Read full webpage text/markdown/HTML or list windows/tabs on macOS | `browser`, `list_tabs`, `window_id` (AX/CGWindowID), `browser_window_id`, `tab_id`, `window_index`, `tab_index`, `url_contains`, `title_contains`, `expected_url_contains`, `expected_title_contains`, `selector`, `format` (`text`\|`markdown`\|`html`), `max_chars`, `offset`, `include_links`. |
-| `browser_eval` | Run guarded synchronous JS in a pinned macOS browser tab (background-safe) | `script` (required), `tab_id`, `window_id`, `browser_window_id`, `url_contains`, `title_contains`, `expected_url_contains`, `expected_title_contains`, `allow_active_tab`, `max_chars`. Returns `value`/`raw`, `result_type`, and full tab provenance. |
-| `ui_inspect` | Clickable webpage/modal/form handles on macOS/Windows or when AppleScript JS is off | `app`/`window_id`, `web_only=true` (default `max_nodes=500`), `role_root="dialog"\|"AXWebArea"\|"Document"`, `root_ref="s1:e42"`, `roles=["textarea","textfield","button"]`, `max_text_length` (40–4000), `max_nodes` (up to 1000), `interactive_only`, `query`. |
-| `ui_screenshot` | Background webpage or full-window visual check | `window_id`, `web_only=true` (crops strictly to webpage viewport, excluding tab/address/bookmarks bars), `annotate=true`, `region`, `output_path`. |
-| `ui_act` | Background webpage interaction without CDP | `action="press"\|"set_value"\|"type"\|"scroll"`, `ref="s1:e5"` (strictly rejects stale/superseded/detached refs). |
-| `read_batch` / `run_batch` | Multi-step browser reads or interactions in one call | Combine `browser_read_page` + `ui_inspect` + `ui_screenshot` in `read_batch`; chain `ui_act` + `browser_eval` in `run_batch`. |
-| CDP / Playwright (`127.0.0.1:9222`) | Complex async SPAs, network/console logs, WebGL/Canvas, Android WebViews | `connectOverCDP`, `page.on('console')`, `page.on('requestfailed')`, `locator.screenshot(...)`, `Page.captureScreenshot`. |
-
-## Scope Boundaries & Gotchas
-
-- **macOS-only for `browser_read_page` & `browser_eval`:** Supported browsers are Google Chrome, Chrome Canary, Chromium, Safari, Safari Technology Preview, Arc, Brave Browser, Microsoft Edge, Vivaldi, Opera, and Orion. On Windows/Linux, use `ui_inspect(web_only=true)` / `ui_screenshot(web_only=true)` or CDP instead.
-- **Chrome/Safari AppleScript JS setting:** Chrome/Chromium requires `View > Developer > Allow JavaScript from Apple Events`; Safari uses `Develop > Allow JavaScript from Apple Events` (Safari plain `format="text"` falls back to native `tab.text()` if JS is off). `list_tabs=true` never executes JavaScript.
-- **Synchronous JS only in `browser_eval`:** AppleScript cannot await Promises (`browser_eval` reports `result_type="promise"` with a hint). For async network/console tracing or cross-origin iframes, use CDP / Playwright.
-- **Internal browser URLs (`chrome://`, `about:`, `edge://`, `devtools://`):** AppleScript JavaScript cannot inspect internal pages; fall back to `ui_inspect` or `ui_screenshot`.
-- **`--allow-app` & `--background-only`:** Both `browser_read_page` and `browser_eval` enforce `--allow-app`, never launch closed browsers, and are 100% background-only (work under `--background-only`).
-- **Human-only gates:** Never bypass CAPTCHAs, MFA, or payment confirmation screens; pause and let the user complete authentication or payment directly.
+| `browser_read_page` | Read webpage text/markdown/HTML or list tabs (AppleScript on macOS; CDP cross-platform) | `browser`, `backend` (`auto`\|`applescript`\|`cdp`), `cdp_url`, `target_id`, `list_tabs`, `window_id`, `browser_window_id`, `tab_id`, `url_contains`, `expected_url_contains`, `selector`, `format`, `offset`, `max_chars`, `include_links`. |
+| `browser_tab` | Open, activate, navigate, reload, go back/forward, or close tabs | `action` (`open`\|`activate`\|`navigate`\|`reload`\|`back`\|`forward`\|`close`), `url`, `tab_id`/`target_id`, `window_id`, `url_contains`, `expected_url_contains`, `active`, `ignore_cache`, `wait_until`, `allow_active_tab`. |
+| `browser_eval` | Guarded in-page JS (sync on AppleScript; async `await`/Promises on CDP) | `script`, `tab_id`/`target_id`, `window_id`, `url_contains`, `expected_url_contains`, `allow_active_tab`, `cdp_url`, `max_chars`. |
+| `browser_cdp` | Built-in zero-install CDP DevTools & automation (macOS / Windows / Linux) | `action`: `status`, `connect`, `launch`, `close_browser`, `targets`, `attach`, `console`, `network`, `eval`, `read_page`, `screenshot`, `click`, `fill`, `type`, `press_key`, `wait_for`, `set_files`, `emulate`, `send`. |
+| `ui_inspect` / `ui_act` / `ui_screenshot` | Non-CDP Accessibility handles, modals (`role_root="dialog"`), unlabeled inputs (`roles`), viewport screenshots (`web_only=true`) | Works on any running browser without debug flags. |
+| `read_batch` / `run_batch` | Multi-step browser reads or actions in one call | Combine `browser_read_page` + `ui_inspect` + `ui_screenshot` in `read_batch`; chain `browser_tab` + `browser_cdp` + `browser_eval` + `ui_act` in `run_batch`. |
 
 ## Examples
 
-### Example 1: Discover AX `window_id` ↔ `tab_id` Mapping & Read Tab (`read_batch`)
+### Example 1: Zero-Install CDP Launch + Navigate + Inspect Console & Failed Network (`run_batch`)
 
 ```json
 {
   "steps": [
-    {"tool": "browser_read_page", "arguments": {"browser": "Google Chrome", "list_tabs": true}},
-    {"tool": "browser_read_page", "arguments": {"url_contains": "localhost:3000", "expected_url_contains": "localhost:3000", "format": "markdown", "selector": "main", "include_links": true}}
+    {"tool": "browser_cdp", "arguments": {"action": "launch", "url": "http://localhost:3000", "headless": true}},
+    {"tool": "browser_cdp", "arguments": {"action": "wait_for", "selector": "main", "timeout_ms": 8000}},
+    {"tool": "browser_cdp", "arguments": {"action": "console", "level": "error"}},
+    {"tool": "browser_cdp", "arguments": {"action": "network", "failed_only": true, "include_headers": true}},
+    {"tool": "browser_cdp", "arguments": {"action": "screenshot", "full_page": false}}
   ]
 }
 ```
 
-### Example 2: Guarded In-Page JS + Modal Form Inspection & Viewport Screenshot
+### Example 2: Background Tab Lifecycle on Already-Open macOS Chrome (`run_batch`)
 
 ```json
 {
   "steps": [
-    {"tool": "browser_eval", "arguments": {"window_id": 122408, "expected_url_contains": "localhost:3000", "script": "return {title: document.title, modals: document.querySelectorAll('[role=dialog]').length};"}},
-    {"tool": "ui_inspect", "arguments": {"window_id": 122408, "role_root": "dialog", "roles": ["textarea", "textfield", "button"]}},
-    {"tool": "ui_screenshot", "arguments": {"window_id": 122408, "web_only": true}}
+    {"tool": "browser_tab", "arguments": {"action": "open", "browser": "Google Chrome", "url": "http://localhost:3000/dashboard"}},
+    {"tool": "browser_eval", "arguments": {"url_contains": "localhost:3000/dashboard", "expected_url_contains": "/dashboard", "script": "return document.title;"}}
   ]
 }
 ```

@@ -334,6 +334,8 @@ func TestComputerUseOnlyMode(t *testing.T) {
 		"ui_act":              true,
 		"browser_read_page":   true,
 		"browser_eval":        true,
+		"browser_tab":         true,
+		"browser_cdp":         true,
 		"mobile_list_devices": true,
 		"mobile_inspect":      true,
 		"mobile_screenshot":   true,

@@ -60,6 +60,7 @@ type Config struct {
 	ServeSocket          string
 	CUABackend           CUABackend
 	BrowserPageBackend   BrowserPageBackend
+	BrowserCDPBackend    BrowserCDPBackend
 	MobileBackend        MobileBackend
 	WorktreeDir          string
 	ConfigPath           string
@@ -109,6 +110,7 @@ type Server struct {
 
 	cua            CUABackend
 	browserPage    BrowserPageBackend
+	browserCDP     BrowserCDPBackend
 	mobile         MobileBackend
 	allowedApps    []string
 	backgroundOnly bool
@@ -304,6 +306,11 @@ func New(cfg Config) (*Server, error) {
 			s.browserPage = cfg.BrowserPageBackend
 		} else {
 			s.browserPage = newDefaultBrowserPageBackend()
+		}
+		if cfg.BrowserCDPBackend != nil {
+			s.browserCDP = cfg.BrowserCDPBackend
+		} else {
+			s.browserCDP = newDefaultBrowserCDPBackend(s.isAppAllowed, s.backgroundOnly)
 		}
 		if cfg.MobileBackend != nil {
 			s.mobile = cfg.MobileBackend
@@ -1201,6 +1208,9 @@ func (s *Server) closeServeBridge() {
 }
 
 func (s *Server) closeCUA() {
+	if s.browserCDP != nil {
+		_ = s.browserCDP.Close()
+	}
 	if s.mobile != nil {
 		_ = s.mobile.Close()
 	}
