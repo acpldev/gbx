@@ -13,13 +13,13 @@ import (
 
 const cuaForwardTimeout = 90 * time.Second
 
-// IsComputerUseTool reports whether name is one of the 9 desktop, macOS
-// browser page reader, or mobile computer-use tools eligible for forwarding
+// IsComputerUseTool reports whether name is one of the 10 desktop, macOS
+// browser automation, or mobile computer-use tools eligible for forwarding
 // to an unsandboxed host `gbx serve` instance.
 func IsComputerUseTool(name string) bool {
 	switch strings.TrimSpace(name) {
 	case "ui_list_windows", "ui_inspect", "ui_screenshot", "ui_act",
-		"browser_read_page",
+		"browser_read_page", "browser_eval",
 		"mobile_list_devices", "mobile_inspect", "mobile_screenshot", "mobile_act":
 		return true
 	default:

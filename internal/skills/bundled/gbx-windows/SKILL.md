@@ -11,7 +11,7 @@ Automate Windows desktop applications cleanly using **GBX's built-in Windows UI 
 
 - **Discover first, act via UIA handles:** Call `ui_list_windows()` first for exact `window_id` (HWND), `app`, `bundle_id` (`<app>.exe`), `display_scale`, and `bounds`, then `ui_inspect` for generation-qualified handles (`s1:e1`, `s1:e2`, ...).
 - **Background-first by default:** `ui_act` defaults to `background: true, activate: false`, preferring UIA `InvokePattern` → `TogglePattern` → `SelectionItemPattern` → `ExpandCollapsePattern`, `ValuePattern.SetValue` / `WM_CHAR` (full UTF-8/CJK without touching the clipboard), `ScrollPattern` / `WM_MOUSEWHEEL`, and `WindowPattern` / `SW_SHOWNOACTIVATE`.
-- **Browser & Electron shortcut (`web_only=true`):** On Windows Chrome, Edge, Firefox, or Electron windows, pass `web_only=true` (or `role_root="Document"` / `"web"`) with `max_text_length=1000` and `max_nodes=500..1000` to skip outer browser chrome, inspect the largest visible `Document` subtree, and read `web_url` / `web_title` when exposed.
+- **Browser & Electron shortcut (`web_only=true`, `role_root="dialog"`):** On Windows Chrome, Edge, Firefox, or Electron windows, pass `web_only=true` (default `max_nodes=500`) to skip outer browser chrome, `role_root="dialog"` to jump straight into open modals/React portals, `roles=["textarea","textfield","button"]` for unlabeled form inputs, `root_ref="s1:e42"` for a specific subtree, and `ui_screenshot(web_only=true)` for viewport-only captures excluding browser chrome.
 - **Silent background capture & batching:** `ui_screenshot` uses `PrintWindow(PW_RENDERFULLCONTENT)` so occluded windows capture cleanly without stealing focus. Batch read steps in `read_batch` and action sequences in `run_batch`.
 
 ## Workflow
@@ -35,8 +35,8 @@ Automate Windows desktop applications cleanly using **GBX's built-in Windows UI 
 | Tool | When | Key params / Notes |
 | :--- | :--- | :--- |
 | `ui_list_windows` | Always first for Windows apps | `app`, `include_offscreen`, `include_small`. Returns HWND `window_id`, `pid`, `bundle_id`, `bounds`, `display_scale`. |
-| `ui_inspect` | Inspect UIA tree or browser `Document` | `window_id`, `scope` (`window`\|`dock`\|`menubar`), `web_only=true`, `role_root` (`Document`\|`web`), `query`, `interactive_only`, `max_depth` (1–30), `max_nodes` (1–1000), `max_text_length` (40–4000). |
-| `ui_screenshot` | Silent `PrintWindow` capture | `window_id`, `annotate=true`, `region`, `max_dim`, `format` (`png`\|`jpeg`), `background_only`. |
+| `ui_inspect` | Inspect UIA tree or browser `Document`/modal | `window_id`, `scope` (`window`\|`dock`\|`menubar`), `web_only=true` (default `max_nodes=500`), `role_root` (`Document`\|`dialog`\|`web`), `root_ref`, `roles` (`["textarea","textfield","button"]`), `query`, `interactive_only`, `max_depth` (1–30), `max_nodes` (1–1000), `max_text_length` (40–4000). |
+| `ui_screenshot` | Silent `PrintWindow` capture | `window_id`, `web_only=true` (webpage viewport only), `annotate=true`, `region`, `max_dim`, `format` (`png`\|`jpeg`), `background_only`. |
 | `ui_act` | Background UIA / window actions | `action`, `ref` (`s1:e5`), `window_id`, `text`, `keys`, `menu_path`, `background`, `background_only`, `activate`, `restore_focus`, `restore_cursor`, `wait_for_query`, `inspect_after`, `screenshot_after`. |
 | `read_batch` / `run_batch` | Group reads or actions in one call | Up to 25 steps; `read_batch` is read-only. |
 

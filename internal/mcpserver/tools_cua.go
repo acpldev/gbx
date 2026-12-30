@@ -165,23 +165,25 @@ type uiListWindowsArgs struct {
 }
 
 type uiInspectArgs struct {
-	Scope              string `json:"scope"`
-	WindowID           *int   `json:"window_id"`
-	App                string `json:"app"`
-	PID                *int   `json:"pid"`
-	Title              string `json:"title"`
-	TitleContains      string `json:"title_contains"`
-	Query              string `json:"query"`
-	InteractiveOnly    *bool  `json:"interactive_only"`
-	IncludeMenus       *bool  `json:"include_menus"`
-	MaxDepth           *int   `json:"max_depth"`
-	MaxNodes           *int   `json:"max_nodes"`
-	MaxTextLength      *int   `json:"max_text_length"`
-	SubroleRoot        string `json:"subrole_root"`
-	RoleRoot           string `json:"role_root"`
-	WebOnly            *bool  `json:"web_only"`
-	RecordSnapshot     *bool  `json:"record_snapshot"`
-	PreserveLatestRefs *bool  `json:"preserve_latest_refs"`
+	Scope              string   `json:"scope"`
+	WindowID           *int     `json:"window_id"`
+	App                string   `json:"app"`
+	PID                *int     `json:"pid"`
+	Title              string   `json:"title"`
+	TitleContains      string   `json:"title_contains"`
+	Query              string   `json:"query"`
+	Roles              []string `json:"roles"`
+	InteractiveOnly    *bool    `json:"interactive_only"`
+	IncludeMenus       *bool    `json:"include_menus"`
+	MaxDepth           *int     `json:"max_depth"`
+	MaxNodes           *int     `json:"max_nodes"`
+	MaxTextLength      *int     `json:"max_text_length"`
+	RootRef            string   `json:"root_ref"`
+	SubroleRoot        string   `json:"subrole_root"`
+	RoleRoot           string   `json:"role_root"`
+	WebOnly            *bool    `json:"web_only"`
+	RecordSnapshot     *bool    `json:"record_snapshot"`
+	PreserveLatestRefs *bool    `json:"preserve_latest_refs"`
 }
 
 type uiRegionArg struct {
@@ -198,6 +200,7 @@ type uiScreenshotArgs struct {
 	Title           string       `json:"title"`
 	TitleContains   string       `json:"title_contains"`
 	FullScreen      bool         `json:"full_screen"`
+	WebOnly         bool         `json:"web_only"`
 	Annotate        bool         `json:"annotate"`
 	InteractiveOnly *bool        `json:"interactive_only"`
 	Query           string       `json:"query"`
@@ -309,7 +312,7 @@ func (s *Server) registerCUATools() {
 
 	s.addTool(ToolDef{
 		Name:        "ui_inspect",
-		Description: "Inspect a macOS / Windows window's pruned Accessibility / UI Automation semantic tree (or scope='menubar' / scope='dock' for menu bar / system tray and Dock / Taskbar items) and assign generation-qualified handles (s1:e1, s1:e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields. For browser/Electron pages, pass web_only=true (or role_root='AXWebArea'|'Document') and optional max_text_length (up to 4000) / max_nodes (up to 1000) to skip outer browser chrome and inspect web_url/web_title directly.",
+		Description: "Inspect a macOS / Windows window's pruned Accessibility / UI Automation semantic tree (or scope='menubar' / scope='dock' for menu bar / system tray and Dock / Taskbar items) and assign generation-qualified handles (s1:e1, s1:e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields. For browser/Electron pages, pass web_only=true (defaults to max_nodes=500) to skip outer browser chrome and inspect web_url/web_title directly, pass role_root='dialog' (or 'modal'/'portal') to jump directly into an open modal/React portal without background-page truncation, pass root_ref='s1:eN' to inspect any specific subtree, or pass roles=['textarea','textfield','input','button'] to locate unlabeled form controls.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"scope": {
 				Type:        "string",
@@ -338,7 +341,12 @@ func (s *Server) registerCUATools() {
 			},
 			"query": {
 				Type:        "string",
-				Description: "Optional case-insensitive text filter to locate specific controls (e.g. 'Save', 'Search').",
+				Description: "Optional case-insensitive text/role filter to locate specific controls (matches title, linked <label>, description, placeholder, help, value, and portable role aliases such as 'textarea', 'input', 'button', 'dialog').",
+			},
+			"roles": {
+				Type:        "array",
+				Description: "Optional list of portable role filters (e.g. ['textarea', 'textfield', 'input', 'button', 'select', 'checkbox', 'radio', 'link', 'dialog']) or raw AX/UIA roles. Ideal for locating unlabeled form inputs like empty <textarea> elements inside modals without hitting max_nodes on static text.",
+				Items:       &JSONSchema{Type: "string"},
 			},
 			"interactive_only": {
 				Type:        "boolean",
@@ -354,11 +362,15 @@ func (s *Server) registerCUATools() {
 			},
 			"max_nodes": {
 				Type:        "integer",
-				Description: "Maximum returned nodes (default 200, max 1000).",
+				Description: "Maximum returned nodes (default 200, or 500 when web_only=true / web or dialog root; max 1000).",
 			},
 			"max_text_length": {
 				Type:        "integer",
 				Description: "Maximum character length per node text field (title/description/value; default 180 on macOS / 160 on Windows, range 40-4000). Increase when reading long webpage text.",
+			},
+			"root_ref": {
+				Type:        "string",
+				Description: "Optional generation-qualified ref (e.g. 's1:e42') from an earlier ui_inspect to inspect only that element's subtree while keeping window-relative coordinates.",
 			},
 			"subrole_root": {
 				Type:        "string",
@@ -366,11 +378,11 @@ func (s *Server) registerCUATools() {
 			},
 			"role_root": {
 				Type:        "string",
-				Description: "Optional Accessibility / UIA role subtree root (e.g. 'AXWebArea' on macOS, 'Document' on Windows, or portable 'web') to skip outer browser chrome and inspect the largest matching subtree directly.",
+				Description: "Optional Accessibility / UIA subtree root: 'AXWebArea'/'Document'/'web' for webpage content, 'dialog'/'modal'/'portal'/'alertdialog' to jump straight into an open modal or React portal (searching from the end of the web tree first), or any raw AX/UIA role.",
 			},
 			"web_only": {
 				Type:        "boolean",
-				Description: "Shortcut for browser/Electron windows: jump straight to the largest visible webpage subtree (AXWebArea on macOS, Document on Windows), skip browser chrome, and return web_url/web_title when available.",
+				Description: "Shortcut for browser/Electron windows: jump straight to the largest visible webpage subtree (AXWebArea on macOS, Document on Windows) with default max_nodes=500, skip browser chrome, and return web_url/web_title when available. Can also be paired with role_root='dialog' to inspect web modals/portals.",
 			},
 		}),
 		Annotations: readOnlyAnnotations("Inspect Window UI Tree"),
@@ -378,7 +390,7 @@ func (s *Server) registerCUATools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_screenshot",
-		Description: "Silently capture a fast background macOS (ScreenCaptureKit) or Windows (PrintWindow) window screenshot without stealing focus, returning an image content block plus exact bounds and scale_x/scale_y (supports coord_space='image' in ui_act). Set annotate=true to overlay Set-of-Marks numbered bounding boxes (s1:e1, s1:e2, ...) directly onto the image with live clickable handles; full_screen automatically redacts sensitive system auth/UAC windows.",
+		Description: "Silently capture a fast background macOS (ScreenCaptureKit) or Windows (PrintWindow) window screenshot without stealing focus, returning an image content block plus exact bounds and scale_x/scale_y (supports coord_space='image' in ui_act). Set web_only=true on browser/Electron windows to crop cleanly to the webpage viewport (excluding tab bar, address bar, and bookmarks bar). Set annotate=true to overlay Set-of-Marks numbered bounding boxes (s1:e1, s1:e2, ...) directly onto the image with live clickable handles; full_screen automatically redacts sensitive system auth/UAC windows.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"window_id": {
 				Type:        "integer",
@@ -403,6 +415,10 @@ func (s *Server) registerCUATools() {
 			"full_screen": {
 				Type:        "boolean",
 				Description: "Capture the main display instead of a single window (disabled when --allow-app restricts apps; automatically masks visible sensitive system/auth windows).",
+			},
+			"web_only": {
+				Type:        "boolean",
+				Description: "Crop the captured browser/Electron window strictly to its webpage viewport (AXWebArea on macOS, Document on Windows), excluding browser chrome (tab bar, address bar, bookmarks bar). Keeps bounds, scale_x/scale_y, coord_space='image', and annotate=true aligned to the webpage viewport.",
 			},
 			"annotate": {
 				Type:        "boolean",
@@ -466,7 +482,7 @@ func (s *Server) registerCUATools() {
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_act",
-		Description: "Perform a desktop UI action on macOS or Windows. Background-first by default: prefers Accessibility / UI Automation actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles (prefer sN:eM) or window_id, background AX/UIA hit-testing for coordinate 'click' (with automatic overlapping renderer PID discovery and one-shot tree-rebuild retry; on macOS, custom-drawn points without an AX element return an actionable error instead of silently dropping cg_pid mouse events), background menu shortcuts for 'hotkey'/'key', and PID/window-targeted 'type'/'scroll'. Pass background_only=true per call (or server --background-only) to strictly forbid foreground activation/HID. Actions requiring foreground HID ('drag', 'move', or background=false/activate=true) report foreground_required=true and automatically restore focus/cursor by default. Supports coord_space='window'|'image'|'screen'|'percent'|'fraction', title/title_contains window rebinding, visual frame-diff wait_for='stable'|'change'|'settle', 'drag' with either (from_x, from_y, to_x, to_y) or (x, y, dx, dy), plus screenshot_after/inspect_after.",
+		Description: "Perform a desktop UI action on macOS or Windows. Background-first by default: prefers Accessibility / UI Automation actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles (prefer sN:eM; expired, superseded-generation, detached, or role/label-mutated handles fail explicitly with stale-ref errors instead of clicking stale coordinates), background AX/UIA hit-testing for coordinate 'click' (with automatic overlapping renderer PID discovery and one-shot tree-rebuild retry; on macOS, custom-drawn points without an AX element return an actionable error instead of silently dropping cg_pid mouse events), background menu shortcuts for 'hotkey'/'key', and PID/window-targeted 'type'/'scroll'. Pass background_only=true per call (or server --background-only) to strictly forbid foreground activation/HID. Actions requiring foreground HID ('drag', 'move', or background=false/activate=true) report foreground_required=true and automatically restore focus/cursor by default. Supports coord_space='window'|'image'|'screen'|'percent'|'fraction', title/title_contains window rebinding, visual frame-diff wait_for='stable'|'change'|'settle', 'drag' with either (from_x, from_y, to_x, to_y) or (x, y, dx, dy), plus screenshot_after/inspect_after.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
@@ -1046,6 +1062,17 @@ func (a *uiInspectArgs) toParams() map[string]any {
 	if a.Query != "" {
 		params["query"] = a.Query
 	}
+	if len(a.Roles) > 0 {
+		cleaned := make([]string, 0, len(a.Roles))
+		for _, r := range a.Roles {
+			if tr := strings.TrimSpace(r); tr != "" {
+				cleaned = append(cleaned, tr)
+			}
+		}
+		if len(cleaned) > 0 {
+			params["roles"] = cleaned
+		}
+	}
 	if a.InteractiveOnly != nil {
 		params["interactive_only"] = *a.InteractiveOnly
 	}
@@ -1060,6 +1087,9 @@ func (a *uiInspectArgs) toParams() map[string]any {
 	}
 	if a.MaxTextLength != nil {
 		params["max_text_length"] = *a.MaxTextLength
+	}
+	if s := strings.TrimSpace(a.RootRef); s != "" {
+		params["root_ref"] = s
 	}
 	if s := strings.TrimSpace(a.SubroleRoot); s != "" {
 		params["subrole_root"] = s
@@ -1106,6 +1136,14 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 	if strings.TrimSpace(args.SubroleRoot) != "" && (strings.TrimSpace(args.RoleRoot) != "" || (args.WebOnly != nil && *args.WebOnly)) {
 		return "", errors.New("subrole_root cannot be combined with role_root or web_only")
 	}
+	if strings.TrimSpace(args.RootRef) != "" {
+		if strings.TrimSpace(args.SubroleRoot) != "" || strings.TrimSpace(args.RoleRoot) != "" || (args.WebOnly != nil && *args.WebOnly) {
+			return "", errors.New("root_ref cannot be combined with subrole_root, role_root, or web_only")
+		}
+		if s.isSnapshotRefBlocked(args.RootRef) {
+			return "", fmt.Errorf("ui ref %q belongs to a blocked or non-permitted application", strings.TrimSpace(args.RootRef))
+		}
+	}
 
 	params := args.toParams()
 	if scope == "dock" || scope == "menubar" {
@@ -1125,16 +1163,19 @@ func (s *Server) toolUIInspect(ctx context.Context, raw json.RawMessage) (string
 	origWID := derefInt(args.WindowID)
 	wid := origWID
 	pid := derefInt(args.PID)
-	target, rebound, err := s.ensureTargetWindowAllowed(ctx, wid, args.App, pid, args.Title, args.TitleContains)
-	if err != nil {
-		return "", err
-	}
 	reboundWID := 0
-	if target != nil && (wid == 0 || rebound) {
-		params["window_id"] = target.WindowID
-		wid = target.WindowID
-		if rebound {
-			reboundWID = target.WindowID
+	hasExplicitWinTarget := wid > 0 || pid > 0 || strings.TrimSpace(args.App) != "" || strings.TrimSpace(args.Title) != "" || strings.TrimSpace(args.TitleContains) != ""
+	if strings.TrimSpace(args.RootRef) == "" || hasExplicitWinTarget {
+		target, rebound, err := s.ensureTargetWindowAllowed(ctx, wid, args.App, pid, args.Title, args.TitleContains)
+		if err != nil {
+			return "", err
+		}
+		if target != nil && (wid == 0 || rebound) {
+			params["window_id"] = target.WindowID
+			wid = target.WindowID
+			if rebound {
+				reboundWID = target.WindowID
+			}
 		}
 	}
 	respRaw, retryWID, retried, err := s.retryCUAOpOnStaleWindow(ctx, "inspect", params, wid, args.App, pid, args.Title, args.TitleContains)
@@ -1187,6 +1228,9 @@ func (a *uiScreenshotArgs) toParams() map[string]any {
 	}
 	if a.FullScreen {
 		params["full_screen"] = true
+	}
+	if a.WebOnly {
+		params["web_only"] = true
 	}
 	if a.Annotate {
 		params["annotate"] = true
@@ -1299,6 +1343,9 @@ func (s *Server) toolUIScreenshot(ctx context.Context, raw json.RawMessage) (too
 	pid := derefInt(args.PID)
 	reboundWID := 0
 	if args.FullScreen {
+		if args.WebOnly {
+			return toolOutput{}, errors.New("web_only cannot be combined with full_screen=true; specify a browser window_id or app")
+		}
 		if len(s.allowedApps) > 0 {
 			return toolOutput{}, errors.New("full_screen capture is disabled when --allow-app restricts target apps; specify window_id or app")
 		}

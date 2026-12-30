@@ -128,7 +128,7 @@ func TestComputerUseDisabledByDefaultAndOptInWithAllowlist(t *testing.T) {
 	defaultHost := startTestServer(t, mcpserver.Config{Workspaces: []string{repo}}, nil)
 	defaultHost.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
 	defaultTools := string(defaultHost.call("tools/list", nil).Result)
-	for _, name := range []string{"ui_list_windows", "ui_inspect", "ui_screenshot", "ui_act", "browser_read_page"} {
+	for _, name := range []string{"ui_list_windows", "ui_inspect", "ui_screenshot", "ui_act", "browser_read_page", "browser_eval"} {
 		if strings.Contains(defaultTools, `"`+name+`"`) {
 			t.Fatalf("computer use tool %s must not be registered by default", name)
 		}
@@ -179,6 +179,9 @@ func TestComputerUseDisabledByDefaultAndOptInWithAllowlist(t *testing.T) {
 	}
 	if roMap["ui_act"] {
 		t.Fatal("ui_act must have readOnlyHint=false")
+	}
+	if roMap["browser_eval"] {
+		t.Fatal("browser_eval must have readOnlyHint=false")
 	}
 
 	// ui_list_windows filters out Safari (not in --allow-app) and SecurityAgent (blocked).
@@ -330,6 +333,7 @@ func TestComputerUseOnlyMode(t *testing.T) {
 		"ui_screenshot":       true,
 		"ui_act":              true,
 		"browser_read_page":   true,
+		"browser_eval":        true,
 		"mobile_list_devices": true,
 		"mobile_inspect":      true,
 		"mobile_screenshot":   true,

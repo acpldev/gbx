@@ -125,6 +125,7 @@ struct UINodeDTO {
 struct RefEntry {
     let snapshotID: Int
     let qualifiedRef: String
+    let scope: String
     let element: AXUIElement
     let pid: pid_t
     let appName: String
@@ -132,6 +133,10 @@ struct RefEntry {
     let bundleID: String
     let windowID: Int
     let windowBounds: CGRect
+    let role: String
+    let subrole: String?
+    let label: String?
+    let frame: CGRect?
     let secure: Bool
 }
 
@@ -213,6 +218,8 @@ final class CUAHelper {
     private var snapshotSeq: Int = 0
     private var snapshotRefs: [Int: [String: RefEntry]] = [:]
     private var latestRefs: [String: RefEntry] = [:]
+    private var latestSnapshotByWindow: [Int: Int] = [:]
+    private var latestSnapshotByScope: [String: Int] = [:]
     private var unlockedApps: [AppInstanceKey: Bool] = [:]
     private var lastShot: LastShotMapping?
     private var cachedLayoutID: String = ""
@@ -311,7 +318,10 @@ final class CUAHelper {
         kAXDescriptionAttribute as CFString,
         kAXPlaceholderValueAttribute as CFString,
         kAXValueAttribute as CFString,
-        kAXEnabledAttribute as CFString
+        kAXEnabledAttribute as CFString,
+        kAXHelpAttribute as CFString,
+        kAXRoleDescriptionAttribute as CFString,
+        "AXIdentifier" as CFString
     ] as CFArray
 
     private static let frameBatchAttrs: CFArray = [
@@ -322,6 +332,14 @@ final class CUAHelper {
     private static let secureBatchAttrs: CFArray = [
         kAXRoleAttribute as CFString,
         kAXSubroleAttribute as CFString
+    ] as CFArray
+
+    private static let liveRefBatchAttrs: CFArray = [
+        kAXRoleAttribute as CFString,
+        kAXSubroleAttribute as CFString,
+        kAXTitleAttribute as CFString,
+        kAXDescriptionAttribute as CFString,
+        kAXWindowAttribute as CFString
     ] as CFArray
 
     private func pumpMainRunLoop() {
@@ -1329,6 +1347,122 @@ final class CUAHelper {
         return String(clean.prefix(limit)) + "..."
     }
 
+    private func roleSearchAliases(role: String, subrole: String?, roleDesc: String?, editable: Bool) -> String {
+        var aliases: [String] = []
+        switch role {
+        case "AXTextArea":
+            aliases.append(contentsOf: ["textarea", "input", "textbox", "multiline", "edit"])
+        case "AXTextField", "AXSearchField":
+            aliases.append(contentsOf: ["textfield", "input", "textbox", "edit"])
+        case "AXSecureTextField":
+            aliases.append(contentsOf: ["password", "textfield", "input"])
+        case "AXComboBox", "AXPopUpButton", "AXMenuButton":
+            aliases.append(contentsOf: ["select", "dropdown", "combobox", "input"])
+        case "AXCheckBox", "AXSwitch":
+            aliases.append(contentsOf: ["checkbox", "input", "toggle"])
+        case "AXRadioButton":
+            aliases.append(contentsOf: ["radio", "input"])
+        case "AXButton":
+            aliases.append(contentsOf: ["button", "btn"])
+        case "AXLink":
+            aliases.append(contentsOf: ["link", "anchor"])
+        case "AXSlider":
+            aliases.append(contentsOf: ["slider", "range", "input"])
+        case "AXDialog", "AXSheet", "AXPopover":
+            aliases.append(contentsOf: ["dialog", "modal", "alertdialog", "portal"])
+        case "AXHeading":
+            aliases.append("heading")
+        case "AXStaticText":
+            aliases.append("text")
+        case "AXImage":
+            aliases.append("image")
+        case "AXTab":
+            aliases.append("tab")
+        case "AXMenuItem":
+            aliases.append("menuitem")
+        default:
+            break
+        }
+        if let sr = subrole {
+            if sr == "AXApplicationDialog" || sr == "AXApplicationAlertDialog" || sr == "AXDialog" || sr == "AXSystemDialog" || sr == "AXSheet" || sr == "AXPopover" {
+                aliases.append(contentsOf: ["dialog", "modal", "alertdialog", "portal"])
+            } else if sr == "AXSearchField" {
+                aliases.append(contentsOf: ["search", "textfield", "input"])
+            }
+        }
+        if let rd = roleDesc?.lowercased(), rd.contains("dialog") || rd.contains("modal") {
+            aliases.append(contentsOf: ["dialog", "modal", "portal"])
+        }
+        if editable {
+            aliases.append(contentsOf: ["editable", "input"])
+        }
+        return aliases.joined(separator: " ")
+    }
+
+    private func matchesRoleFilter(
+        _ roles: [String],
+        role: String,
+        subrole: String?,
+        roleDesc: String?,
+        editable: Bool
+    ) -> Bool {
+        if roles.isEmpty { return true }
+        let rLower = role.lowercased()
+        let srLower = (subrole ?? "").lowercased()
+        let rdLower = (roleDesc ?? "").lowercased()
+        for raw in roles {
+            let want = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if want.isEmpty { continue }
+            if rLower == want || srLower == want { return true }
+            switch want {
+            case "textarea":
+                if role == "AXTextArea" { return true }
+            case "textfield", "textbox":
+                if role == "AXTextField" || role == "AXSearchField" || role == "AXComboBox" || role == "AXSecureTextField" { return true }
+            case "input", "field", "form":
+                if editable || role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" ||
+                    role == "AXComboBox" || role == "AXCheckBox" || role == "AXRadioButton" ||
+                    role == "AXPopUpButton" || role == "AXSlider" || role == "AXSwitch" || role == "AXSecureTextField"
+                {
+                    return true
+                }
+            case "button", "btn":
+                if role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" { return true }
+            case "select", "dropdown", "combobox":
+                if role == "AXPopUpButton" || role == "AXComboBox" || role == "AXMenuButton" { return true }
+            case "checkbox", "switch":
+                if role == "AXCheckBox" || role == "AXSwitch" { return true }
+            case "radio":
+                if role == "AXRadioButton" { return true }
+            case "link":
+                if role == "AXLink" { return true }
+            case "dialog", "modal", "alertdialog", "portal", "sheet":
+                if role == "AXDialog" || role == "AXSheet" || role == "AXPopover" ||
+                    srLower == "axapplicationdialog" || srLower == "axapplicationalertdialog" ||
+                    srLower == "axdialog" || srLower == "axsystemdialog" || srLower == "axsheet" || srLower == "axpopover" ||
+                    rdLower.contains("dialog") || rdLower.contains("modal")
+                {
+                    return true
+                }
+            case "heading":
+                if role == "AXHeading" { return true }
+            case "text":
+                if role == "AXStaticText" { return true }
+            case "image", "img":
+                if role == "AXImage" { return true }
+            case "tab":
+                if role == "AXTab" { return true }
+            case "menuitem":
+                if role == "AXMenuItem" { return true }
+            case "slider":
+                if role == "AXSlider" { return true }
+            default:
+                if rLower.contains(want) || srLower.contains(want) { return true }
+            }
+        }
+        return false
+    }
+
     private func shouldKeepNode(
         role: String,
         subrole: String?,
@@ -1336,11 +1470,15 @@ final class CUAHelper {
         desc: String?,
         val: String?,
         placeholder: String?,
+        help: String? = nil,
+        roleDesc: String? = nil,
+        identifier: String? = nil,
         editable: Bool,
         actions: [String],
         interactiveOnly: Bool,
         parentLabel: String?,
-        query: String
+        query: String,
+        roles: [String] = []
     ) -> Bool {
         let primaryLabel = title ?? desc ?? val
         let hasLabel = (primaryLabel != nil || placeholder != nil)
@@ -1354,8 +1492,12 @@ final class CUAHelper {
             isInteractive = interactiveRoles.contains(role) || editable || hasPrimaryAction
         }
         let isInformative = informativeRoles.contains(role) && hasLabel
+        let explicitRoleMatch = !roles.isEmpty && matchesRoleFilter(roles, role: role, subrole: subrole, roleDesc: roleDesc, editable: editable)
 
-        var keep = isInteractive || (!interactiveOnly && isInformative)
+        var keep = explicitRoleMatch || isInteractive || (!interactiveOnly && isInformative)
+        if !roles.isEmpty && !explicitRoleMatch {
+            keep = false
+        }
         if keep && role == "AXStaticText" && !editable && parentLabel != nil && primaryLabel == parentLabel {
             keep = false
         }
@@ -1363,7 +1505,8 @@ final class CUAHelper {
             keep = false
         }
         if keep && !query.isEmpty {
-            let hay = [role, subrole ?? "", title ?? "", desc ?? "", val ?? "", placeholder ?? ""]
+            let aliases = roleSearchAliases(role: role, subrole: subrole, roleDesc: roleDesc, editable: editable)
+            let hay = [role, subrole ?? "", title ?? "", desc ?? "", val ?? "", placeholder ?? "", help ?? "", roleDesc ?? "", identifier ?? "", aliases]
                 .joined(separator: " ")
                 .lowercased()
             if !hay.contains(query) {
@@ -1379,11 +1522,82 @@ final class CUAHelper {
             switch trimmed.lowercased() {
             case "web", "webarea", "axwebarea", "document":
                 return "AXWebArea"
+            case "dialog", "modal", "alertdialog", "portal":
+                return "dialog"
             default:
                 return trimmed
             }
         }
         return webOnly ? "AXWebArea" : nil
+    }
+
+    private func isDialogAXElement(_ el: AXUIElement, role: String, subrole: String?, roleDesc: String?) -> Bool {
+        if role == "AXSheet" || role == "AXDialog" || role == "AXPopover" {
+            return true
+        }
+        if let sr = subrole {
+            if sr == "AXApplicationDialog" || sr == "AXApplicationAlertDialog" || sr == "AXDialog" || sr == "AXSystemDialog" || sr == "AXSheet" || sr == "AXPopover" {
+                return true
+            }
+        }
+        if let rd = roleDesc?.lowercased(),
+           rd == "dialog" || rd == "web dialog" || rd == "alert dialog" || rd == "modal" || rd == "modal dialog" || rd == "sheet" || rd == "popover"
+        {
+            return true
+        }
+        if axBool(el, "AXModal") == true {
+            return true
+        }
+        return false
+    }
+
+    private func findDialogDescendant(_ root: AXUIElement, maxDepth: Int = 28, maxVisited: Int = 12000) -> AXUIElement? {
+        // Walk children in reverse document order first: React portals / Vue Teleports /
+        // MUI / AntD / Radix modals append active dialogs at the end of <body>.
+        var stack: [(AXUIElement, Int)] = [(root, 0)]
+        var visited = 0
+        var fallbackEl: AXUIElement?
+        while let (el, depth) = stack.popLast(), visited < maxVisited {
+            visited += 1
+            let role: String
+            let subrole: String?
+            let roleDesc: String?
+            if let batch = axCopyMultiple(el, CUAHelper.nodeBatchAttrs), batch.count >= 9 {
+                role = cfToString(batch[0]) ?? ""
+                subrole = cfToString(batch[1])
+                roleDesc = cfToString(batch[8])
+            } else {
+                role = axString(el, kAXRoleAttribute) ?? ""
+                subrole = axString(el, kAXSubroleAttribute)
+                roleDesc = axString(el, kAXRoleDescriptionAttribute)
+            }
+
+            if depth > 0 && isDialogAXElement(el, role: role, subrole: subrole, roleDesc: roleDesc) {
+                if let f = axFrame(el), f.width > 40, f.height > 40 {
+                    return el
+                }
+                if fallbackEl == nil {
+                    fallbackEl = el
+                }
+                continue
+            }
+            if depth >= maxDepth { continue }
+            // Pushing in document order means stack.popLast() visits the LAST child first.
+            for child in axChildren(el, role: role) {
+                stack.append((child, depth + 1))
+            }
+        }
+        return fallbackEl
+    }
+
+    private func axLinkedLabel(_ el: AXUIElement, limit: Int) -> String? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXTitleUIElementAttribute as CFString, &raw) == .success,
+              let lblEl = asAXElement(raw)
+        else {
+            return nil
+        }
+        return truncateText(axString(lblEl, kAXTitleAttribute) ?? axString(lblEl, kAXValueAttribute) ?? axString(lblEl, kAXDescriptionAttribute), limit: limit)
     }
 
     private func findDescendantByRole(_ root: AXUIElement, role targetRole: String, maxDepth: Int = 24, maxVisited: Int = 6000) -> AXUIElement? {
@@ -1445,7 +1659,18 @@ final class CUAHelper {
         recordSnapshot ? (snapshotSeq + 1) : snapshotSeq
     }
 
-    private func commitSnapshot(snapID: Int, snapMap: [String: RefEntry], recordSnapshot: Bool, preserveLatestRefs: Bool) -> Int {
+    private func normalizeRefLabel(_ title: String?, _ desc: String?) -> String? {
+        truncateText(title ?? desc, limit: 180)
+    }
+
+    private func commitSnapshot(
+        snapID: Int,
+        snapMap: [String: RefEntry],
+        scope: String,
+        windowID: Int,
+        recordSnapshot: Bool,
+        preserveLatestRefs: Bool
+    ) -> Int {
         guard recordSnapshot else {
             return snapshotSeq
         }
@@ -1455,13 +1680,19 @@ final class CUAHelper {
             fullMap[bareKey] = entry
             fullMap[entry.qualifiedRef] = entry
         }
-        // Retain the last 5 snapshots so recently issued desktop & mobile refs remain valid.
+        // Retain the last 5 snapshots so recently issued desktop & mobile refs remain valid
+        // across distinct windows while per-window generation tracking rejects superseded handles.
         snapshotRefs[snapID] = fullMap
         for oldID in snapshotRefs.keys where oldID < snapID - 4 {
             snapshotRefs.removeValue(forKey: oldID)
         }
         if !preserveLatestRefs {
             latestRefs = fullMap
+            if scope == "window" && windowID > 0 {
+                latestSnapshotByWindow[windowID] = snapID
+            } else if scope == "dock" || scope == "menubar" {
+                latestSnapshotByScope[scope] = snapID
+            }
         }
         return snapID
     }
@@ -1476,39 +1707,58 @@ final class CUAHelper {
         if scope == "menubar" {
             return try opInspectMenubar(params: params, allowedApps: allowedApps)
         }
+        let rootRef = ((params["root_ref"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rootRef.isEmpty && !hasExplicitWindowSelector(params) {
+            let (entry, _) = try lookupRef(rootRef, allowedApps: allowedApps, expectedWindowID: 0, validateLive: true)
+            if entry.windowID > 0, let refWin = queryWindowByID(entry.windowID) {
+                return try inspectWindow(refWin, params: params)
+            }
+        }
         let win = try resolveTargetWindow(params: params, allowedApps: allowedApps)
         return try inspectWindow(win, params: params)
     }
 
     private func inspectWindow(_ win: WindowDTO, params: [String: Any]) throws -> [String: Any] {
         let axWin = try requireAXWindow(for: win, action: "inspect")
+        let allowedApps = try parseAllowedAppsPolicy(params)
 
         let maxDepth = min(max(intParam(params["max_depth"]) ?? 14, 1), 30)
-        let maxNodes = min(max(intParam(params["max_nodes"]) ?? 200, 1), 1000)
         let maxTextLength = min(max(intParam(params["max_text_length"]) ?? 180, 40), 4000)
         let interactiveOnly = (params["interactive_only"] as? Bool) ?? false
         let includeMenus = (params["include_menus"] as? Bool) ?? false
         let recordSnapshot = (params["record_snapshot"] as? Bool) ?? true
         let preserveLatestRefs = (params["preserve_latest_refs"] as? Bool) ?? false
         let query = ((params["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let roleFilters: [String] = ((params["roles"] as? [Any]) ?? []).compactMap {
+            ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        let rootRef = ((params["root_ref"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let subroleRoot = ((params["subrole_root"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let roleRootRaw = ((params["role_root"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let webOnly = (params["web_only"] as? Bool) ?? false
-        let targetRoleRoot = subroleRoot.isEmpty ? normalizeRoleRoot(roleRoot: roleRootRaw, webOnly: webOnly) : nil
+        let targetRoleRoot = (rootRef.isEmpty && subroleRoot.isEmpty) ? normalizeRoleRoot(roleRoot: roleRootRaw, webOnly: webOnly) : nil
         let isWebRoot = (targetRoleRoot == "AXWebArea")
-        let defaultVisited = (isWebRoot || maxNodes > 500) ? 12000 : 6000
-        let maxVisited = min(max(intParam(params["max_visited"]) ?? defaultVisited, 100), 20000)
-        let maxRawDepth = isWebRoot ? min(max(maxDepth * 4, 36), 96) : min(max(maxDepth * 3, 24), 64)
+        let isDialogRoot = (targetRoleRoot == "dialog")
+        let defaultMaxNodes = (isWebRoot || isDialogRoot || webOnly) ? 500 : 200
+        let maxNodes = min(max(intParam(params["max_nodes"]) ?? defaultMaxNodes, 1), 1000)
+        let defaultVisited = (isWebRoot || isDialogRoot || webOnly || maxNodes > 500) ? 16000 : 6000
+        let maxVisited = min(max(intParam(params["max_visited"]) ?? defaultVisited, 100), 25000)
+        let maxRawDepth = (isWebRoot || isDialogRoot || webOnly) ? min(max(maxDepth * 4, 36), 96) : min(max(maxDepth * 3, 24), 64)
 
         let winRect = CGRect(x: win.bounds.x, y: win.bounds.y, width: win.bounds.width, height: win.bounds.height)
         var walkRoot: AXUIElement = axWin
         var originRect = winRect
+        var rootRefBounds: CGRect?
         var subroleRootFound: Bool?
         var roleRootFound: Bool?
         var roleRootBounds: CGRect?
         var webURL: String?
         var webTitle: String?
-        if !subroleRoot.isEmpty {
+        if !rootRef.isEmpty {
+            let (entry, _) = try lookupRef(rootRef, allowedApps: allowedApps, expectedWindowID: win.window_id, validateLive: true)
+            walkRoot = entry.element
+            rootRefBounds = axFrame(entry.element)
+        } else if !subroleRoot.isEmpty {
             if let found = findDescendantBySubrole(axWin, subrole: subroleRoot) {
                 walkRoot = found
                 if let f = axFrame(found) {
@@ -1519,21 +1769,52 @@ final class CUAHelper {
                 subroleRootFound = false
             }
         } else if let rr = targetRoleRoot {
-            var found = findDescendantByRole(axWin, role: rr)
-            if found == nil && rr == "AXWebArea" {
-                usleep(120_000)
-                found = findDescendantByRole(axWin, role: rr)
-            }
-            if let el = found {
-                walkRoot = el
-                roleRootFound = true
-                roleRootBounds = axFrame(el)
-                if rr == "AXWebArea" {
-                    webURL = axURL(el, "AXURL")?.absoluteString
-                    webTitle = truncateText(axString(el, kAXTitleAttribute), limit: maxTextLength)
+            if rr == "dialog" {
+                let webArea = findDescendantByRole(axWin, role: "AXWebArea")
+                if let wa = webArea {
+                    webURL = axURL(wa, "AXURL")?.absoluteString
+                    webTitle = truncateText(axString(wa, kAXTitleAttribute), limit: maxTextLength)
+                }
+                var found: AXUIElement?
+                if let wa = webArea {
+                    found = findDialogDescendant(wa)
+                }
+                if found == nil && !webOnly {
+                    found = findDialogDescendant(axWin)
+                }
+                if found == nil {
+                    usleep(120_000)
+                    if let wa = webArea ?? findDescendantByRole(axWin, role: "AXWebArea") {
+                        found = findDialogDescendant(wa)
+                    }
+                    if found == nil && !webOnly {
+                        found = findDialogDescendant(axWin)
+                    }
+                }
+                if let el = found {
+                    walkRoot = el
+                    roleRootFound = true
+                    roleRootBounds = axFrame(el)
+                } else {
+                    roleRootFound = false
                 }
             } else {
-                roleRootFound = false
+                var found = findDescendantByRole(axWin, role: rr)
+                if found == nil && rr == "AXWebArea" {
+                    usleep(120_000)
+                    found = findDescendantByRole(axWin, role: rr)
+                }
+                if let el = found {
+                    walkRoot = el
+                    roleRootFound = true
+                    roleRootBounds = axFrame(el)
+                    if rr == "AXWebArea" {
+                        webURL = axURL(el, "AXURL")?.absoluteString
+                        webTitle = truncateText(axString(el, kAXTitleAttribute), limit: maxTextLength)
+                    }
+                } else {
+                    roleRootFound = false
+                }
             }
         }
 
@@ -1555,13 +1836,16 @@ final class CUAHelper {
 
             let role: String
             let subrole: String?
-            let title: String?
+            var title: String?
             let desc: String?
             let placeholder: String?
             let rawVal: String?
             let enabled: Bool
+            let help: String?
+            let roleDesc: String?
+            let identifier: String?
 
-            if let batch = axCopyMultiple(el, CUAHelper.nodeBatchAttrs), batch.count == 7 {
+            if let batch = axCopyMultiple(el, CUAHelper.nodeBatchAttrs), batch.count >= 10 {
                 role = cfToString(batch[0]) ?? ""
                 subrole = cfToString(batch[1])
                 title = truncateText(cfToString(batch[2]), limit: maxTextLength)
@@ -1569,6 +1853,9 @@ final class CUAHelper {
                 placeholder = truncateText(cfToString(batch[4]), limit: maxTextLength)
                 rawVal = cfToString(batch[5])
                 enabled = cfToBool(batch[6]) ?? true
+                help = truncateText(cfToString(batch[7]), limit: maxTextLength)
+                roleDesc = truncateText(cfToString(batch[8]), limit: 80)
+                identifier = truncateText(cfToString(batch[9]), limit: 120)
             } else {
                 role = axString(el, kAXRoleAttribute) ?? ""
                 subrole = axString(el, kAXSubroleAttribute)
@@ -1577,6 +1864,9 @@ final class CUAHelper {
                 placeholder = truncateText(axString(el, kAXPlaceholderValueAttribute), limit: maxTextLength)
                 rawVal = axString(el, kAXValueAttribute)
                 enabled = axBool(el, kAXEnabledAttribute) ?? true
+                help = truncateText(axString(el, kAXHelpAttribute), limit: maxTextLength)
+                roleDesc = truncateText(axString(el, kAXRoleDescriptionAttribute), limit: 80)
+                identifier = truncateText(axString(el, "AXIdentifier"), limit: 120)
             }
 
             // Skip embedded menu bars during window traversal unless explicitly requested.
@@ -1585,6 +1875,9 @@ final class CUAHelper {
             }
 
             let isSecure = (role == "AXSecureTextField" || subrole == "AXSecureTextField")
+            if title == nil && desc == nil && (role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" || role == "AXSearchField") {
+                title = axLinkedLabel(el, limit: maxTextLength)
+            }
             let val: String? = isSecure ? "[REDACTED]" : truncateText(rawVal, limit: maxTextLength)
             let actions = nonEditableRoles.contains(role) ? [] : axActions(el)
             let editable = !isSecure && !nonEditableRoles.contains(role) && axIsSettable(el, kAXValueAttribute)
@@ -1597,11 +1890,15 @@ final class CUAHelper {
                 desc: desc,
                 val: val,
                 placeholder: placeholder,
+                help: help,
+                roleDesc: roleDesc,
+                identifier: identifier,
                 editable: editable,
                 actions: actions,
                 interactiveOnly: interactiveOnly,
                 parentLabel: parentLabel,
-                query: query
+                query: query,
+                roles: roleFilters
             )
 
             // Defer frame, focused, and selected Mach IPCs strictly to kept nodes.
@@ -1625,6 +1922,7 @@ final class CUAHelper {
                 let entry = RefEntry(
                     snapshotID: snapID,
                     qualifiedRef: qualRef,
+                    scope: "window",
                     element: el,
                     pid: win.pid,
                     appName: win.app,
@@ -1632,6 +1930,10 @@ final class CUAHelper {
                     bundleID: win.bundle_id,
                     windowID: win.window_id,
                     windowBounds: winRect,
+                    role: role,
+                    subrole: subrole,
+                    label: normalizeRefLabel(title, desc),
+                    frame: frame,
                     secure: isSecure
                 )
                 snapMap[bareRef] = entry
@@ -1678,7 +1980,14 @@ final class CUAHelper {
             walk(walkRoot, semanticDepth: 0, rawDepth: 0, parentLabel: nil)
         }
 
-        let committedSnapID = commitSnapshot(snapID: snapID, snapMap: snapMap, recordSnapshot: recordSnapshot, preserveLatestRefs: preserveLatestRefs)
+        let committedSnapID = commitSnapshot(
+            snapID: snapID,
+            snapMap: snapMap,
+            scope: "window",
+            windowID: win.window_id,
+            recordSnapshot: recordSnapshot,
+            preserveLatestRefs: preserveLatestRefs
+        )
 
         var result: [String: Any] = [
             "snapshot": committedSnapID,
@@ -1687,6 +1996,17 @@ final class CUAHelper {
             "truncated": truncated,
             "nodes": nodes.map { $0.toDict() }
         ]
+        if !rootRef.isEmpty {
+            result["root_ref"] = rootRef
+            if let f = rootRefBounds {
+                result["root_bounds"] = RectDTO(
+                    x: round1(Double(f.origin.x)),
+                    y: round1(Double(f.origin.y)),
+                    width: round1(Double(f.width)),
+                    height: round1(Double(f.height))
+                ).toDict()
+            }
+        }
         if let found = subroleRootFound {
             result["subrole_root_found"] = found
             if found {
@@ -1718,8 +2038,14 @@ final class CUAHelper {
         }
 
         if roleRootFound == false, let rr = targetRoleRoot {
-            result["hint"] = "role_root '\(rr)' not found in window; window may not contain a web view or Accessibility tree is still loading -- omit web_only/role_root to inspect the full window"
-        } else if nodes.isEmpty && query.isEmpty {
+            if rr == "dialog" {
+                result["hint"] = "no open dialog/modal/portal found in window; try web_only=true with roles=['textarea','textfield','button'] or higher max_nodes"
+            } else {
+                result["hint"] = "role_root '\(rr)' not found in window; window may not contain a web view or Accessibility tree is still loading -- omit web_only/role_root to inspect the full window"
+            }
+        } else if truncated && (isWebRoot || webOnly) {
+            result["hint"] = "tree truncated at max_nodes=\(maxNodes)/max_visited=\(maxVisited); for open modals/portals pass role_root='dialog', for unlabeled form fields pass roles=['textarea','textfield','button'], pass root_ref='<ref>' for a subtree, or raise max_nodes up to 1000"
+        } else if nodes.isEmpty && query.isEmpty && roleFilters.isEmpty {
             let webSupported = unlockedApps[appInstanceKey(for: win.pid)] ?? false
             result["hint"] = webSupported
                 ? "window exposed 0 Accessibility nodes; content may be custom-drawn -- use ui_screenshot and ui_act (background click for native controls or background=false for custom-drawn canvas; focus and cursor are restored automatically)"
@@ -1820,7 +2146,8 @@ final class CUAHelper {
                     if !hay.contains(query) { continue }
                 }
                 var box: [Double]?
-                if let f = axFrame(item) {
+                let itemFrame = axFrame(item)
+                if let f = itemFrame {
                     box = [round1(Double(f.origin.x)), round1(Double(f.origin.y)), round1(Double(f.width)), round1(Double(f.height))]
                 }
                 let actions = axActions(item)
@@ -1830,6 +2157,7 @@ final class CUAHelper {
                 let entry = RefEntry(
                     snapshotID: snapID,
                     qualifiedRef: qualRef,
+                    scope: "dock",
                     element: item,
                     pid: dockApp.processIdentifier,
                     appName: itemAppName.isEmpty ? "Dock" : itemAppName,
@@ -1837,6 +2165,10 @@ final class CUAHelper {
                     bundleID: itemBundleID.isEmpty ? "com.apple.dock" : itemBundleID,
                     windowID: 0,
                     windowBounds: .zero,
+                    role: itemRole,
+                    subrole: subrole,
+                    label: normalizeRefLabel(title, desc),
+                    frame: itemFrame,
                     secure: false
                 )
                 snapMap[bareRef] = entry
@@ -1863,7 +2195,14 @@ final class CUAHelper {
                 nodes.append(dto)
             }
         }
-        let committedSnapID = commitSnapshot(snapID: snapID, snapMap: snapMap, recordSnapshot: recordSnapshot, preserveLatestRefs: preserveLatestRefs)
+        let committedSnapID = commitSnapshot(
+            snapID: snapID,
+            snapMap: snapMap,
+            scope: "dock",
+            windowID: 0,
+            recordSnapshot: recordSnapshot,
+            preserveLatestRefs: preserveLatestRefs
+        )
         return [
             "snapshot": committedSnapID,
             "scope": "dock",
@@ -1939,7 +2278,8 @@ final class CUAHelper {
                     if !hay.contains(query) { continue }
                 }
                 var box: [Double]?
-                if let f = axFrame(item) {
+                let itemFrame = axFrame(item)
+                if let f = itemFrame {
                     box = [round1(Double(f.origin.x)), round1(Double(f.origin.y)), round1(Double(f.width)), round1(Double(f.height))]
                 }
                 let actions = axActions(item)
@@ -1949,6 +2289,7 @@ final class CUAHelper {
                 let entry = RefEntry(
                     snapshotID: snapID,
                     qualifiedRef: qualRef,
+                    scope: "menubar",
                     element: item,
                     pid: running.processIdentifier,
                     appName: appName,
@@ -1956,6 +2297,10 @@ final class CUAHelper {
                     bundleID: bid,
                     windowID: 0,
                     windowBounds: .zero,
+                    role: role,
+                    subrole: subrole,
+                    label: normalizeRefLabel(label, desc),
+                    frame: itemFrame,
                     secure: false
                 )
                 snapMap[bareRef] = entry
@@ -1976,7 +2321,14 @@ final class CUAHelper {
                 nodes.append(dto)
             }
         }
-        let committedSnapID = commitSnapshot(snapID: snapID, snapMap: snapMap, recordSnapshot: recordSnapshot, preserveLatestRefs: preserveLatestRefs)
+        let committedSnapID = commitSnapshot(
+            snapID: snapID,
+            snapMap: snapMap,
+            scope: "menubar",
+            windowID: 0,
+            recordSnapshot: recordSnapshot,
+            preserveLatestRefs: preserveLatestRefs
+        )
         return [
             "snapshot": committedSnapID,
             "scope": "menubar",
@@ -2618,12 +2970,43 @@ final class CUAHelper {
         return (ctx.makeImage() ?? base, legend)
     }
 
+    private func composeViewportRegion(windowBounds: CGRect, viewportFrame: CGRect, subRegion: CGRect?) -> CGRect? {
+        let clamped = viewportFrame.intersection(windowBounds)
+        guard !clamped.isNull, clamped.width > 4, clamped.height > 4 else {
+            return nil
+        }
+        let baseRel = CGRect(
+            x: clamped.origin.x - windowBounds.origin.x,
+            y: clamped.origin.y - windowBounds.origin.y,
+            width: clamped.width,
+            height: clamped.height
+        )
+        guard let sub = subRegion, sub.width > 4, sub.height > 4 else {
+            return baseRel
+        }
+        let shifted = CGRect(
+            x: baseRel.origin.x + sub.origin.x,
+            y: baseRel.origin.y + sub.origin.y,
+            width: sub.width,
+            height: sub.height
+        )
+        let inter = shifted.intersection(baseRel)
+        guard !inter.isNull, inter.width > 4, inter.height > 4 else {
+            return nil
+        }
+        return inter
+    }
+
     private func opScreenshot(params: [String: Any], resolvedWindow: WindowDTO? = nil) throws -> [String: Any] {
         if !CGPreflightScreenCaptureAccess() {
             throw HelperError(message: "macOS Screen Recording permission is required; grant access to your terminal/host app in System Settings -> Privacy & Security -> Screen & System Audio Recording")
         }
         let allowedApps = try parseAllowedAppsPolicy(params)
         let fullScreen = (params["full_screen"] as? Bool) ?? false
+        let webOnly = (params["web_only"] as? Bool) ?? false
+        if fullScreen && webOnly {
+            throw HelperError(message: "web_only screenshot cannot be combined with full_screen=true")
+        }
         if fullScreen && !allowedApps.isEmpty {
             throw HelperError(message: "full_screen screenshot is disabled when --allow-app restrictions are active")
         }
@@ -2660,9 +3043,44 @@ final class CUAHelper {
             displayScale = win.display_scale > 0 ? win.display_scale : 2.0
         }
 
+        var webViewportRegion: CGRect?
+        var shotWebURL: String?
+        var shotWebTitle: String?
+        if webOnly, let win = targetWin {
+            try requireAccessibility()
+            let axWin = try requireAXWindow(for: win, action: "screenshot")
+            var webArea = findDescendantByRole(axWin, role: "AXWebArea")
+            if webArea == nil {
+                usleep(120_000)
+                webArea = findDescendantByRole(axWin, role: "AXWebArea")
+            }
+            guard let wa = webArea, let waFrame = axFrame(wa) else {
+                throw HelperError(message: "web_only screenshot failed: no visible AXWebArea found in window_id \(win.window_id); omit web_only to capture the full window")
+            }
+            var subRegion: CGRect?
+            if let region = params["region"] as? [String: Any],
+               let rx = doubleParam(region["x"]),
+               let ry = doubleParam(region["y"]),
+               let rw = doubleParam(region["width"]),
+               let rh = doubleParam(region["height"]),
+               rw > 4, rh > 4
+            {
+                subRegion = CGRect(x: rx, y: ry, width: rw, height: rh)
+            }
+            guard let composed = composeViewportRegion(windowBounds: logicalBounds, viewportFrame: waFrame, subRegion: subRegion) else {
+                throw HelperError(message: "web_only screenshot failed: webpage viewport bounds do not intersect window_id \(win.window_id)")
+            }
+            webViewportRegion = composed
+            shotWebURL = axURL(wa, "AXURL")?.absoluteString
+            shotWebTitle = truncateText(axString(wa, kAXTitleAttribute), limit: 300)
+        }
+
         let childWindowIDs: [Int] = (!fullScreen && targetWin != nil) ? findCoLocatedChildWindowIDs(for: targetWin!) : []
 
         let hasRegion: Bool = {
+            if webViewportRegion != nil {
+                return true
+            }
             if let region = params["region"] as? [String: Any],
                let rw = doubleParam(region["width"]),
                let rh = doubleParam(region["height"]),
@@ -2742,13 +3160,24 @@ final class CUAHelper {
         var cropOffsetX = 0.0
         var cropOffsetY = 0.0
 
-        if let region = params["region"] as? [String: Any],
-           let rx = doubleParam(region["x"]),
-           let ry = doubleParam(region["y"]),
-           let rw = doubleParam(region["width"]),
-           let rh = doubleParam(region["height"]),
+        let effectiveRegion: CGRect? = {
+            if let wr = webViewportRegion {
+                return wr
+            }
+            if let region = params["region"] as? [String: Any],
+               let rx = doubleParam(region["x"]),
+               let ry = doubleParam(region["y"]),
+               let rw = doubleParam(region["width"]),
+               let rh = doubleParam(region["height"])
+            {
+                return CGRect(x: rx, y: ry, width: rw, height: rh)
+            }
+            return nil
+        }()
+
+        if let effRegion = effectiveRegion,
            let crop = computeCropRect(
-               region: CGRect(x: rx, y: ry, width: rw, height: rh),
+               region: effRegion,
                imgWidth: cgImg.width,
                imgHeight: cgImg.height,
                logicalBounds: logicalBounds
@@ -2793,6 +3222,9 @@ final class CUAHelper {
                     "max_depth": 14,
                     "allowed_apps": params["allowed_apps"] ?? []
                 ]
+                if webOnly {
+                    inspParams["web_only"] = true
+                }
                 if let q = params["query"] as? String, !q.isEmpty {
                     inspParams["query"] = q
                 }
@@ -2872,6 +3304,11 @@ final class CUAHelper {
             "bytes": encoded.count,
             "image_base64": encoded.base64EncodedString()
         ]
+        if webOnly {
+            out["web_only"] = true
+            if let u = shotWebURL, !u.isEmpty { out["web_url"] = u }
+            if let t = shotWebTitle, !t.isEmpty { out["web_title"] = t }
+        }
         if sckBlankFallback {
             out["sck_blank_fallback"] = true
         }
@@ -2946,28 +3383,188 @@ final class CUAHelper {
 
     // MARK: - Actions & Guardrails
 
-    private func lookupRef(_ ref: String, allowedApps: [String], expectedWindowID: Int = 0) throws -> (RefEntry, String?) {
+    private func parseQualifiedRefKey(_ raw: String) -> (snapID: Int, bare: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("s"), let colonIdx = trimmed.firstIndex(of: ":") else {
+            return nil
+        }
+        let numStart = trimmed.index(after: trimmed.startIndex)
+        guard numStart < colonIdx, let sid = Int(trimmed[numStart..<colonIdx]), sid > 0 else {
+            return nil
+        }
+        let bare = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bare.isEmpty else { return nil }
+        return (sid, bare)
+    }
+
+    private func evaluateRefFreshness(
+        ref: String,
+        entrySnapshotID: Int,
+        latestTargetSnapshotID: Int?,
+        expectedWindowID: Int,
+        entryWindowID: Int,
+        windowStillExists: Bool,
+        entryRole: String,
+        entryLabel: String?,
+        entryHadFrame: Bool,
+        liveRole: String?,
+        liveLabel: String?,
+        liveWindowID: Int?,
+        liveFrame: CGRect?,
+        liveAXStatus: AXError
+    ) -> String? {
+        if let latest = latestTargetSnapshotID, entrySnapshotID < latest {
+            return "stale ui ref '\(ref)': snapshot s\(entrySnapshotID) has been superseded by snapshot s\(latest); use a ref from s\(latest) or re-run ui_inspect"
+        }
+        if expectedWindowID > 0 && entryWindowID > 0 && entryWindowID != expectedWindowID {
+            return "stale ui ref '\(ref)': handle belongs to window_id \(entryWindowID), not requested window_id \(expectedWindowID); re-run ui_inspect"
+        }
+        if entryWindowID > 0 && !windowStillExists {
+            return "stale ui ref '\(ref)': target window_id \(entryWindowID) no longer exists; call ui_list_windows and ui_inspect again"
+        }
+        if liveAXStatus == .invalidUIElement || liveAXStatus == .cannotComplete || liveAXStatus == .notImplemented {
+            return "stale ui ref '\(ref)': accessibility element is no longer valid (code \(liveAXStatus.rawValue), DOM or window changed); call ui_inspect again"
+        }
+        guard let lr = liveRole, !lr.isEmpty else {
+            return "stale ui ref '\(ref)': accessibility element is detached or has no live role; call ui_inspect again"
+        }
+        if !entryRole.isEmpty && lr != entryRole {
+            return "stale ui ref '\(ref)': element role changed from '\(entryRole)' to '\(lr)' (DOM or UI changed); call ui_inspect again"
+        }
+        if entryWindowID > 0, let lw = liveWindowID, lw > 0, lw != entryWindowID {
+            return "stale ui ref '\(ref)': element moved from window_id \(entryWindowID) to window_id \(lw); call ui_inspect again"
+        }
+        if entryHadFrame {
+            if liveFrame == nil || liveFrame!.width < 1 || liveFrame!.height < 1 {
+                return "stale ui ref '\(ref)': element is no longer visible (detached or collapsed to zero size); call ui_inspect again"
+            }
+        }
+        let labelVolatileRoles: Set<String> = [
+            "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField",
+            "AXSlider", "AXIncrementor", "AXStaticText", "AXWebArea", "AXGroup",
+            "AXPopUpButton", "AXMenuBarItem"
+        ]
+        if !labelVolatileRoles.contains(entryRole),
+           let oldLbl = entryLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !oldLbl.isEmpty,
+           let newLbl = liveLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !newLbl.isEmpty,
+           oldLbl != newLbl
+        {
+            return "stale ui ref '\(ref)': element label changed from '\(oldLbl)' to '\(newLbl)' (DOM or UI changed); call ui_inspect again"
+        }
+        return nil
+    }
+
+    private func validateLiveRefEntry(_ entry: RefEntry, ref: String, expectedWindowID: Int) throws {
+        let latestTargetSnap: Int? = (entry.scope == "window" && entry.windowID > 0)
+            ? latestSnapshotByWindow[entry.windowID]
+            : latestSnapshotByScope[entry.scope]
+
+        // Fast fail on superseded generation, window_id mismatch, or closed window before AX IPC.
+        if let latest = latestTargetSnap, entry.snapshotID < latest {
+            throw HelperError(message: "stale ui ref '\(ref)': snapshot s\(entry.snapshotID) has been superseded by snapshot s\(latest); use a ref from s\(latest) or re-run ui_inspect")
+        }
+        if expectedWindowID > 0 && entry.windowID > 0 && entry.windowID != expectedWindowID {
+            throw HelperError(message: "stale ui ref '\(ref)': handle belongs to window_id \(entry.windowID), not requested window_id \(expectedWindowID); re-run ui_inspect")
+        }
+        let winExists = (entry.windowID <= 0) || (queryWindowByID(entry.windowID) != nil)
+        if !winExists {
+            throw HelperError(message: "stale ui ref '\(ref)': target window_id \(entry.windowID) no longer exists; call ui_list_windows and ui_inspect again")
+        }
+
+        var rawValues: CFArray?
+        let batchStatus = AXUIElementCopyMultipleAttributeValues(
+            entry.element,
+            CUAHelper.liveRefBatchAttrs,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &rawValues
+        )
+        var liveAXStatus: AXError = batchStatus
+        var liveRole: String?
+        var liveTitle: String?
+        var liveDesc: String?
+        var liveWinID: Int?
+
+        if batchStatus == .success, let arr = rawValues as? [Any], arr.count == 5 {
+            liveRole = cfToString(arr[0])
+            liveTitle = cfToString(arr[2])
+            liveDesc = cfToString(arr[3])
+            if !isAXErrorSentinel(arr[4]), let winEl = asAXElement(arr[4] as CFTypeRef) {
+                liveWinID = axWindowID(winEl)
+            }
+        } else if batchStatus != .invalidUIElement && batchStatus != .cannotComplete && batchStatus != .notImplemented {
+            var rawRole: CFTypeRef?
+            let roleErr = AXUIElementCopyAttributeValue(entry.element, kAXRoleAttribute as CFString, &rawRole)
+            liveAXStatus = roleErr
+            if roleErr == .success {
+                liveRole = cfToString(rawRole)
+                liveTitle = axString(entry.element, kAXTitleAttribute)
+                liveDesc = axString(entry.element, kAXDescriptionAttribute)
+            }
+        }
+
+        let liveLabel = normalizeRefLabel(liveTitle, liveDesc)
+        let liveFrame = (liveAXStatus == .success && !(liveRole ?? "").isEmpty) ? axFrame(entry.element) : nil
+
+        if let reason = evaluateRefFreshness(
+            ref: ref,
+            entrySnapshotID: entry.snapshotID,
+            latestTargetSnapshotID: latestTargetSnap,
+            expectedWindowID: expectedWindowID,
+            entryWindowID: entry.windowID,
+            windowStillExists: winExists,
+            entryRole: entry.role,
+            entryLabel: entry.label,
+            entryHadFrame: entry.frame != nil,
+            liveRole: liveRole,
+            liveLabel: liveLabel,
+            liveWindowID: liveWinID,
+            liveFrame: liveFrame,
+            liveAXStatus: liveAXStatus
+        ) {
+            throw HelperError(message: reason)
+        }
+    }
+
+    private func lookupRef(_ ref: String, allowedApps: [String], expectedWindowID: Int = 0, validateLive: Bool = true) throws -> (RefEntry, String?) {
         let key = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedQual = parseQualifiedRefKey(key)
         let isQualified = key.contains(":")
         var found: RefEntry?
-        if let e = latestRefs[key] {
+        if let q = parsedQual {
+            if let map = snapshotRefs[q.snapID] {
+                found = map[key] ?? map[q.bare]
+            }
+            if found == nil {
+                if q.snapID > snapshotSeq {
+                    throw HelperError(message: "invalid ui ref '\(key)': snapshot s\(q.snapID) does not exist (current snapshot is s\(snapshotSeq)); call ui_inspect again")
+                }
+                if snapshotRefs[q.snapID] == nil {
+                    throw HelperError(message: "expired ui ref '\(key)': snapshot s\(q.snapID) is no longer active (current snapshot is s\(snapshotSeq)); call ui_inspect again")
+                }
+                throw HelperError(message: "unknown ui ref '\(key)' in snapshot s\(q.snapID); call ui_inspect again")
+            }
+        } else if let e = latestRefs[key] {
             found = e
         } else {
-            for (_, map) in snapshotRefs {
-                if let e = map[key] {
+            for snapID in snapshotRefs.keys.sorted(by: >) {
+                if let e = snapshotRefs[snapID]?[key] {
                     found = e
                     break
                 }
             }
         }
         guard let entry = found else {
-            throw HelperError(message: "unknown or expired ui ref \(ref); call ui_inspect again to refresh refs")
+            throw HelperError(message: "unknown or expired ui ref '\(key)'; call ui_inspect again to refresh refs")
         }
         if !(entry.bundleID == "com.apple.dock" && allowedApps.isEmpty) {
             try ensureAppPermitted(appName: entry.appName, bundleName: entry.bundleName, bundleID: entry.bundleID, allowedApps: allowedApps)
         }
-        if !isQualified && expectedWindowID > 0 && entry.windowID > 0 && entry.windowID != expectedWindowID {
-            throw HelperError(message: "bare ref '\(key)' belongs to window_id \(entry.windowID), not requested window_id \(expectedWindowID); pass generation-qualified ref '\(entry.qualifiedRef)' or re-run ui_inspect")
+        if expectedWindowID > 0 && entry.windowID > 0 && entry.windowID != expectedWindowID {
+            let prefix = isQualified ? "stale ui ref" : "bare ref"
+            throw HelperError(message: "\(prefix) '\(key)' belongs to window_id \(entry.windowID), not requested window_id \(expectedWindowID); pass a ref from window_id \(expectedWindowID) or re-run ui_inspect")
+        }
+        if validateLive {
+            try validateLiveRefEntry(entry, ref: key, expectedWindowID: expectedWindowID)
         }
         var warning: String?
         if !isQualified && snapshotSeq > 1 && snapshotRefs.count > 1 {
@@ -4902,6 +5499,9 @@ final class CUAHelper {
             }
             if axIsSettable(entry.element, kAXValueAttribute) {
                 let err = AXUIElementSetAttributeValue(entry.element, kAXValueAttribute as CFString, text as CFTypeRef)
+                if err == .invalidUIElement || err == .cannotComplete {
+                    throw HelperError(message: "stale ui ref '\(ref)': AXSetValue failed because element is no longer valid (code \(err.rawValue), DOM or UI changed); call ui_inspect again")
+                }
                 if err != .success {
                     throw HelperError(message: "AXSetValue on \(ref) failed (code \(err.rawValue))")
                 }
@@ -5455,7 +6055,9 @@ final class CUAHelper {
                 detail["background"] = true
                 detail["method"] = axMethod
                 detail["ref"] = ref
-            } else if fallbackClick, let frame = axFrame(entry.element) {
+            } else if err == .invalidUIElement || err == .cannotComplete {
+                throw HelperError(message: "stale ui ref '\(ref)': AXPress failed because element is no longer valid (code \(err.rawValue), DOM or UI changed); call ui_inspect again")
+            } else if fallbackClick, let frame = axFrame(entry.element), frame.width >= 1, frame.height >= 1 {
                 let pt = CGPoint(x: frame.midX, y: frame.midY)
                 if background {
                     let candPIDs = try collectAXCandidatePIDs(
@@ -5976,6 +6578,150 @@ final class CUAHelper {
             "sck_capture_request_parse"
         )
         try assertCheck(parseSCKCaptureRequest("not-json") == nil, "sck_capture_request_rejects_invalid_json")
+
+        // 11. Feedback 2026-12-30: stale ref / generation freshness checks, dialog/portal role_root,
+        //     portable role filters & query aliases for unlabeled textareas, and web_only viewport crop.
+        let parsedQ = parseQualifiedRefKey("s12:e4")
+        try assertCheck(parsedQ?.snapID == 12 && parsedQ?.bare == "e4", "parse_qualified_ref_valid")
+        try assertCheck(parseQualifiedRefKey("e4") == nil && parseQualifiedRefKey("s0:e4") == nil, "parse_qualified_ref_rejects_bare_and_zero")
+
+        let validRect = CGRect(x: 10, y: 20, width: 100, height: 32)
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s2:e1", entrySnapshotID: 2, latestTargetSnapshotID: 2,
+                expectedWindowID: 100, entryWindowID: 100, windowStillExists: true,
+                entryRole: "AXButton", entryLabel: "Confirm", entryHadFrame: true,
+                liveRole: "AXButton", liveLabel: "Confirm", liveWindowID: 100,
+                liveFrame: validRect, liveAXStatus: .success
+            ) == nil,
+            "ref_freshness_valid"
+        )
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s1:e1", entrySnapshotID: 1, latestTargetSnapshotID: 2,
+                expectedWindowID: 100, entryWindowID: 100, windowStillExists: true,
+                entryRole: "AXButton", entryLabel: "Confirm", entryHadFrame: true,
+                liveRole: "AXButton", liveLabel: "Confirm", liveWindowID: 100,
+                liveFrame: validRect, liveAXStatus: .success
+            )?.contains("superseded") == true,
+            "ref_freshness_rejects_superseded_snapshot"
+        )
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s2:e1", entrySnapshotID: 2, latestTargetSnapshotID: 2,
+                expectedWindowID: 200, entryWindowID: 100, windowStillExists: true,
+                entryRole: "AXButton", entryLabel: "Confirm", entryHadFrame: true,
+                liveRole: "AXButton", liveLabel: "Confirm", liveWindowID: 100,
+                liveFrame: validRect, liveAXStatus: .success
+            )?.contains("window_id") == true,
+            "ref_freshness_rejects_window_mismatch"
+        )
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s2:e1", entrySnapshotID: 2, latestTargetSnapshotID: 2,
+                expectedWindowID: 100, entryWindowID: 100, windowStillExists: false,
+                entryRole: "AXButton", entryLabel: "Confirm", entryHadFrame: true,
+                liveRole: "AXButton", liveLabel: "Confirm", liveWindowID: 100,
+                liveFrame: validRect, liveAXStatus: .success
+            )?.contains("no longer exists") == true,
+            "ref_freshness_rejects_closed_window"
+        )
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s2:e1", entrySnapshotID: 2, latestTargetSnapshotID: 2,
+                expectedWindowID: 100, entryWindowID: 100, windowStillExists: true,
+                entryRole: "AXButton", entryLabel: "Confirm", entryHadFrame: true,
+                liveRole: nil, liveLabel: nil, liveWindowID: nil,
+                liveFrame: nil, liveAXStatus: .invalidUIElement
+            )?.contains("no longer valid") == true,
+            "ref_freshness_rejects_invalid_ax_element"
+        )
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s2:e1", entrySnapshotID: 2, latestTargetSnapshotID: 2,
+                expectedWindowID: 100, entryWindowID: 100, windowStillExists: true,
+                entryRole: "AXButton", entryLabel: "Confirm", entryHadFrame: true,
+                liveRole: "AXStaticText", liveLabel: "Confirm", liveWindowID: 100,
+                liveFrame: validRect, liveAXStatus: .success
+            )?.contains("role changed") == true,
+            "ref_freshness_rejects_role_drift"
+        )
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s2:e1", entrySnapshotID: 2, latestTargetSnapshotID: 2,
+                expectedWindowID: 100, entryWindowID: 100, windowStillExists: true,
+                entryRole: "AXButton", entryLabel: "Cancel", entryHadFrame: true,
+                liveRole: "AXButton", liveLabel: "Delete", liveWindowID: 100,
+                liveFrame: validRect, liveAXStatus: .success
+            )?.contains("label changed") == true,
+            "ref_freshness_rejects_button_label_drift"
+        )
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s2:e1", entrySnapshotID: 2, latestTargetSnapshotID: 2,
+                expectedWindowID: 100, entryWindowID: 100, windowStillExists: true,
+                entryRole: "AXButton", entryLabel: "Confirm", entryHadFrame: true,
+                liveRole: "AXButton", liveLabel: "Confirm", liveWindowID: 100,
+                liveFrame: CGRect(x: 10, y: 20, width: 0, height: 0), liveAXStatus: .success
+            )?.contains("no longer visible") == true,
+            "ref_freshness_rejects_collapsed_frame"
+        )
+        try assertCheck(
+            evaluateRefFreshness(
+                ref: "s2:e2", entrySnapshotID: 2, latestTargetSnapshotID: 2,
+                expectedWindowID: 100, entryWindowID: 100, windowStillExists: true,
+                entryRole: "AXTextArea", entryLabel: "Old", entryHadFrame: true,
+                liveRole: "AXTextArea", liveLabel: "New", liveWindowID: 100,
+                liveFrame: validRect, liveAXStatus: .success
+            ) == nil,
+            "ref_freshness_allows_editable_label_change"
+        )
+
+        try assertCheck(normalizeRoleRoot(roleRoot: "dialog", webOnly: false) == "dialog", "role_root_dialog")
+        try assertCheck(normalizeRoleRoot(roleRoot: "modal", webOnly: true) == "dialog", "role_root_modal_alias")
+        try assertCheck(normalizeRoleRoot(roleRoot: "portal", webOnly: false) == "dialog", "role_root_portal_alias")
+        try assertCheck(
+            shouldKeepNode(
+                role: "AXTextArea", subrole: nil, title: nil, desc: nil, val: nil, placeholder: nil,
+                editable: true, actions: [], interactiveOnly: false, parentLabel: nil,
+                query: "textarea", roles: []
+            ),
+            "keep_unlabeled_textarea_by_query"
+        )
+        try assertCheck(
+            shouldKeepNode(
+                role: "AXTextArea", subrole: nil, title: nil, desc: nil, val: nil, placeholder: nil,
+                editable: true, actions: [], interactiveOnly: false, parentLabel: nil,
+                query: "", roles: ["textarea"]
+            ),
+            "keep_unlabeled_textarea_by_role_filter"
+        )
+        try assertCheck(
+            !shouldKeepNode(
+                role: "AXButton", subrole: nil, title: "OK", desc: nil, val: nil, placeholder: nil,
+                editable: false, actions: ["AXPress"], interactiveOnly: false, parentLabel: nil,
+                query: "", roles: ["textarea"]
+            ),
+            "role_filter_excludes_non_matching_button"
+        )
+        let vpCrop = composeViewportRegion(
+            windowBounds: CGRect(x: 100, y: 50, width: 1200, height: 800),
+            viewportFrame: CGRect(x: 100, y: 138, width: 1200, height: 712),
+            subRegion: nil
+        )
+        try assertCheck(
+            vpCrop == CGRect(x: 0, y: 88, width: 1200, height: 712),
+            "web_only_viewport_crop_excludes_chrome"
+        )
+        let vpSub = composeViewportRegion(
+            windowBounds: CGRect(x: 100, y: 50, width: 1200, height: 800),
+            viewportFrame: CGRect(x: 100, y: 138, width: 1200, height: 712),
+            subRegion: CGRect(x: 20, y: 30, width: 400, height: 300)
+        )
+        try assertCheck(
+            vpSub == CGRect(x: 20, y: 118, width: 400, height: 300),
+            "web_only_viewport_subregion_composes"
+        )
 
         return ["ok": true, "checks": checks]
     }

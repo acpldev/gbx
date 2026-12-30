@@ -16,3 +16,7 @@ func newDefaultBrowserPageBackend() BrowserPageBackend {
 func (unsupportedBrowserPageBackend) ReadPage(context.Context, BrowserReadPageRequest) (BrowserReadPageResult, error) {
 	return BrowserReadPageResult{}, errors.New("AppleScript browser page reading (browser_read_page) is currently supported on macOS only")
 }
+
+func (unsupportedBrowserPageBackend) EvalJS(context.Context, BrowserEvalRequest) (BrowserEvalResult, error) {
+	return BrowserEvalResult{}, errors.New("AppleScript browser JavaScript execution (browser_eval) is currently supported on macOS only")
+}

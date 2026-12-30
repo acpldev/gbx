@@ -38,7 +38,7 @@ func TestDarwinBrowserPageInPageExtractorScript(t *testing.T) {
 
 	// Harness runs buildInPageExtractJS from darwinBrowserReadPageJXA inside macOS
 	// JavaScriptCore against a lightweight synthetic DOM (no browser required).
-	harness := darwinBrowserReadPageJXA + `
+	harness := strings.Replace(darwinBrowserReadPageJXA, "function run(argv)", "function browserMain(argv)", 1) + `
 function makeEl(tag, attrs, children, extra) {
   const attrMap = Object.assign({}, attrs || {});
   const el = {
@@ -198,5 +198,273 @@ function run() { return runHarness(); }
 	}
 	if !strings.Contains(parsed.BadSel.SelectorError, "valid selector") {
 		t.Fatalf("expected selector_error on invalid CSS selector, got %+v", parsed.BadSel)
+	}
+}
+
+func TestDarwinBrowserWindowCorrelationEvalWrapperAndURLGuard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	harness := strings.Replace(darwinBrowserReadPageJXA, "function run(argv)", "function browserMain(argv)", 1) + `
+function runHarness() {
+  // 1. Multi-window Chrome correlation:
+  //    - Window A and Window B have IDENTICAL maximized bounds -> disambiguated by active tab title!
+  //    - Window C has distinct bounds -> matched by bounds even without title!
+  const chromeAS = [
+    { windowIndex: 1, windowID: 0, browserWindowID: "93001299", title: "GitLab - 404", activeTabTitle: "GitLab - 404", bounds: { x: 0, y: 25, width: 1440, height: 875 } },
+    { windowIndex: 2, windowID: 0, browserWindowID: "93001297", title: "Local Web App", activeTabTitle: "Local Web App", bounds: { x: 0, y: 25, width: 1440, height: 875 } },
+    { windowIndex: 3, windowID: 0, browserWindowID: "93001310", title: "", activeTabTitle: "", bounds: { x: 800, y: 120, width: 600, height: 500 } }
+  ];
+  const chromeCG = [
+    { window_id: 122408, title: "Local Web App - Google Chrome", bounds: { x: 0, y: 25, width: 1440, height: 875 }, z_order: 1 },
+    { window_id: 122555, title: "GitLab - 404 - Google Chrome - Work", bounds: { x: 0, y: 25, width: 1440, height: 875 }, z_order: 0 },
+    { window_id: 122777, title: "", bounds: { x: 801, y: 120, width: 600, height: 500 }, z_order: 2 }
+  ];
+  chromeCG.sort((a, b) => a.z_order - b.z_order);
+  correlateBrowserWindows(chromeAS, "chromium", "Google Chrome", chromeCG);
+
+  // Safari exact window_id === browserWindowID matching.
+  const safariAS = [
+    { windowIndex: 1, windowID: 0, browserWindowID: "44556", title: "Docs", activeTabTitle: "Docs", bounds: { x: 10, y: 40, width: 1000, height: 700 } }
+  ];
+  const safariCG = [
+    { window_id: 44556, title: "Docs", bounds: { x: 10, y: 40, width: 1000, height: 700 }, z_order: 0 }
+  ];
+  correlateBrowserWindows(safariAS, "safari", "Safari", safariCG);
+
+  // 2. prepareEvalScript tests (expression, function body, trailing comment, syntax error, runtime error, promise, circular, truncation).
+  globalThis.document = { title: "Demo Title" };
+  const exprPrep = prepareEvalScript("({title: document.title, sum: 2 + 3}) // trailing comment", 1000);
+  const exprRes = JSON.parse(eval(exprPrep.code));
+
+  const bodyPrep = prepareEvalScript("const a = 6; const b = 7; return a * b;", 1000);
+  const bodyRes = JSON.parse(eval(bodyPrep.code));
+
+  const syntaxPrep = prepareEvalScript("function (broken", 1000);
+
+  const errPrep = prepareEvalScript("throw new TypeError('boom');", 1000);
+  const errRes = JSON.parse(eval(errPrep.code));
+
+  const promPrep = prepareEvalScript("Promise.resolve(123)", 1000);
+  const promRes = JSON.parse(eval(promPrep.code));
+
+  const circPrep = prepareEvalScript("const o = {a: 1}; o.self = o; return o;", 1000);
+  const circRes = JSON.parse(eval(circPrep.code));
+
+  const truncPrep = prepareEvalScript("'x'.repeat(500)", 50);
+  const truncRes = JSON.parse(eval(truncPrep.code));
+
+  // 3. End-to-end JXA run() targeting & pre-exec expected_url_contains guard with mocked Application + NSWorkspace/CG.
+  let executeCalls = 0;
+  const tabGitlab = { id: () => "tab-gl", title: () => "404 Not Found", url: () => "https://gitlab.example.com/404" };
+  const tabApp = { id: () => "tab-app", title: () => "Local App", url: () => "http://localhost:3000/items" };
+  const win1 = {
+    id: () => "win-new",
+    name: () => "404 Not Found",
+    bounds: () => ({ x: 50, y: 50, width: 900, height: 700 }),
+    activeTabIndex: () => 1,
+    tabs: () => [tabGitlab]
+  };
+  const win2 = {
+    id: () => "win-app",
+    name: () => "Local App",
+    bounds: () => ({ x: 100, y: 60, width: 1280, height: 800 }),
+    activeTabIndex: () => 1,
+    tabs: () => [tabGitlab, tabApp]
+  };
+  openBrowserApplication = function(_bid) {
+    return {
+      windows: () => [win1, win2],
+      execute: function(tab, opts) {
+        executeCalls++;
+        globalThis.location = { href: tab.url() };
+        return eval(opts.javascript);
+      }
+    };
+  };
+  getRunningBrowserInfo = function() {
+    return {
+      frontBID: "com.google.chrome",
+      runningSet: { "com.google.chrome": true },
+      pidToApp: {}
+    };
+  };
+  collectCGWindowMap = function(_pidToApp, hints) {
+    const byWindowID = {};
+    const byBundleID = { "com.google.chrome": [] };
+    for (const h of (hints || [])) {
+      byWindowID[h.window_id] = h;
+      byBundleID["com.google.chrome"].push(h);
+    }
+    return { byWindowID, byBundleID };
+  };
+
+  const hints = [
+    { window_id: 20001, bundle_id: "com.google.Chrome", app: "Google Chrome", title: "404 Not Found - Google Chrome", bounds: { x: 50, y: 50, width: 900, height: 700 }, z_order: 0 },
+    { window_id: 122408, bundle_id: "com.google.Chrome", app: "Google Chrome", title: "Local App - Google Chrome", bounds: { x: 100, y: 60, width: 1280, height: 800 }, z_order: 1 }
+  ];
+  const baseCand = [{ app_name: "Google Chrome", bundle_id: "com.google.Chrome", family: "chromium" }];
+
+  // 3a. Active tab in window 122408 is GitLab 404, expected_url_contains is localhost:3000 -> MUST ABORT BEFORE JS EXEC!
+  const mismatchOut = JSON.parse(browserMain([JSON.stringify({
+    mode: "eval",
+    candidates: baseCand,
+    explicit: true,
+    window_id: 122408,
+    expected_url_contains: "localhost:3000",
+    window_hints: hints,
+    script: "location.href",
+    max_chars: 1000
+  })]));
+  const callsAfterMismatch = executeCalls;
+
+  // 3b. Pinning by tab_id="tab-app" hits the background tab in window 122408 even though win1 is window 1 and tabGitlab is active!
+  const tabIdOut = JSON.parse(browserMain([JSON.stringify({
+    mode: "eval",
+    candidates: baseCand,
+    explicit: true,
+    tab_id: "tab-app",
+    expected_url_contains: "localhost:3000",
+    window_hints: hints,
+    script: "location.href",
+    max_chars: 1000
+  })]));
+
+  // 3c. list_tabs returns windows[] mapping window_id <-> browser_window_id AND tabs[] with tab_id.
+  const listOut = JSON.parse(browserMain([JSON.stringify({
+    mode: "read",
+    candidates: baseCand,
+    explicit: true,
+    list_tabs: true,
+    window_hints: hints
+  })]));
+
+  return JSON.stringify({
+    chromeMapped: chromeAS.map(w => ({ bw: w.browserWindowID, wid: w.windowID })),
+    safariMapped: safariAS.map(w => ({ bw: w.browserWindowID, wid: w.windowID })),
+    exprRes,
+    bodyRes,
+    syntaxPrep,
+    errRes,
+    promRes,
+    circRes,
+    truncRes,
+    mismatchOut,
+    callsAfterMismatch,
+    tabIdOut,
+    listOut
+  });
+}
+function run() { return runHarness(); }
+`
+
+	cmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-")
+	cmd.Stdin = strings.NewReader(harness)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("osascript harness failed: %v\nstderr=%s", err, stderr.String())
+	}
+
+	var out struct {
+		ChromeMapped []struct {
+			BW  string `json:"bw"`
+			WID int    `json:"wid"`
+		} `json:"chromeMapped"`
+		SafariMapped []struct {
+			BW  string `json:"bw"`
+			WID int    `json:"wid"`
+		} `json:"safariMapped"`
+		ExprRes struct {
+			ResultType string         `json:"result_type"`
+			Value      map[string]any `json:"value"`
+		} `json:"exprRes"`
+		BodyRes struct {
+			ResultType string  `json:"result_type"`
+			Value      float64 `json:"value"`
+		} `json:"bodyRes"`
+		SyntaxPrep struct {
+			Error string `json:"error"`
+		} `json:"syntaxPrep"`
+		ErrRes struct {
+			EvalError string `json:"eval_error"`
+		} `json:"errRes"`
+		PromRes struct {
+			ResultType string `json:"result_type"`
+			Hint       string `json:"hint"`
+		} `json:"promRes"`
+		CircRes struct {
+			Value map[string]any `json:"value"`
+		} `json:"circRes"`
+		TruncRes struct {
+			Truncated  bool   `json:"truncated"`
+			TotalChars int    `json:"total_chars"`
+			Raw        string `json:"raw"`
+		} `json:"truncRes"`
+		MismatchOut struct {
+			OK        bool   `json:"ok"`
+			ErrorCode string `json:"error_code"`
+			Error     string `json:"error"`
+		} `json:"mismatchOut"`
+		CallsAfterMismatch int `json:"callsAfterMismatch"`
+		TabIDOut           struct {
+			OK              bool   `json:"ok"`
+			WindowID        int    `json:"window_id"`
+			BrowserWindowID string `json:"browser_window_id"`
+			TabID           string `json:"tab_id"`
+			Active          bool   `json:"active"`
+			Value           string `json:"value"`
+		} `json:"tabIdOut"`
+		ListOut struct {
+			OK      bool                `json:"ok"`
+			Windows []BrowserWindowInfo `json:"windows"`
+			Tabs    []BrowserTabInfo    `json:"tabs"`
+		} `json:"listOut"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); err != nil {
+		t.Fatalf("unmarshal harness output: %v (%s)", err, stdout.String())
+	}
+
+	if len(out.ChromeMapped) != 3 || out.ChromeMapped[0].WID != 122555 || out.ChromeMapped[1].WID != 122408 || out.ChromeMapped[2].WID != 122777 {
+		t.Fatalf("unexpected Chrome window correlation: %+v", out.ChromeMapped)
+	}
+	if len(out.SafariMapped) != 1 || out.SafariMapped[0].WID != 44556 {
+		t.Fatalf("unexpected Safari window correlation: %+v", out.SafariMapped)
+	}
+	if out.ExprRes.ResultType != "object" || out.ExprRes.Value["title"] != "Demo Title" || out.ExprRes.Value["sum"] != float64(5) {
+		t.Fatalf("unexpected exprRes: %+v", out.ExprRes)
+	}
+	if out.BodyRes.ResultType != "number" || out.BodyRes.Value != 42 {
+		t.Fatalf("unexpected bodyRes: %+v", out.BodyRes)
+	}
+	if out.SyntaxPrep.Error != "syntax_error" {
+		t.Fatalf("expected syntax_error for invalid JS, got %+v", out.SyntaxPrep)
+	}
+	if !strings.Contains(out.ErrRes.EvalError, "TypeError: boom") {
+		t.Fatalf("expected TypeError eval_error, got %+v", out.ErrRes)
+	}
+	if out.PromRes.ResultType != "promise" || !strings.Contains(out.PromRes.Hint, "synchronous") {
+		t.Fatalf("expected promise detection with synchronous hint, got %+v", out.PromRes)
+	}
+	if out.CircRes.Value["self"] != "[Circular]" {
+		t.Fatalf("expected [Circular] marker, got %+v", out.CircRes)
+	}
+	if !out.TruncRes.Truncated || out.TruncRes.TotalChars < 500 || len(out.TruncRes.Raw) != 50 {
+		t.Fatalf("unexpected truncation result: %+v", out.TruncRes)
+	}
+	if out.MismatchOut.OK || out.MismatchOut.ErrorCode != "url_mismatch" || out.CallsAfterMismatch != 0 {
+		t.Fatalf("expected pre-exec url_mismatch with 0 JS executions, got mismatch=%+v calls=%d", out.MismatchOut, out.CallsAfterMismatch)
+	}
+	for _, wantSub := range []string{"gitlab.example.com/404", "window_id=122408", `browser_window_id="win-app"`, `tab_id="tab-gl"`, "JavaScript was not executed"} {
+		if !strings.Contains(out.MismatchOut.Error, wantSub) {
+			t.Fatalf("url_mismatch error missing %q: %s", wantSub, out.MismatchOut.Error)
+		}
+	}
+	if !out.TabIDOut.OK || out.TabIDOut.WindowID != 122408 || out.TabIDOut.BrowserWindowID != "win-app" || out.TabIDOut.TabID != "tab-app" || out.TabIDOut.Active || out.TabIDOut.Value != "http://localhost:3000/items" {
+		t.Fatalf("unexpected tab_id background eval result: %+v", out.TabIDOut)
+	}
+	if !out.ListOut.OK || len(out.ListOut.Windows) != 2 || out.ListOut.Windows[1].WindowID != 122408 || out.ListOut.Windows[1].BrowserWindowID != "win-app" || len(out.ListOut.Tabs) != 3 {
+		t.Fatalf("unexpected list_tabs windows/tabs output: %+v", out.ListOut)
 	}
 }

@@ -82,6 +82,26 @@ func (f *fakeWebUIBrowserBackend) ReadPage(_ context.Context, req mcpserver.Brow
 	}, nil
 }
 
+func (f *fakeWebUIBrowserBackend) EvalJS(_ context.Context, req mcpserver.BrowserEvalRequest) (mcpserver.BrowserEvalResult, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	return mcpserver.BrowserEvalResult{
+		Browser:         "Google Chrome",
+		BundleID:        "com.google.Chrome",
+		WindowID:        req.WindowID,
+		BrowserWindowID: "93001297",
+		WindowIndex:     1,
+		TabID:           "93001301",
+		TabIndex:        1,
+		Active:          true,
+		Title:           "Local App",
+		URL:             "http://127.0.0.1:3000/",
+		ResultType:      "string",
+		Value:           "Local App",
+	}, nil
+}
+
 func TestMCPCUAEndpointAuthPolicyIntersectionImagesAndUnixBridge(t *testing.T) {
 	fakeCUA := &fakeWebUICUABackend{}
 	fakeBrowser := &fakeWebUIBrowserBackend{}
@@ -160,6 +180,14 @@ func TestMCPCUAEndpointAuthPolicyIntersectionImagesAndUnixBridge(t *testing.T) {
 	}
 	if !strings.Contains(pageResp.Text, "Hello QA") {
 		t.Fatalf("unexpected browser_read_page response: %+v", pageResp)
+	}
+	evalResp, err := client.InvokeCUATool(context.Background(), mcpbridge.CUAToolRequest{
+		Tool:        "browser_eval",
+		Arguments:   json.RawMessage(`{"window_id":101,"expected_url_contains":"127.0.0.1:3000","script":"document.title"}`),
+		AllowedApps: []string{"Google Chrome"},
+	})
+	if err != nil || !strings.Contains(evalResp.Text, `"Local App"`) {
+		t.Fatalf("InvokeCUATool browser_eval failed: err=%v resp=%+v", err, evalResp)
 	}
 
 	shotResp, err := client.InvokeCUATool(context.Background(), mcpbridge.CUAToolRequest{

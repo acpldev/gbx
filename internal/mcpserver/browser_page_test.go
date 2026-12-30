@@ -11,9 +11,35 @@ import (
 )
 
 type fakeBrowserPageBackend struct {
-	mu      sync.Mutex
-	calls   []mcpserver.BrowserReadPageRequest
-	handler func(req mcpserver.BrowserReadPageRequest) (mcpserver.BrowserReadPageResult, error)
+	mu          sync.Mutex
+	calls       []mcpserver.BrowserReadPageRequest
+	evalCalls   []mcpserver.BrowserEvalRequest
+	handler     func(req mcpserver.BrowserReadPageRequest) (mcpserver.BrowserReadPageResult, error)
+	evalHandler func(req mcpserver.BrowserEvalRequest) (mcpserver.BrowserEvalResult, error)
+}
+
+func (f *fakeBrowserPageBackend) EvalJS(_ context.Context, req mcpserver.BrowserEvalRequest) (mcpserver.BrowserEvalResult, error) {
+	f.mu.Lock()
+	f.evalCalls = append(f.evalCalls, req)
+	h := f.evalHandler
+	f.mu.Unlock()
+	if h != nil {
+		return h(req)
+	}
+	return mcpserver.BrowserEvalResult{
+		Browser:         req.Candidates[0].AppName,
+		BundleID:        req.Candidates[0].BundleID,
+		WindowID:        req.WindowID,
+		BrowserWindowID: "93001297",
+		WindowIndex:     1,
+		TabID:           "93001301",
+		TabIndex:        1,
+		Active:          true,
+		Title:           "Local App",
+		URL:             "http://localhost:3000/dashboard",
+		ResultType:      "string",
+		Value:           "Local App",
+	}, nil
 }
 
 func (f *fakeBrowserPageBackend) ReadPage(_ context.Context, req mcpserver.BrowserReadPageRequest) (mcpserver.BrowserReadPageResult, error) {
@@ -194,4 +220,132 @@ func TestBrowserReadPageDeniedWhenAllowAppExcludesAllBrowsers(t *testing.T) {
 	if len(fb.calls) != 0 {
 		t.Fatalf("backend must not be called when --allow-app permits zero browsers, got %d calls", len(fb.calls))
 	}
+}
+
+func TestBrowserEvalGuardsWindowIDMappingAndBatchEnforcement(t *testing.T) {
+	fb := &fakeBrowserPageBackend{}
+	cua := &fakeCUABackend{
+		windows: []map[string]any{
+			{
+				"window_id": 122408, "pid": 500, "app": "Google Chrome", "bundle_name": "Google Chrome",
+				"bundle_id": "com.google.Chrome", "title": "Local App - Google Chrome",
+				"frontmost": true, "is_on_screen": true, "layer": 0, "display_scale": 2.0,
+				"bounds": map[string]any{"x": 100, "y": 50, "width": 1280, "height": 800},
+			},
+			{
+				"window_id": 999001, "pid": 600, "app": "Calculator", "bundle_name": "Calculator",
+				"bundle_id": "com.apple.calculator", "title": "Calculator",
+				"frontmost": false, "is_on_screen": true, "layer": 0, "display_scale": 2.0,
+				"bounds": map[string]any{"x": 0, "y": 0, "width": 300, "height": 400},
+			},
+		},
+	}
+
+	host := startTestServer(t, mcpserver.Config{
+		ComputerUseOnly:    true,
+		LockWorkspaces:     true,
+		BackgroundOnly:     true,
+		AllowedApps:        []string{"Google Chrome", "Calculator"},
+		CUABackend:         cua,
+		BrowserPageBackend: fb,
+	}, nil)
+	host.call("initialize", map[string]any{"protocolVersion": "2025-11-25"})
+
+	// Prime s.winCache via ui_list_windows (matches real agent workflow).
+	if out, isErr := host.callTool("ui_list_windows", map[string]any{}); isErr || !strings.Contains(out, "122408") {
+		t.Fatalf("ui_list_windows failed: isErr=%v out=%s", isErr, out)
+	}
+
+	// 1. Blind active-tab eval without target/guard/allow_active_tab must be refused.
+	if out, isErr := host.callTool("browser_eval", map[string]any{
+		"script": "document.title",
+	}); !isErr || !strings.Contains(out, "unverified active tab") {
+		t.Fatalf("expected blind active-tab refusal, got isErr=%v out=%s", isErr, out)
+	}
+	if out, isErr := host.callTool("browser_eval", map[string]any{
+		"window_id": 122408,
+		"script":    "document.title",
+	}); !isErr || !strings.Contains(out, "unverified active tab") {
+		t.Fatalf("expected active-tab refusal even with window_id alone, got isErr=%v out=%s", isErr, out)
+	}
+
+	// 2. Non-browser cached window_id rejected before reaching browser backend.
+	if out, isErr := host.callTool("browser_eval", map[string]any{
+		"window_id":             999001,
+		"expected_url_contains": "localhost",
+		"script":                "document.title",
+	}); !isErr || !strings.Contains(out, "not a supported macOS browser") {
+		t.Fatalf("expected non-browser window_id rejection, got isErr=%v out=%s", isErr, out)
+	}
+
+	// 3. Passing AX window_id + expected_url_contains narrows candidates to Chrome and forwards WindowHints.
+	out, isErr := host.callTool("browser_eval", map[string]any{
+		"window_id":             122408,
+		"expected_url_contains": "localhost:3000",
+		"script":                "return document.title;",
+	})
+	if isErr {
+		t.Fatalf("browser_eval with window_id + expected_url_contains failed: %s", out)
+	}
+	var evalRes mcpserver.BrowserEvalResult
+	if err := json.Unmarshal([]byte(out), &evalRes); err != nil {
+		t.Fatalf("unmarshal browser_eval result: %v (%s)", err, out)
+	}
+	if evalRes.WindowID != 122408 || evalRes.BrowserWindowID != "93001297" || evalRes.TabID != "93001301" || evalRes.Warning != "" {
+		t.Fatalf("unexpected browser_eval result: %+v", evalRes)
+	}
+	fb.mu.Lock()
+	if len(fb.evalCalls) != 1 || !fb.evalCalls[0].Explicit || fb.evalCalls[0].Candidates[0].BundleID != "com.google.Chrome" || len(fb.evalCalls[0].WindowHints) != 1 {
+		t.Fatalf("expected Chrome candidate + 1 window hint, got %+v", fb.evalCalls)
+	}
+	fb.mu.Unlock()
+
+	// 4. Explicit allow_active_tab=true succeeds AND emits a warning echoing actual URL/title.
+	warnOut, isErr := host.callTool("browser_eval", map[string]any{
+		"allow_active_tab": true,
+		"script":           "location.href",
+	})
+	if isErr {
+		t.Fatalf("browser_eval allow_active_tab failed: %s", warnOut)
+	}
+	var warnRes mcpserver.BrowserEvalResult
+	if err := json.Unmarshal([]byte(warnOut), &warnRes); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warnRes.Warning, "localhost:3000/dashboard") || !strings.Contains(warnRes.Warning, "expected_url_contains") {
+		t.Fatalf("expected active-tab warning echoing URL, got: %+v", warnRes)
+	}
+
+	// 5. browser_eval is mutating: rejected in read_batch, allowed in run_batch.
+	if out, isErr := host.callTool("read_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "browser_eval", "arguments": map[string]any{"tab_id": "93001301", "script": "document.title"}},
+		},
+	}); !isErr {
+		t.Fatalf("read_batch must reject mutating browser_eval, got ok: %s", out)
+	}
+	rbOut, isErr := host.callTool("run_batch", map[string]any{
+		"steps": []map[string]any{
+			{"tool": "browser_eval", "arguments": map[string]any{"tab_id": "93001301", "script": "document.title"}},
+		},
+	})
+	if isErr || !strings.Contains(rbOut, `"completed_steps": 1`) {
+		t.Fatalf("run_batch browser_eval failed: isErr=%v out=%s", isErr, rbOut)
+	}
+
+	// 6. browser_read_page forwards window_id, browser_window_id, tab_id, expected_url_contains.
+	readOut, isErr := host.callTool("browser_read_page", map[string]any{
+		"window_id":             122408,
+		"browser_window_id":     "93001297",
+		"tab_id":                "93001301",
+		"expected_url_contains": "example.com",
+	})
+	if isErr {
+		t.Fatalf("browser_read_page with stable IDs failed: %s", readOut)
+	}
+	fb.mu.Lock()
+	if len(fb.calls) != 1 || fb.calls[0].WindowID != 122408 || fb.calls[0].BrowserWindowID != "93001297" || fb.calls[0].TabID != "93001301" || fb.calls[0].ExpectedURLContains != "example.com" {
+		t.Fatalf("unexpected forwarded BrowserReadPageRequest: %+v", fb.calls)
+	}
+	fb.mu.Unlock()
 }

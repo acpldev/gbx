@@ -284,6 +284,7 @@ func TestCUASchemaMatchesStrictDecodersAndHelperActions(t *testing.T) {
 		{"ui_screenshot", func() any { return new(uiScreenshotArgs) }},
 		{"ui_act", func() any { return new(uiActArgs) }},
 		{"browser_read_page", func() any { return new(browserReadPageArgs) }},
+		{"browser_eval", func() any { return new(browserEvalArgs) }},
 	}
 	for _, tc := range checks {
 		td, ok := byName[tc.name]
@@ -527,6 +528,9 @@ func TestUIInspectBrowserOptionsForwardingAndValidation(t *testing.T) {
 		`{"window_id":101,"max_text_length":-5}`,
 		`{"window_id":101,"subrole_root":"iOSContentGroup","web_only":true}`,
 		`{"window_id":101,"subrole_root":"iOSContentGroup","role_root":"AXWebArea"}`,
+		`{"window_id":101,"root_ref":"s1:e4","web_only":true}`,
+		`{"window_id":101,"root_ref":"s1:e4","role_root":"dialog"}`,
+		`{"window_id":101,"root_ref":"s1:e4","subrole_root":"iOSContentGroup"}`,
 	}
 	for _, raw := range badPayloads {
 		if _, err := srv.toolUIInspect(context.Background(), json.RawMessage(raw)); err == nil {
@@ -534,13 +538,42 @@ func TestUIInspectBrowserOptionsForwardingAndValidation(t *testing.T) {
 		}
 	}
 
-	// Valid browser-focused ui_inspect forwards web_only, role_root, max_text_length, and expanded max_nodes.
-	if _, err := srv.toolUIInspect(context.Background(), json.RawMessage(`{"window_id":101,"web_only":true,"role_root":"AXWebArea","max_text_length":1200,"max_nodes":800,"max_depth":20}`)); err != nil {
-		t.Fatalf("toolUIInspect with browser options failed: %v", err)
+	// Valid browser-focused ui_inspect forwards web_only, role_root, roles, max_text_length, and expanded max_nodes.
+	if _, err := srv.toolUIInspect(context.Background(), json.RawMessage(`{"window_id":101,"web_only":true,"role_root":"dialog","roles":["textarea","button"],"max_text_length":1200,"max_nodes":800,"max_depth":20}`)); err != nil {
+		t.Fatalf("toolUIInspect with browser/dialog options failed: %v", err)
 	}
 	last := rec.params[len(rec.params)-1]
-	if last["web_only"] != true || last["role_root"] != "AXWebArea" || last["max_text_length"] != 1200 || last["max_nodes"] != 800 || last["max_depth"] != 20 {
+	if last["web_only"] != true || last["role_root"] != "dialog" || last["max_text_length"] != 1200 || last["max_nodes"] != 800 || last["max_depth"] != 20 {
 		t.Fatalf("unexpected forwarded inspect params: %#v", last)
+	}
+	rolesVal, ok := last["roles"].([]string)
+	if !ok || len(rolesVal) != 2 || rolesVal[0] != "textarea" || rolesVal[1] != "button" {
+		t.Fatalf("unexpected forwarded roles: %#v", last["roles"])
+	}
+
+	// root_ref without explicit window_id forwards root_ref directly without picking frontmost window_id.
+	prevLen := len(rec.ops)
+	if _, err := srv.toolUIInspect(context.Background(), json.RawMessage(`{"root_ref":"s1:e42","roles":["input"]}`)); err != nil {
+		t.Fatalf("toolUIInspect with root_ref failed: %v", err)
+	}
+	if len(rec.ops) != prevLen+1 || rec.ops[len(rec.ops)-1] != "inspect" {
+		t.Fatalf("expected direct inspect op for root_ref without list_windows, got ops=%v", rec.ops[prevLen:])
+	}
+	rootLast := rec.params[len(rec.params)-1]
+	if rootLast["root_ref"] != "s1:e42" || rootLast["window_id"] != nil {
+		t.Fatalf("unexpected root_ref inspect params: %#v", rootLast)
+	}
+
+	// ui_screenshot rejects web_only + full_screen and forwards web_only cleanly.
+	if _, err := srv.toolUIScreenshot(context.Background(), json.RawMessage(`{"full_screen":true,"web_only":true}`)); err == nil || !strings.Contains(err.Error(), "web_only") {
+		t.Fatalf("expected web_only+full_screen rejection, got %v", err)
+	}
+	if _, err := srv.toolUIScreenshot(context.Background(), json.RawMessage(`{"window_id":101,"web_only":true}`)); err != nil {
+		t.Fatalf("toolUIScreenshot with web_only failed: %v", err)
+	}
+	shotLast := rec.params[len(rec.params)-1]
+	if shotLast["web_only"] != true || shotLast["window_id"] != 101 {
+		t.Fatalf("unexpected forwarded screenshot params: %#v", shotLast)
 	}
 }
 

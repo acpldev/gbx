@@ -34,20 +34,22 @@ Supported ops:
       params: {app?, include_offscreen?: false, include_small?: false}
       result: {accessibility, screen_recording, windows: [WindowInfo...]}
   - "inspect":
-      params: {scope?: "window"|"dock"|"menubar", window_id?, pid?, app?, query?,
-               interactive_only?: false, include_menus?: false, max_depth?: 14, max_nodes?: 200,
-               max_text_length?: 180, max_visited?, subrole_root?, role_root?, web_only?: false,
-               record_snapshot?: true, preserve_latest_refs?: false}
+      params: {scope?: "window"|"dock"|"menubar", window_id?, pid?, app?, query?, roles?: [string],
+               interactive_only?: false, include_menus?: false, max_depth?: 14,
+               max_nodes?: 200 (500 for web/dialog), max_text_length?: 180, max_visited?,
+               root_ref?, subrole_root?, role_root?: "AXWebArea"|"Document"|"dialog"|...,
+               web_only?: false, record_snapshot?: true, preserve_latest_refs?: false}
       result: {snapshot, scope?, window?, node_count, truncated, nodes: [UINode...],
-               subrole_root_found?, role_root?, role_root_found?, root_bounds?,
+               root_ref?, subrole_root_found?, role_root?, role_root_found?, root_bounds?,
                web_url?, web_title?, hint?, menus?}
   - "screenshot":
-      params: {window_id?, pid?, app?, full_screen?: false, annotate?: false,
+      params: {window_id?, pid?, app?, full_screen?: false, web_only?: false, annotate?: false,
                interactive_only?: true, query?, max_nodes?, region?: {x,y,width,height},
                max_dim?: 1280, format?: "png"|"jpeg", quality?: 0.85}
-      result: {full_screen, capture_engine, bounds, image_width, image_height, scale_x, scale_y,
-               mime_type, bytes, image_base64, window?, redacted_blocked_windows?,
-               annotated?, annotate_error?, snapshot?, annotated_count?, elements?}
+      result: {full_screen, web_only?, web_url?, web_title?, capture_engine, bounds,
+               image_width, image_height, scale_x, scale_y, mime_type, bytes, image_base64,
+               window?, redacted_blocked_windows?, annotated?, annotate_error?, snapshot?,
+               annotated_count?, elements?}
   - "act":
       params: {action, ref?, window_id?, pid?, app?, coord_space?, x?, y?, width?, height?,
                from_x?, from_y?, to_x?, to_y?, dx?, dy?, text?, method?, clear?, press_enter?,
@@ -420,6 +422,24 @@ func (c *cuaWindowCache) EvictApp(gen uint64, app string) {
 			delete(c.byID, id)
 		}
 	}
+}
+
+func (c *cuaWindowCache) SnapshotByBundleIDs(gen uint64, bundleIDs map[string]bool) []cuaWindowInfo {
+	if len(bundleIDs) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byID == nil || c.generation != gen {
+		return nil
+	}
+	var out []cuaWindowInfo
+	for _, w := range c.byID {
+		if bundleIDs[strings.ToLower(strings.TrimSpace(w.BundleID))] {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // acquireCompileLock coordinates cross-process compilation of a cached helper binary

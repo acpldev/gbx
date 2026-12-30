@@ -19,9 +19,9 @@ Automate macOS desktop apps **without interrupting the user**: prefer background
 1. **Discover target window:** Call `ui_list_windows(app="<AppName>")` to get `window_id` and check `accessibility` / `screen_recording` permissions.
 2. **Inspect semantics (or webpage content):**
    - Native apps: `ui_inspect(window_id=<id>)` (or `scope="menubar"` / `scope="dock"`).
-   - Browser / Electron windows: pass `web_only=true` (or `role_root="AXWebArea"`) with `max_text_length=1000` / `max_nodes=500..1000` to skip browser chrome and read `web_url`/`web_title` plus clickable `sN:eM` refs. For full webpage text/markdown/HTML or tab lists without Accessibility limits, call `browser_read_page`.
-3. **Act in the background:** Call `ui_act` with `ref="s1:e12"` (prefer generation-qualified refs over bare `e12`), `window_id=<id>`, and `action` (`press`, `set_value`, `type`, `hotkey`, `menu`, `scroll`, `move_window`, `resize_window`, `minimize_window`, `unminimize_window`, `close_window`, `open_app`, `quit_app`, `wait`).
-4. **Verify visually when needed:** Call `ui_screenshot(window_id=<id>, annotate=true)` (silent `ScreenCaptureKit` capture with Set-of-Marks `sN:eM` badges and exact `scale_x`/`scale_y` for `coord_space="image"`).
+   - Browser / Electron windows: pass `web_only=true` (defaults to `max_nodes=500`, skips browser chrome, reads `web_url`/`web_title`), `role_root="dialog"` to jump straight into an open modal/React portal without truncation, `roles=["textarea","textfield","button"]` for unlabeled form controls, or `root_ref="s1:e42"` for a specific subtree. For full webpage text/markdown/HTML, AX `window_id` ↔ `tab_id` mapping, or guarded in-page JS execution, call `browser_read_page` / `browser_eval`.
+3. **Act in the background:** Call `ui_act` with `ref="s1:e12"` (prefer generation-qualified refs over bare `e12`; superseded, detached, hidden, or mutated refs fail explicitly with `stale ui ref` errors), `window_id=<id>`, and `action` (`press`, `set_value`, `type`, `hotkey`, `menu`, `scroll`, `move_window`, `resize_window`, `minimize_window`, `unminimize_window`, `close_window`, `open_app`, `quit_app`, `wait`).
+4. **Verify visually when needed:** Call `ui_screenshot(window_id=<id>, annotate=true)` (or `web_only=true` on browsers to capture strictly the webpage viewport without tab/address/bookmarks bars).
 5. **Prefer native CLIs for non-GUI system tasks:**
    ```bash
    open -g -a "Preview" /path/to/file.pdf
@@ -37,9 +37,10 @@ Automate macOS desktop apps **without interrupting the user**: prefer background
 | Tool | When | Key params / Notes |
 | :--- | :--- | :--- |
 | `ui_list_windows` | Always first for desktop apps | `app`, `include_offscreen`, `include_small`. Returns `window_id`, `pid`, `bundle_id`, `bounds`, `background_only`, `allowed_apps`. |
-| `ui_inspect` | Read window/menubar/Dock AX tree | `window_id`, `scope` (`window`\|`menubar`\|`dock`), `web_only=true`, `role_root`, `subrole_root`, `query`, `interactive_only`, `max_depth` (1–30), `max_nodes` (1–1000), `max_text_length` (40–4000). |
-| `browser_read_page` | Read full macOS browser page or list tabs | `browser`, `list_tabs`, `url_contains`, `title_contains`, `selector`, `format` (`text`\|`markdown`\|`html`), `max_chars`, `offset`, `include_links`. |
-| `ui_screenshot` | Visual verification or custom-drawn UI | `window_id`, `annotate=true`, `region`, `max_dim`, `format` (`png`\|`jpeg`), `background_only`. |
+| `ui_inspect` | Read window/menubar/Dock AX tree | `window_id`, `scope` (`window`\|`menubar`\|`dock`), `web_only=true` (default `max_nodes=500`), `role_root` (`AXWebArea`\|`dialog`), `root_ref`, `roles` (`["textarea","textfield","button"]`), `subrole_root`, `query`, `interactive_only`, `max_depth` (1–30), `max_nodes` (1–1000), `max_text_length` (40–4000). |
+| `browser_read_page` | Read full macOS browser page or list windows/tabs | `browser`, `list_tabs`, `window_id` (AX/CGWindowID), `browser_window_id`, `tab_id`, `url_contains`, `title_contains`, `expected_url_contains`, `selector`, `format` (`text`\|`markdown`\|`html`), `max_chars`, `offset`, `include_links`. |
+| `browser_eval` | Run guarded synchronous JS in a pinned macOS browser tab | `script`, `tab_id`, `window_id`, `browser_window_id`, `url_contains`, `expected_url_contains`, `allow_active_tab`, `max_chars`. |
+| `ui_screenshot` | Visual verification or custom-drawn UI | `window_id`, `web_only=true` (viewport-only crop), `annotate=true`, `region`, `max_dim`, `format` (`png`\|`jpeg`), `background_only`. |
 | `ui_act` | Perform UI actions (background-first) | `action`, `ref` (`s1:e5`), `window_id`, `text`, `keys`, `menu_path`, `background`, `background_only`, `activate`, `restore_focus`, `wait_for_query`, `inspect_after`, `screenshot_after`. |
 | `read_batch` / `run_batch` | Group multiple reads or actions | Up to 25 steps per call; `read_batch` accepts only read-only tools. |
 

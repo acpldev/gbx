@@ -250,6 +250,7 @@ namespace GbxWindowsCua
     internal sealed class RefEntry
     {
         public int SnapshotId;
+        public string Scope;
         public string Ref;
         public string QualifiedRef;
         public string Role;
@@ -261,6 +262,7 @@ namespace GbxWindowsCua
         public string BundleName;
         public string BundleId;
         public double[] Box;
+        public double[] LiveBox;
         public bool Secure;
         public bool Editable;
     }
@@ -316,6 +318,8 @@ namespace GbxWindowsCua
         private static int _snapshotSeq = 0;
         private static readonly Dictionary<int, Dictionary<string, RefEntry>> _snapshots = new Dictionary<int, Dictionary<string, RefEntry>>();
         private static Dictionary<string, RefEntry> _latestRefs = new Dictionary<string, RefEntry>();
+        private static readonly Dictionary<long, int> _latestSnapshotByWindow = new Dictionary<long, int>();
+        private static readonly Dictionary<string, int> _latestSnapshotByScope = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private static ShotMeta _lastShot = null;
 
         private static JavaScriptSerializer CreateSerializer()
@@ -472,9 +476,30 @@ namespace GbxWindowsCua
             if (Truncate("  hello world  ", 5) != "hello...") throw new Exception("selftest failed: truncate");
             checks.Add("truncate");
 
-            if (NormalizeRoleRoot("web", false) != "Document" || NormalizeRoleRoot("AXWebArea", false) != "Document" || NormalizeRoleRoot("", true) != "Document" || NormalizeRoleRoot("Pane", false) != "Pane" || NormalizeRoleRoot("", false) != "")
+            if (NormalizeRoleRoot("web", false) != "Document" || NormalizeRoleRoot("AXWebArea", false) != "Document" || NormalizeRoleRoot("", true) != "Document" || NormalizeRoleRoot("dialog", false) != "dialog" || NormalizeRoleRoot("modal", true) != "dialog" || NormalizeRoleRoot("portal", false) != "dialog" || NormalizeRoleRoot("Pane", false) != "Pane" || NormalizeRoleRoot("", false) != "")
                 throw new Exception("selftest failed: normalize_role_root");
             checks.Add("normalize_role_root");
+
+            int parsedSid;
+            string parsedBare;
+            if (!ParseQualifiedRefKey("s7:e3", out parsedSid, out parsedBare) || parsedSid != 7 || parsedBare != "e3" || ParseQualifiedRefKey("e3", out parsedSid, out parsedBare))
+                throw new Exception("selftest failed: parse_qualified_ref");
+            checks.Add("parse_qualified_ref");
+
+            if (EvaluateRefFreshness("s2:e1", 2, 2, 100, 100, true, "Button", "OK", false, true, true, "Button", "OK", false, true) != null)
+                throw new Exception("selftest failed: ref_freshness_valid");
+            if (EvaluateRefFreshness("s1:e1", 1, 2, 100, 100, true, "Button", "OK", false, true, true, "Button", "OK", false, true) == null)
+                throw new Exception("selftest failed: ref_freshness_superseded");
+            if (EvaluateRefFreshness("s2:e1", 2, 2, 100, 100, true, "Button", "Cancel", false, true, true, "Button", "Delete", false, true) == null)
+                throw new Exception("selftest failed: ref_freshness_label_drift");
+            if (EvaluateRefFreshness("s2:e1", 2, 2, 100, 100, true, "Button", "OK", false, true, false, "", "", false, false) == null)
+                throw new Exception("selftest failed: ref_freshness_unavailable");
+            checks.Add("ref_freshness");
+
+            List<string> taRoles = new List<string> { "textarea" };
+            if (!MatchesRoleFilter(taRoles, "EditText", "", true) || MatchesRoleFilter(taRoles, "Button", "", false))
+                throw new Exception("selftest failed: role_filter");
+            checks.Add("role_filter");
 
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["ok"] = true;
@@ -983,9 +1008,217 @@ namespace GbxWindowsCua
                 {
                     return "Document";
                 }
+                if (lower == "dialog" || lower == "modal" || lower == "alertdialog" || lower == "portal")
+                {
+                    return "dialog";
+                }
                 return trimmed;
             }
             return webOnly ? "Document" : "";
+        }
+
+        private static string RoleSearchAliases(string role, string localizedType, bool editable)
+        {
+            List<string> parts = new List<string>();
+            string rl = (role ?? "").ToLowerInvariant();
+            string lt = (localizedType ?? "").ToLowerInvariant();
+            if (rl == "edittext" || (rl == "document" && editable))
+            {
+                parts.Add("textarea textfield input textbox edit");
+            }
+            else if (rl == "combobox")
+            {
+                parts.Add("select dropdown combobox input");
+            }
+            else if (rl == "checkbox")
+            {
+                parts.Add("checkbox input toggle");
+            }
+            else if (rl == "radiobutton")
+            {
+                parts.Add("radio input");
+            }
+            else if (rl == "button" || rl == "splitbutton")
+            {
+                parts.Add("button btn");
+            }
+            else if (rl == "hyperlink")
+            {
+                parts.Add("link anchor");
+            }
+            else if (rl == "slider")
+            {
+                parts.Add("slider range input");
+            }
+            if (lt.IndexOf("dialog") >= 0 || lt.IndexOf("modal") >= 0)
+            {
+                parts.Add("dialog modal alertdialog portal");
+            }
+            if (editable)
+            {
+                parts.Add("editable input");
+            }
+            return string.Join(" ", parts.ToArray());
+        }
+
+        private static bool MatchesRoleFilter(List<string> roles, string role, string localizedType, bool editable)
+        {
+            if (roles == null || roles.Count == 0) return true;
+            string rl = (role ?? "").ToLowerInvariant();
+            string lt = (localizedType ?? "").ToLowerInvariant();
+            for (int i = 0; i < roles.Count; i++)
+            {
+                string want = (roles[i] ?? "").Trim().ToLowerInvariant();
+                if (want.Length == 0) continue;
+                if (rl == want || lt == want) return true;
+                switch (want)
+                {
+                    case "textarea":
+                        if (rl == "edittext" || (rl == "document" && editable)) return true;
+                        break;
+                    case "textfield":
+                    case "textbox":
+                        if (rl == "edittext" || rl == "combobox") return true;
+                        break;
+                    case "input":
+                    case "field":
+                    case "form":
+                        if (editable || rl == "edittext" || rl == "combobox" || rl == "checkbox" || rl == "radiobutton" || rl == "slider") return true;
+                        break;
+                    case "button":
+                    case "btn":
+                        if (rl == "button" || rl == "splitbutton") return true;
+                        break;
+                    case "select":
+                    case "dropdown":
+                    case "combobox":
+                        if (rl == "combobox") return true;
+                        break;
+                    case "checkbox":
+                    case "switch":
+                        if (rl == "checkbox") return true;
+                        break;
+                    case "radio":
+                        if (rl == "radiobutton") return true;
+                        break;
+                    case "link":
+                        if (rl == "hyperlink") return true;
+                        break;
+                    case "dialog":
+                    case "modal":
+                    case "alertdialog":
+                    case "portal":
+                    case "sheet":
+                        if (rl == "window" || lt.IndexOf("dialog") >= 0 || lt.IndexOf("modal") >= 0) return true;
+                        break;
+                    case "text":
+                        if (rl == "text") return true;
+                        break;
+                    case "image":
+                    case "img":
+                        if (rl == "image") return true;
+                        break;
+                    case "tab":
+                        if (rl == "tabitem") return true;
+                        break;
+                    case "menuitem":
+                        if (rl == "menuitem") return true;
+                        break;
+                    case "slider":
+                        if (rl == "slider") return true;
+                        break;
+                    default:
+                        if (rl.IndexOf(want) >= 0 || lt.IndexOf(want) >= 0) return true;
+                        break;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsDialogElement(AutomationElement el, AutomationElement.AutomationElementInformation cur)
+        {
+            string lt = (cur.LocalizedControlType ?? "").Trim().ToLowerInvariant();
+            if (lt.IndexOf("dialog") >= 0 || lt.IndexOf("modal") >= 0)
+            {
+                return true;
+            }
+            if (cur.ControlType == ControlType.Window)
+            {
+                return true;
+            }
+            try
+            {
+                object wpObj;
+                if (el.TryGetCurrentPattern(WindowPattern.Pattern, out wpObj) && ((WindowPattern)wpObj).Current.IsModal)
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static AutomationElement FindDialogDescendant(AutomationElement root, int maxDepth, int maxVisited)
+        {
+            if (root == null) return null;
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            Stack<KeyValuePair<AutomationElement, int>> stack = new Stack<KeyValuePair<AutomationElement, int>>();
+            stack.Push(new KeyValuePair<AutomationElement, int>(root, 0));
+            int visited = 0;
+            AutomationElement fallbackEl = null;
+
+            while (stack.Count > 0 && visited < maxVisited)
+            {
+                KeyValuePair<AutomationElement, int> pair = stack.Pop();
+                AutomationElement el = pair.Key;
+                int depth = pair.Value;
+                visited++;
+                if (el == null) continue;
+
+                System.Windows.Rect rect = System.Windows.Rect.Empty;
+                bool isDlg = false;
+                try
+                {
+                    AutomationElement.AutomationElementInformation cur = el.Current;
+                    rect = cur.BoundingRectangle;
+                    if (depth > 0 && !cur.IsOffscreen)
+                    {
+                        isDlg = IsDialogElement(el, cur);
+                    }
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (isDlg)
+                {
+                    if (!rect.IsEmpty && !double.IsNaN(rect.X) && !double.IsInfinity(rect.X) && rect.Width > 40 && rect.Height > 40)
+                    {
+                        return el;
+                    }
+                    if (fallbackEl == null) fallbackEl = el;
+                    continue;
+                }
+
+                if (depth < maxDepth)
+                {
+                    try
+                    {
+                        // Pushing in document order visits the LAST child first (React portals at end of <body>).
+                        AutomationElement ch = walker.GetFirstChild(el);
+                        int childLimit = 0;
+                        while (ch != null && childLimit < 200)
+                        {
+                            stack.Push(new KeyValuePair<AutomationElement, int>(ch, depth + 1));
+                            childLimit++;
+                            ch = walker.GetNextSibling(ch);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return fallbackEl;
         }
 
         private static AutomationElement FindDescendantByRole(AutomationElement root, string targetRole, int maxDepth, int maxVisited)
@@ -1072,7 +1305,7 @@ namespace GbxWindowsCua
             bool recordSnapshot,
             out List<RefEntry> outRefs)
         {
-            return InspectElementTree(root, scope, win, query, interactiveOnly, maxDepth, maxNodes, 160, 3500, recordSnapshot, out outRefs);
+            return InspectElementTree(root, scope, win, query, null, interactiveOnly, maxDepth, maxNodes, 160, 3500, recordSnapshot, out outRefs);
         }
 
         private static Dictionary<string, object> InspectElementTree(
@@ -1080,6 +1313,7 @@ namespace GbxWindowsCua
             string scope,
             WindowEntry win,
             string query,
+            List<string> roleFilters,
             bool interactiveOnly,
             int maxDepth,
             int maxNodes,
@@ -1113,6 +1347,7 @@ namespace GbxWindowsCua
                 }
 
                 string role = "Control";
+                string localizedType = "";
                 string title = "";
                 string desc = "";
                 string autoId = "";
@@ -1128,6 +1363,7 @@ namespace GbxWindowsCua
                 {
                     AutomationElement.AutomationElementInformation cur = el.Current;
                     role = ControlTypeToRole(cur.ControlType);
+                    localizedType = Truncate(cur.LocalizedControlType, 80);
                     title = Truncate(cur.Name, maxTextLength);
                     autoId = Truncate(cur.AutomationId, 120);
                     desc = Truncate(cur.HelpText, maxTextLength);
@@ -1181,10 +1417,17 @@ namespace GbxWindowsCua
 
                 bool isInter = IsInteractiveRole(role) || editable;
                 bool hasInfo = title.Length > 0 || desc.Length > 0 || val.Length > 0;
-                bool keep = depth > 0 && box != null && !offscreen && (interactiveOnly ? isInter : (isInter || hasInfo));
+                bool hasRoleFilter = roleFilters != null && roleFilters.Count > 0;
+                bool explicitRoleMatch = hasRoleFilter && MatchesRoleFilter(roleFilters, role, localizedType, editable);
+                bool keep = depth > 0 && box != null && !offscreen && (explicitRoleMatch || (interactiveOnly ? isInter : (isInter || hasInfo)));
+                if (hasRoleFilter && !explicitRoleMatch)
+                {
+                    keep = false;
+                }
                 if (keep && qLower.Length > 0)
                 {
-                    string hay = (role + " " + title + " " + desc + " " + val + " " + autoId).ToLowerInvariant();
+                    string aliases = RoleSearchAliases(role, localizedType, editable);
+                    string hay = (role + " " + localizedType + " " + title + " " + desc + " " + val + " " + autoId + " " + aliases).ToLowerInvariant();
                     if (hay.IndexOf(qLower) < 0)
                     {
                         keep = false;
@@ -1224,10 +1467,11 @@ namespace GbxWindowsCua
 
                         RefEntry re = new RefEntry();
                         re.SnapshotId = nextSnap;
+                        re.Scope = scope;
                         re.Ref = bareRef;
                         re.QualifiedRef = qualRef;
                         re.Role = role;
-                        re.Label = title.Length > 0 ? title : (desc.Length > 0 ? desc : role);
+                        re.Label = title.Length > 0 ? title : (desc.Length > 0 ? desc : "");
                         re.Element = el;
                         re.Hwnd = win != null ? win.Hwnd : IntPtr.Zero;
                         re.Pid = win != null ? win.Pid : 0;
@@ -1291,6 +1535,14 @@ namespace GbxWindowsCua
                     _snapshots.Remove(stale[i]);
                 }
                 _latestRefs = map;
+                if (scope == "window" && win != null && win.WindowId != 0)
+                {
+                    _latestSnapshotByWindow[win.WindowId] = snapId;
+                }
+                else if (scope == "dock" || scope == "menubar")
+                {
+                    _latestSnapshotByScope[scope] = snapId;
+                }
             }
 
             Dictionary<string, object> res = new Dictionary<string, object>();
@@ -1315,11 +1567,15 @@ namespace GbxWindowsCua
             string scope = GetString(p, "scope", "window").Trim().ToLowerInvariant();
             if (scope.Length == 0) scope = "window";
             string query = GetString(p, "query", "");
+            List<string> roleFilters = GetStringList(p, "roles");
             bool interactiveOnly = GetBool(p, "interactive_only", false);
             int maxDepth = ClampInt(GetInt(p, "max_depth", 14), 1, 30);
-            int maxNodes = ClampInt(GetInt(p, "max_nodes", 200), 1, 1000);
+            bool webOnly = GetBool(p, "web_only", false);
+            string rootRef = GetString(p, "root_ref", "").Trim();
+            string targetRoleRoot = rootRef.Length == 0 ? NormalizeRoleRoot(GetString(p, "role_root", ""), webOnly) : "";
+            int defaultMaxNodes = (targetRoleRoot == "Document" || targetRoleRoot == "dialog" || webOnly) ? 500 : 200;
+            int maxNodes = ClampInt(GetInt(p, "max_nodes", defaultMaxNodes), 1, 1000);
             int maxTextLength = ClampInt(GetInt(p, "max_text_length", 160), 40, 4000);
-            string targetRoleRoot = NormalizeRoleRoot(GetString(p, "role_root", ""), GetBool(p, "web_only", false));
             List<string> allowed = ParseAllowedAppsPolicy(p, true);
 
             AutomationElement root = null;
@@ -1354,6 +1610,45 @@ namespace GbxWindowsCua
                 win.BundleId = "explorer.exe";
                 win.Title = scope == "dock" ? "Taskbar" : "System Tray";
             }
+            else if (rootRef.Length > 0)
+            {
+                long expectedWid = GetLong(p, "window_id", 0);
+                string refWarn;
+                RefEntry refEntry = LookupRef(rootRef, expectedWid, out refWarn, true);
+                if (refEntry == null || refEntry.Element == null)
+                {
+                    throw new Exception("unknown or expired root_ref '" + rootRef + "'; call ui_inspect again");
+                }
+                if (!IsAppPermitted(refEntry.App, refEntry.BundleName, refEntry.BundleId, allowed))
+                {
+                    throw new Exception("ui ref '" + rootRef + "' belongs to a blocked or non-permitted application");
+                }
+                if (refEntry.Hwnd != IntPtr.Zero)
+                {
+                    Dictionary<string, object> wp = new Dictionary<string, object>();
+                    wp["window_id"] = refEntry.Hwnd.ToInt64();
+                    win = ResolveTargetWindow(wp, allowed, false);
+                }
+                if (win == null)
+                {
+                    win = ResolveTargetWindow(p, allowed, false);
+                }
+                int subVisited = maxNodes > 500 ? 15000 : 8000;
+                List<RefEntry> subRefs;
+                Dictionary<string, object> subRes = InspectElementTree(refEntry.Element, scope, win, query, roleFilters, interactiveOnly, maxDepth, maxNodes, maxTextLength, subVisited, true, out subRefs);
+                subRes["root_ref"] = rootRef;
+                double[] rbArr = refEntry.LiveBox ?? refEntry.Box;
+                if (rbArr != null && rbArr.Length >= 4)
+                {
+                    Dictionary<string, object> rb = new Dictionary<string, object>();
+                    rb["x"] = rbArr[0];
+                    rb["y"] = rbArr[1];
+                    rb["width"] = rbArr[2];
+                    rb["height"] = rbArr[3];
+                    subRes["root_bounds"] = rb;
+                }
+                return subRes;
+            }
             else
             {
                 win = ResolveTargetWindow(p, allowed, true);
@@ -1370,7 +1665,25 @@ namespace GbxWindowsCua
 
             if (scope == "window" && targetRoleRoot.Length > 0)
             {
-                AutomationElement matched = FindDescendantByRole(root, targetRoleRoot, 24, 6000);
+                AutomationElement matched = null;
+                AutomationElement docEl = null;
+                if (targetRoleRoot == "dialog")
+                {
+                    docEl = FindDescendantByRole(root, "Document", 24, 6000);
+                    if (docEl != null)
+                    {
+                        matched = FindDialogDescendant(docEl, 28, 12000);
+                    }
+                    if (matched == null && !webOnly)
+                    {
+                        matched = FindDialogDescendant(root, 24, 10000);
+                    }
+                }
+                else
+                {
+                    matched = FindDescendantByRole(root, targetRoleRoot, 24, 6000);
+                    if (targetRoleRoot == "Document") docEl = matched;
+                }
                 if (matched == null)
                 {
                     Dictionary<string, object> emptyRes = new Dictionary<string, object>();
@@ -1389,13 +1702,15 @@ namespace GbxWindowsCua
                     emptyRes["nodes"] = new List<object>();
                     emptyRes["role_root"] = targetRoleRoot;
                     emptyRes["role_root_found"] = false;
-                    emptyRes["hint"] = "role_root '" + targetRoleRoot + "' not found in window; omit web_only/role_root to inspect the full window";
+                    emptyRes["hint"] = targetRoleRoot == "dialog"
+                        ? "no open dialog/modal/portal found in window; try web_only=true with roles=['textarea','textfield','button'] or higher max_nodes"
+                        : "role_root '" + targetRoleRoot + "' not found in window; omit web_only/role_root to inspect the full window";
                     return emptyRes;
                 }
 
-                int webVisited = maxNodes > 500 ? 15000 : 10000;
+                int webVisited = maxNodes > 500 ? 20000 : 16000;
                 List<RefEntry> webRefs;
-                Dictionary<string, object> webRes = InspectElementTree(matched, scope, win, query, interactiveOnly, maxDepth, maxNodes, maxTextLength, webVisited, true, out webRefs);
+                Dictionary<string, object> webRes = InspectElementTree(matched, scope, win, query, roleFilters, interactiveOnly, maxDepth, maxNodes, maxTextLength, webVisited, true, out webRefs);
                 webRes["role_root"] = targetRoleRoot;
                 webRes["role_root_found"] = true;
                 try
@@ -1410,12 +1725,12 @@ namespace GbxWindowsCua
                         rb["height"] = Math.Round(r.Height, 1);
                         webRes["root_bounds"] = rb;
                     }
-                    if (targetRoleRoot == "Document")
+                    if (docEl != null)
                     {
-                        string docTitle = Truncate(matched.Current.Name, maxTextLength);
+                        string docTitle = Truncate(docEl.Current.Name, maxTextLength);
                         if (docTitle.Length > 0) webRes["web_title"] = docTitle;
                         object vpObj;
-                        if (matched.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                        if (docEl.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
                         {
                             string v = (((ValuePattern)vpObj).Current.Value ?? "").Trim();
                             string vl = v.ToLowerInvariant();
@@ -1427,12 +1742,16 @@ namespace GbxWindowsCua
                     }
                 }
                 catch { }
+                if (GetBool(webRes, "truncated", false) && (targetRoleRoot == "Document" || webOnly))
+                {
+                    webRes["hint"] = "tree truncated at max_nodes=" + maxNodes + "; for open modals/portals pass role_root='dialog', for unlabeled form fields pass roles=['textarea','textfield','button'], pass root_ref='<ref>' for a subtree, or raise max_nodes up to 1000";
+                }
                 return webRes;
             }
 
             int maxVisited = maxNodes > 500 ? 10000 : 3500;
             List<RefEntry> refs;
-            return InspectElementTree(root, scope, win, query, interactiveOnly, maxDepth, maxNodes, maxTextLength, maxVisited, true, out refs);
+            return InspectElementTree(root, scope, win, query, roleFilters, interactiveOnly, maxDepth, maxNodes, maxTextLength, maxVisited, true, out refs);
         }
 
         private static bool IsBitmapMostlyBlank(Bitmap bmp)
@@ -1576,6 +1895,11 @@ namespace GbxWindowsCua
         private static Dictionary<string, object> HandleScreenshot(Dictionary<string, object> p)
         {
             bool fullScreen = GetBool(p, "full_screen", false);
+            bool webOnly = GetBool(p, "web_only", false);
+            if (fullScreen && webOnly)
+            {
+                throw new Exception("web_only screenshot cannot be combined with full_screen=true");
+            }
             bool annotate = GetBool(p, "annotate", false);
             bool interactiveOnly = GetBool(p, "interactive_only", true);
             string query = GetString(p, "query", "");
@@ -1631,6 +1955,42 @@ namespace GbxWindowsCua
                 int srcW = srcBmp.Width;
                 int srcH = srcBmp.Height;
                 int cropX = 0, cropY = 0, cropW = srcW, cropH = srcH;
+                AutomationElement webDocEl = null;
+                string shotWebUrl = "";
+                string shotWebTitle = "";
+                if (webOnly && win != null)
+                {
+                    AutomationElement winRoot = AutomationElement.FromHandle(win.Hwnd);
+                    webDocEl = winRoot != null ? FindDescendantByRole(winRoot, "Document", 24, 6000) : null;
+                    if (webDocEl == null)
+                    {
+                        throw new Exception("web_only screenshot failed: no visible Document found in window_id " + win.WindowId + "; omit web_only to capture the full window");
+                    }
+                    System.Windows.Rect wr = webDocEl.Current.BoundingRectangle;
+                    if (wr.IsEmpty || double.IsNaN(wr.X) || double.IsInfinity(wr.X) || wr.Width <= 4 || wr.Height <= 4)
+                    {
+                        throw new Exception("web_only screenshot failed: webpage viewport has empty bounds in window_id " + win.WindowId);
+                    }
+                    cropX = ClampInt((int)Math.Round(wr.X - originX), 0, Math.Max(0, srcW - 1));
+                    cropY = ClampInt((int)Math.Round(wr.Y - originY), 0, Math.Max(0, srcH - 1));
+                    cropW = ClampInt((int)Math.Round(wr.Width), 1, srcW - cropX);
+                    cropH = ClampInt((int)Math.Round(wr.Height), 1, srcH - cropY);
+                    try
+                    {
+                        shotWebTitle = Truncate(webDocEl.Current.Name, 300);
+                        object vpObj;
+                        if (webDocEl.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                        {
+                            string v = (((ValuePattern)vpObj).Current.Value ?? "").Trim();
+                            string vl = v.ToLowerInvariant();
+                            if (vl.StartsWith("http://") || vl.StartsWith("https://") || vl.StartsWith("file://") || vl.StartsWith("about:"))
+                            {
+                                shotWebUrl = v;
+                            }
+                        }
+                    }
+                    catch { }
+                }
                 Dictionary<string, object> region = GetMap(p, "region");
                 if (region != null)
                 {
@@ -1640,10 +2000,16 @@ namespace GbxWindowsCua
                     double rh = GetDouble(region, "height", 0);
                     if (rw > 0 && rh > 0)
                     {
-                        cropX = ClampInt((int)Math.Round(rx), 0, Math.Max(0, srcW - 1));
-                        cropY = ClampInt((int)Math.Round(ry), 0, Math.Max(0, srcH - 1));
-                        cropW = ClampInt((int)Math.Round(rw), 1, srcW - cropX);
-                        cropH = ClampInt((int)Math.Round(rh), 1, srcH - cropY);
+                        int baseX = cropX;
+                        int baseY = cropY;
+                        int maxW = cropW;
+                        int maxH = cropH;
+                        int subX = ClampInt((int)Math.Round(rx), 0, Math.Max(0, maxW - 1));
+                        int subY = ClampInt((int)Math.Round(ry), 0, Math.Max(0, maxH - 1));
+                        cropX = baseX + subX;
+                        cropY = baseY + subY;
+                        cropW = ClampInt((int)Math.Round(rw), 1, maxW - subX);
+                        cropH = ClampInt((int)Math.Round(rh), 1, maxH - subY);
                     }
                 }
 
@@ -1675,7 +2041,7 @@ namespace GbxWindowsCua
                     {
                         try
                         {
-                            AutomationElement root = AutomationElement.FromHandle(win.Hwnd);
+                            AutomationElement root = (webOnly && webDocEl != null) ? webDocEl : AutomationElement.FromHandle(win.Hwnd);
                             if (root == null)
                             {
                                 annotateError = "failed to attach UI Automation to window_id " + win.WindowId;
@@ -1802,6 +2168,12 @@ namespace GbxWindowsCua
 
                     Dictionary<string, object> res = new Dictionary<string, object>();
                     res["full_screen"] = fullScreen;
+                    if (webOnly)
+                    {
+                        res["web_only"] = true;
+                        if (shotWebUrl.Length > 0) res["web_url"] = shotWebUrl;
+                        if (shotWebTitle.Length > 0) res["web_title"] = shotWebTitle;
+                    }
                     res["capture_engine"] = captureEngine;
                     if (redactedBlockedCount > 0)
                     {
@@ -1845,31 +2217,225 @@ namespace GbxWindowsCua
             }
         }
 
-        private static RefEntry LookupRef(string refKey, long expectedWindowId, out string refWarning)
+        private static bool ParseQualifiedRefKey(string raw, out int snapId, out string bare)
+        {
+            snapId = 0;
+            bare = "";
+            if (string.IsNullOrEmpty(raw)) return false;
+            string t = raw.Trim();
+            if (!t.StartsWith("s", StringComparison.Ordinal)) return false;
+            int colon = t.IndexOf(':');
+            if (colon <= 1 || colon >= t.Length - 1) return false;
+            int parsed;
+            if (!int.TryParse(t.Substring(1, colon - 1), out parsed) || parsed <= 0) return false;
+            string b = t.Substring(colon + 1).Trim();
+            if (b.Length == 0) return false;
+            snapId = parsed;
+            bare = b;
+            return true;
+        }
+
+        private static string EvaluateRefFreshness(
+            string refKey,
+            int entrySnapshotId,
+            int latestTargetSnapshotId,
+            long expectedWindowId,
+            long entryWindowId,
+            bool windowStillExists,
+            string entryRole,
+            string entryLabel,
+            bool entryEditable,
+            bool entryHadBox,
+            bool elementAvailable,
+            string liveRole,
+            string liveLabel,
+            bool liveOffscreen,
+            bool liveHasVisibleBox)
+        {
+            if (latestTargetSnapshotId > 0 && entrySnapshotId < latestTargetSnapshotId)
+            {
+                return "stale ui ref '" + refKey + "': snapshot s" + entrySnapshotId + " has been superseded by snapshot s" + latestTargetSnapshotId + "; use a ref from s" + latestTargetSnapshotId + " or re-run ui_inspect";
+            }
+            if (expectedWindowId != 0 && entryWindowId != 0 && entryWindowId != expectedWindowId)
+            {
+                return "stale ui ref '" + refKey + "': handle belongs to window_id " + entryWindowId + ", not requested window_id " + expectedWindowId + "; re-run ui_inspect";
+            }
+            if (entryWindowId != 0 && !windowStillExists)
+            {
+                return "stale ui ref '" + refKey + "': target window_id " + entryWindowId + " no longer exists; call ui_list_windows and ui_inspect again";
+            }
+            if (!elementAvailable)
+            {
+                return "stale ui ref '" + refKey + "': UI Automation element is no longer available (DOM or window changed); call ui_inspect again";
+            }
+            if (string.IsNullOrEmpty(liveRole))
+            {
+                return "stale ui ref '" + refKey + "': UI Automation element is detached or has no live role; call ui_inspect again";
+            }
+            if (!string.IsNullOrEmpty(entryRole) && !string.Equals(entryRole, liveRole, StringComparison.OrdinalIgnoreCase))
+            {
+                return "stale ui ref '" + refKey + "': element role changed from '" + entryRole + "' to '" + liveRole + "' (DOM or UI changed); call ui_inspect again";
+            }
+            if (entryHadBox && (liveOffscreen || !liveHasVisibleBox))
+            {
+                return "stale ui ref '" + refKey + "': element is no longer visible (detached, offscreen, or zero-sized); call ui_inspect again";
+            }
+            if (!entryEditable &&
+                !string.Equals(entryRole, "EditText", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(entryRole, "ComboBox", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(entryRole, "Document", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(entryRole, "Slider", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(entryRole, "Text", StringComparison.OrdinalIgnoreCase))
+            {
+                string oldLbl = (entryLabel ?? "").Trim();
+                string newLbl = (liveLabel ?? "").Trim();
+                if (oldLbl.Length > 0 && newLbl.Length > 0 && !string.Equals(oldLbl, newLbl, StringComparison.Ordinal))
+                {
+                    return "stale ui ref '" + refKey + "': element label changed from '" + oldLbl + "' to '" + newLbl + "' (DOM or UI changed); call ui_inspect again";
+                }
+            }
+            return null;
+        }
+
+        private static void ValidateLiveRefEntry(RefEntry re, string refKey, long expectedWindowId)
+        {
+            long entryWid = re.Hwnd != IntPtr.Zero ? re.Hwnd.ToInt64() : 0;
+            int latestSnap = 0;
+            if (re.Scope == "window" && entryWid != 0)
+            {
+                _latestSnapshotByWindow.TryGetValue(entryWid, out latestSnap);
+            }
+            else if (!string.IsNullOrEmpty(re.Scope))
+            {
+                _latestSnapshotByScope.TryGetValue(re.Scope, out latestSnap);
+            }
+            bool winExists = (re.Hwnd == IntPtr.Zero) || NativeMethods.IsWindow(re.Hwnd);
+
+            bool available = true;
+            string liveRole = "";
+            string liveLabel = "";
+            bool liveOffscreen = false;
+            bool liveHasBox = false;
+            double[] liveBox = null;
+
+            if (re.Element == null)
+            {
+                available = false;
+            }
+            else if (latestSnap == 0 || re.SnapshotId >= latestSnap)
+            {
+                if (winExists && (expectedWindowId == 0 || entryWid == 0 || entryWid == expectedWindowId))
+                {
+                    try
+                    {
+                        AutomationElement.AutomationElementInformation cur = re.Element.Current;
+                        liveRole = ControlTypeToRole(cur.ControlType);
+                        string nm = Truncate(cur.Name, 160);
+                        string ht = Truncate(cur.HelpText, 160);
+                        string aid = Truncate(cur.AutomationId, 120);
+                        liveLabel = nm.Length > 0 ? nm : (ht.Length > 0 ? ht : aid);
+                        liveOffscreen = cur.IsOffscreen;
+                        System.Windows.Rect r = cur.BoundingRectangle;
+                        if (!r.IsEmpty && !double.IsNaN(r.X) && !double.IsInfinity(r.X) && r.Width >= 1 && r.Height >= 1)
+                        {
+                            liveHasBox = true;
+                            liveBox = new double[] { Math.Round(r.X, 1), Math.Round(r.Y, 1), Math.Round(r.Width, 1), Math.Round(r.Height, 1) };
+                        }
+                    }
+                    catch (ElementNotAvailableException)
+                    {
+                        available = false;
+                    }
+                    catch
+                    {
+                        available = false;
+                    }
+                }
+            }
+
+            string err = EvaluateRefFreshness(
+                refKey,
+                re.SnapshotId,
+                latestSnap,
+                expectedWindowId,
+                entryWid,
+                winExists,
+                re.Role,
+                re.Label,
+                re.Editable,
+                re.Box != null && re.Box.Length >= 4,
+                available,
+                liveRole,
+                liveLabel,
+                liveOffscreen,
+                liveHasBox);
+            if (!string.IsNullOrEmpty(err))
+            {
+                throw new Exception(err);
+            }
+            if (liveBox != null)
+            {
+                re.LiveBox = liveBox;
+            }
+        }
+
+        private static RefEntry LookupRef(string refKey, long expectedWindowId, out string refWarning, bool validateLive = true)
         {
             refWarning = null;
             if (string.IsNullOrEmpty(refKey)) return null;
             string k = refKey.Trim();
             bool isQualified = k.IndexOf(':') >= 0;
             RefEntry re = null;
-            if (_latestRefs != null && _latestRefs.TryGetValue(k, out re))
+            int qualSnap;
+            string qualBare;
+            if (ParseQualifiedRefKey(k, out qualSnap, out qualBare))
+            {
+                Dictionary<string, RefEntry> snap;
+                if (_snapshots.TryGetValue(qualSnap, out snap))
+                {
+                    if (!snap.TryGetValue(k, out re))
+                    {
+                        snap.TryGetValue(qualBare, out re);
+                    }
+                }
+                if (re == null)
+                {
+                    if (qualSnap > _snapshotSeq)
+                    {
+                        throw new Exception("invalid ui ref '" + k + "': snapshot s" + qualSnap + " does not exist (current snapshot is s" + _snapshotSeq + "); call ui_inspect again");
+                    }
+                    if (!_snapshots.ContainsKey(qualSnap))
+                    {
+                        throw new Exception("expired ui ref '" + k + "': snapshot s" + qualSnap + " is no longer active (current snapshot is s" + _snapshotSeq + "); call ui_inspect again");
+                    }
+                    throw new Exception("unknown ui ref '" + k + "' in snapshot s" + qualSnap + "; call ui_inspect again");
+                }
+            }
+            else if (_latestRefs != null && _latestRefs.TryGetValue(k, out re))
             {
                 // resolved from latest snapshot
             }
             else
             {
-                foreach (Dictionary<string, RefEntry> snap in _snapshots.Values)
+                List<int> ids = new List<int>(_snapshots.Keys);
+                ids.Sort();
+                for (int i = ids.Count - 1; i >= 0; i--)
                 {
-                    if (snap.TryGetValue(k, out re))
+                    if (_snapshots[ids[i]].TryGetValue(k, out re))
                     {
                         break;
                     }
                 }
             }
             if (re == null) return null;
-            if (!isQualified && expectedWindowId != 0 && re.Hwnd != IntPtr.Zero && re.Hwnd.ToInt64() != expectedWindowId)
+            if (expectedWindowId != 0 && re.Hwnd != IntPtr.Zero && re.Hwnd.ToInt64() != expectedWindowId)
             {
-                throw new Exception("bare ref '" + k + "' belongs to window_id " + re.Hwnd.ToInt64() + ", not requested window_id " + expectedWindowId + "; pass qualified '" + re.QualifiedRef + "' or re-run ui_inspect");
+                string prefix = isQualified ? "stale ui ref" : "bare ref";
+                throw new Exception(prefix + " '" + k + "' belongs to window_id " + re.Hwnd.ToInt64() + ", not requested window_id " + expectedWindowId + "; pass a ref from window_id " + expectedWindowId + " or re-run ui_inspect");
+            }
+            if (validateLive)
+            {
+                ValidateLiveRefEntry(re, k, expectedWindowId);
             }
             if (!isQualified && _snapshotSeq > 1 && _snapshots.Count > 1)
             {
@@ -1953,10 +2519,11 @@ namespace GbxWindowsCua
 
         private static void ResolveScreenPoint(Dictionary<string, object> p, WindowEntry win, RefEntry re, string xKey, string yKey, out int sx, out int sy)
         {
-            if (re != null && !p.ContainsKey(xKey) && !p.ContainsKey(yKey) && re.Box != null && re.Box.Length >= 4)
+            double[] refBox = re != null ? (re.LiveBox ?? re.Box) : null;
+            if (re != null && !p.ContainsKey(xKey) && !p.ContainsKey(yKey) && refBox != null && refBox.Length >= 4)
             {
-                sx = (int)Math.Round(re.Box[0] + re.Box[2] / 2.0);
-                sy = (int)Math.Round(re.Box[1] + re.Box[3] / 2.0);
+                sx = (int)Math.Round(refBox[0] + refBox[2] / 2.0);
+                sy = (int)Math.Round(refBox[1] + refBox[3] / 2.0);
                 return;
             }
             if (!p.ContainsKey(xKey) || !p.ContainsKey(yKey))
@@ -2390,13 +2957,22 @@ namespace GbxWindowsCua
                         {
                             throw new Exception("press requires ref from ui_inspect");
                         }
-                        if (!TryInvokeBackgroundPattern(refEntry.Element, out method))
+                        bool invoked = false;
+                        try
+                        {
+                            invoked = TryInvokeBackgroundPattern(refEntry.Element, out method);
+                        }
+                        catch (ElementNotAvailableException)
+                        {
+                            throw new Exception("stale ui ref '" + refKey + "': UI Automation element became unavailable during press (DOM or UI changed); call ui_inspect again");
+                        }
+                        if (!invoked)
                         {
                             if (backgroundOnly)
                             {
                                 throw new Exception("element " + refKey + " does not expose a background UIA invoke/toggle/select/expand pattern in --background-only mode");
                             }
-                            if (win != null)
+                            if (win != null && refEntry.LiveBox != null && refEntry.LiveBox.Length >= 4)
                             {
                                 int sx, sy;
                                 ResolveScreenPoint(p, win, refEntry, "x", "y", out sx, out sy);
@@ -2427,17 +3003,24 @@ namespace GbxWindowsCua
                             throw new Exception("refusing to set value on password field " + refKey);
                         }
                         string text = GetString(p, "text", "");
-                        object vpObj;
-                        if (!refEntry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                        try
                         {
-                            throw new Exception("element " + refKey + " does not support ValuePattern");
+                            object vpObj;
+                            if (!refEntry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                            {
+                                throw new Exception("element " + refKey + " does not support ValuePattern");
+                            }
+                            ValuePattern vp = (ValuePattern)vpObj;
+                            if (vp.Current.IsReadOnly)
+                            {
+                                throw new Exception("element " + refKey + " is read-only");
+                            }
+                            vp.SetValue(text);
                         }
-                        ValuePattern vp = (ValuePattern)vpObj;
-                        if (vp.Current.IsReadOnly)
+                        catch (ElementNotAvailableException)
                         {
-                            throw new Exception("element " + refKey + " is read-only");
+                            throw new Exception("stale ui ref '" + refKey + "': UI Automation element became unavailable during set_value (DOM or UI changed); call ui_inspect again");
                         }
-                        vp.SetValue(text);
                         if (GetBool(p, "press_enter", false) && win != null)
                         {
                             NativeMethods.PostMessage(win.Hwnd, NativeMethods.WM_KEYDOWN, new IntPtr(0x0D), IntPtr.Zero);
