@@ -119,19 +119,23 @@ func platform() string {
 // AssetName is this platform's archive in the pinned runtime release.
 func AssetName() string { return "gbx-runtime-" + platform() + ".gz" }
 
-// Describe is the one-line summary printed by gbx version and doctor.
+// RuntimeVersion returns the pinned gbx-runtime-gb version label (e.g. "1.0.45-1").
+func RuntimeVersion() string {
+	if version := strings.TrimSpace(Version); version != "" {
+		return version
+	}
+	if tag := strings.TrimPrefix(ReleaseTag(), "v"); tag != "" {
+		return tag
+	}
+	return "unknown"
+}
+
+// Describe is the one-line summary printed by gbx doctor.
 func Describe() string {
 	if !Available() {
 		return "not pinned by this build"
 	}
-	version := Version
-	if version == "" {
-		version = strings.TrimPrefix(ReleaseTag(), "v")
-	}
-	if version == "" {
-		version = "unknown"
-	}
-	return fmt.Sprintf("%s (acpldev/gbx-runtime-gb@%s)", version, ShortRevision())
+	return fmt.Sprintf("%s (acpldev/gbx-runtime-gb@%s)", RuntimeVersion(), ShortRevision())
 }
 
 // Dir is where the pinned binary lives: ~/.gbx/grok/<tag>-<commit>/.

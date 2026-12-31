@@ -34,7 +34,7 @@
 ```text
 $ gbx version
 gbx version v1.0.1-1
-Grok Build 1.0.45-1 (acpldev/gbx-runtime-gb@<commit>)
+gbx-runtime-gb version 1.0.45-1
 ```
 
 ### 安装与快速开始
@@ -263,7 +263,7 @@ Because upstream open-source Grok Build has remained at **1.0.45** since 2026-09
 ```text
 $ gbx version
 gbx version v1.0.1-1
-Grok Build 1.0.45-1 (acpldev/gbx-runtime-gb@<commit>)
+gbx-runtime-gb version 1.0.45-1
 ```
 
 ### Install & quick start
