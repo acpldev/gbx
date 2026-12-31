@@ -162,7 +162,7 @@ type Provider struct {
 	// whatever they like; empty (configs saved before this field) falls back to
 	// Name, which used to be forced to the catalog ID.
 	ModelsDevProvider string `yaml:"modelsDevProvider,omitempty"`
-	// ContextPreset selects Codex context and compaction metadata.
+	// ContextPreset selects provider context window and compaction metadata.
 	ContextPreset string `yaml:"contextPreset,omitempty"`
 	// Usage configures optional provider plan/quota reporting for gbx-runtime-gb's /usage view.
 	Usage *UsageConfig `yaml:"usage,omitempty"`

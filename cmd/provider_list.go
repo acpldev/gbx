@@ -1,10 +1,8 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
 	"io"
-	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -23,7 +21,7 @@ func newProviderListCommand(use string) *cobra.Command {
 		Use:   use,
 		Short: "List registered providers",
 		Long: `List providers from ~/.gbx/config.yaml. The USED BY column shows which
-entry is selected for Grok Build or Codex. The default row uses Grok Build's own login.
+entry is selected for Grok Build. The default row uses Grok Build's own login.
 
 -a/--all switches the table to a detailed view with full model pools.
 
@@ -56,30 +54,29 @@ func printProviders(out io.Writer, cfg *provider.Config, showAll bool, emptyMess
 	}
 
 	fmt.Fprintln(out, heading)
-	proxyNames := runningProxyProviders(context.Background())
 	if showAll {
 		fmt.Fprintln(out, provider.DefaultProvider)
-		fmt.Fprintf(out, "    Used By  : %s\n", providerUsageSummary(cfg, provider.DefaultProvider, proxyNames...))
+		fmt.Fprintf(out, "    Used By  : %s\n", providerUsageSummary(cfg, provider.DefaultProvider))
 		description := defaultProviderDescription()
 		fmt.Fprintf(out, "    Type     : %s\n", description)
 		if len(names) > 0 {
 			fmt.Fprintln(out)
 		}
-		return printProviderDetails(out, cfg, names, proxyNames)
+		return printProviderDetails(out, cfg, names)
 	}
 
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tUSED BY\tTYPE/AUTH\tMODELS")
 	defaultType := "grok-build/own-config"
 	fmt.Fprintf(tw, "%s\t%s\t%s\t-\n", provider.DefaultProvider,
-		providerUsageSummary(cfg, provider.DefaultProvider, proxyNames...), defaultType)
+		providerUsageSummary(cfg, provider.DefaultProvider), defaultType)
 	for _, name := range names {
 		p := cfg.Providers[name]
 		fmt.Fprintf(
 			tw,
 			"%s\t%s\t%s\t%s\n",
 			name,
-			providerUsageSummary(cfg, name, proxyNames...),
+			providerUsageSummary(cfg, name),
 			providerTypeAuthSummary(p),
 			formatModelCount(p.Model),
 		)
@@ -88,11 +85,11 @@ func printProviders(out io.Writer, cfg *provider.Config, showAll bool, emptyMess
 	return tw.Flush()
 }
 
-func printProviderDetails(out io.Writer, cfg *provider.Config, names []string, proxyNames []string) error {
+func printProviderDetails(out io.Writer, cfg *provider.Config, names []string) error {
 	for i, name := range names {
 		p := cfg.Providers[name]
 		fmt.Fprintln(out, name)
-		fmt.Fprintf(out, "    Used By  : %s\n", providerUsageSummary(cfg, name, proxyNames...))
+		fmt.Fprintf(out, "    Used By  : %s\n", providerUsageSummary(cfg, name))
 		fmt.Fprintf(out, "    Type     : %s\n", provider.ProtocolLabelForProvider(p))
 		fmt.Fprintf(out, "    Auth     : %s\n", providerAuthLabel(p))
 		if p.OAuthProvider != "" {
@@ -117,20 +114,12 @@ func printProviderDetails(out io.Writer, cfg *provider.Config, names []string, p
 	return nil
 }
 
-// providerUsageSummary names the consumers of a provider. proxyNames lists all
-// providers a running standalone proxy serves (primary and --with-provider).
-func providerUsageSummary(cfg *provider.Config, name string, proxyNames ...string) string {
-	usedBy := make([]string, 0, 3)
+// providerUsageSummary reports whether name is selected for Grok Build.
+func providerUsageSummary(cfg *provider.Config, name string) string {
 	if name == cfg.ActiveProvider {
-		usedBy = append(usedBy, "Grok Build")
+		return "Grok Build"
 	}
-	if name != "" && slices.Contains(proxyNames, name) {
-		usedBy = append(usedBy, "Codex")
-	}
-	if len(usedBy) == 0 {
-		return "-"
-	}
-	return strings.Join(usedBy, "+")
+	return "-"
 }
 
 func formatModelCount(modelStr string) string {

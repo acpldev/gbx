@@ -20,8 +20,7 @@ func loopbackFrontMux(key string, models, responses http.HandlerFunc) *http.Serv
 }
 
 // loopbackFrontMuxForContext builds the loopback mux, bypassing the per-runtime
-// previous_response_id history cache when disabled on ctx (for example when
-// codex.Gateway already owns conversation history). Non-Codex runtimes use
+// previous_response_id history cache when disabled on ctx. Non-Codex runtimes use
 // local summary compaction on /responses/compact by default.
 func loopbackFrontMuxForContext(ctx context.Context, key string, models, responses http.HandlerFunc) *http.ServeMux {
 	return loopbackFrontMuxWithCompact(ctx, key, models, responses, nil)

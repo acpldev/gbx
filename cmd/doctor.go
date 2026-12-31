@@ -43,7 +43,7 @@ key, protocol, model pool, context). For subscription providers it also
 summarizes credential health, including invalid and quota markers.
 
 Model pool (provider.Model) lists the models exposed by the provider runtime
-for Grok Build, Codex, and the Web UI.
+for Grok Build and the Web UI.
 
 Doctor only reads: it lists models and checks the endpoint with a catalog
 request, and never changes ~/.gbx/config.yaml. --probe additionally sends a
@@ -225,7 +225,7 @@ func runDoctor(ctx context.Context, probe bool, target providerTarget) error {
 
 // printDoctorContextBudget reports how this session will be sized.
 //
-// Codex advertises a default 200K or 1M window and two Balanced presets
+// GBX advertises a default 200K or 1M window and two Balanced presets
 // that compact at 85% of their advertised window.
 //
 // runtimeProvider carries the live endpoint/key of the embedded runtime;
@@ -283,11 +283,11 @@ func printDoctorContextBudget(runtimeProvider, configured provider.Provider, mod
 		doctorKV("Auto-compact pct", fmt.Sprintf("85%% (~%s)", balancedCompactAt))
 	} else if unsupported {
 		doctorKV("Sizing", "Default (unsupported context override is ignored)")
-		doctorKV("Auto-compact at", "Codex default for the model's window")
+		doctorKV("Auto-compact at", "Default for the model's window")
 		overridden = false
 	} else {
-		doctorKV("Sizing", "Default (Codex 200K / 1M)")
-		doctorKV("Auto-compact at", "Codex default for the model's window")
+		doctorKV("Sizing", "Default (200K / 1M)")
+		doctorKV("Auto-compact at", "Default for the model's window")
 	}
 
 	if len(oneMModels) > 0 {
@@ -323,21 +323,21 @@ func printDoctorContextBudget(runtimeProvider, configured provider.Provider, mod
 	}
 	printDoctorIgnoredContextEnv()
 	if !overridden {
-		doctorOK("Default mode; Codex keeps its native 200K/1M sizing")
+		doctorOK("Default mode; uses the model's native 200K/1M sizing")
 		return
 	}
 	if smallest > 0 && maxContext > smallest {
 		doctorWarn(fmt.Sprintf("Balanced context %s exceeds the %s window of %s",
 			formatTokenCount(maxContext), formatTokenCount(smallest), providerCatalogModelLabel(smallestModel, modelNames)))
-		doctorHint("Requests can be rejected with context_length_exceeded (HTTP 400) before Codex auto-compacts")
+		doctorHint("Requests can be rejected with context_length_exceeded (HTTP 400) before auto-compaction triggers")
 	}
-	doctorOK(fmt.Sprintf("Balanced mode; Codex compacts at 85%% of the %s window (~%s)", balancedWindow, balancedCompactAt))
+	doctorOK(fmt.Sprintf("Balanced mode; compacts at 85%% of the %s window (~%s)", balancedWindow, balancedCompactAt))
 }
 
 // printDoctorOneMConsistency checks the [1m] markers against the advertised
 // windows.
 //
-// The [1m] suffix tells Codex to use a 1M window and its matching compact limit.
+// The [1m] suffix tells GBX to advertise a 1M window and its matching compact limit.
 func printDoctorOneMConsistency(p provider.Provider, windows map[string]int) {
 	if len(windows) == 0 || provider.ProviderContextPreset(p) != provider.ContextPresetDefault {
 		return
@@ -353,7 +353,7 @@ func printDoctorOneMConsistency(p provider.Provider, windows map[string]int) {
 		}
 		doctorWarn(fmt.Sprintf("%s is marked [1m] but advertises only %s",
 			model, formatTokenCount(window)))
-		doctorHint("Codex sizes the session (and its compact buffer) for 1M, so it compacts after the backend already refuses the request")
+		doctorHint("The session (and its compact buffer) is sized for 1M, so it compacts after the backend already refuses the request")
 		doctorHint("Remove the [1m] suffix for that model, or confirm the backend really accepts 1M")
 	}
 }
@@ -383,7 +383,7 @@ func smallestPoolWindow(p provider.Provider, windows map[string]int) (smallest i
 func printDoctorIgnoredContextEnv() {
 	for _, key := range provider.ManagedContextEnvKeys() {
 		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			doctorInfo(fmt.Sprintf("%s=%s is set in your shell and is ignored: gbx passes only its own variables to Codex", key, value))
+			doctorInfo(fmt.Sprintf("%s=%s is set in your shell and is ignored: gbx manages context sizing from provider configuration", key, value))
 		}
 	}
 }

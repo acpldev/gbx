@@ -56,13 +56,13 @@ func TestRootHelpUsesNewCommandNames(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	for _, want := range []string{"  codex", "  mcp-server", "  oauth", "  bypass", "  log", "  ls", "  use", "  preview", "  set", "  provider", "  cloud"} {
+	for _, want := range []string{"  acp", "  mcp-server", "  oauth", "  bypass", "  log", "  ls", "  use", "  preview", "  set", "  provider", "  cloud"} {
 		if !contains(out, want) {
 			t.Fatalf("expected root help to contain %q, got:\n%s", want, out)
 		}
 	}
 	// Old root shortcuts are gone entirely.
-	for _, unwanted := range []string{"\n  conf", "\n  list", "\n  run", "\n  settings", "acp-permission",
+	for _, unwanted := range []string{"\n  codex", "\n  conf", "\n  list", "\n  run", "\n  settings", "acp-permission",
 		"\n  cp ", "\n  mv ", "\n  rm ", "\n  login", "\n  push", "\n  pull", "\n  tag ", "\n  status",
 		"\n  import", "\n  auth", "\n  debug", "\n  map"} {
 		if contains(out, unwanted) {

@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -312,7 +311,7 @@ func TestProviderSetDefaultModelFlag(t *testing.T) {
 	resetSetFlags()
 }
 
-func TestProviderListUsedByIncludesAdditionalProviders(t *testing.T) {
+func TestProviderListUsedByShowsActiveGrokProvider(t *testing.T) {
 	cfg := &provider.Config{
 		ActiveProvider: "primary",
 		Providers: map[string]provider.Provider{
@@ -321,19 +320,14 @@ func TestProviderListUsedByIncludesAdditionalProviders(t *testing.T) {
 			"unused":  {Name: "unused", Type: "openai", Endpoint: "https://c.example/v1", APIKey: "sk-c", Model: "m3"},
 		},
 	}
-	prev := runningProxyProviders
-	runningProxyProviders = func(ctx context.Context) []string {
-		return []string{"primary", "extra"}
-	}
-	t.Cleanup(func() { runningProxyProviders = prev })
 
-	if got := providerUsageSummary(cfg, "primary", "primary", "extra"); got != "Grok Build+Codex" {
-		t.Fatalf("primary usage = %q, want Grok Build+Codex", got)
+	if got := providerUsageSummary(cfg, "primary"); got != "Grok Build" {
+		t.Fatalf("primary usage = %q, want Grok Build", got)
 	}
-	if got := providerUsageSummary(cfg, "extra", "primary", "extra"); got != "Codex" {
-		t.Fatalf("extra usage = %q, want Codex", got)
+	if got := providerUsageSummary(cfg, "extra"); got != "-" {
+		t.Fatalf("extra usage = %q, want -", got)
 	}
-	if got := providerUsageSummary(cfg, "unused", "primary", "extra"); got != "-" {
+	if got := providerUsageSummary(cfg, "unused"); got != "-" {
 		t.Fatalf("unused usage = %q, want -", got)
 	}
 
@@ -342,8 +336,11 @@ func TestProviderListUsedByIncludesAdditionalProviders(t *testing.T) {
 		t.Fatalf("printProviders: %v", err)
 	}
 	table := out.String()
-	if !strings.Contains(table, "extra") || !strings.Contains(table, "Codex") {
-		t.Fatalf("expected extra provider to show Codex in USED BY:\n%s", table)
+	if !strings.Contains(table, "primary") || !strings.Contains(table, "Grok Build") {
+		t.Fatalf("expected primary provider to show Grok Build in USED BY:\n%s", table)
+	}
+	if strings.Contains(table, "Codex") {
+		t.Fatalf("USED BY table must not reference removed Codex client:\n%s", table)
 	}
 }
 

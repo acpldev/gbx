@@ -10,14 +10,14 @@ import (
 )
 
 const (
-	// defaultContextWindow is the window Codex assumes for a model it
-	// does not recognize, which is every model behind a gateway.
+	// defaultContextWindow is the default window assumed for a model whose
+	// context size is not advertised by its gateway.
 	defaultContextWindow = 200_000
 	// oneMClassContextWindow is the smallest window treated as 1M-class.
 	oneMClassContextWindow = 900_000
 )
 
-// contextClass buckets an advertised window into the two sizings Codex has.
+// contextClass buckets an advertised window into the two default sizing classes.
 func contextClass(window int) int {
 	if window >= oneMClassContextWindow {
 		return oneMClassContextWindow
@@ -25,8 +25,7 @@ func contextClass(window int) int {
 	return defaultContextWindow
 }
 
-// contextClassLabel names the sizing Codex will use for an advertised
-// window, for diagnostics.
+// contextClassLabel names the sizing class for an advertised window, for diagnostics.
 func contextClassLabel(window int) string {
 	if window <= 0 {
 		return "unknown"
@@ -72,16 +71,16 @@ func poolContextClassesDiffer(p provider.Provider, windows map[string]int) bool 
 // advertisedContextWindows reads the context window of every model a runtime
 // exposes, keyed by lowercased model id, plus the catalog it came from.
 //
-// Subscription runtimes only reveal windows through the Codex client catalog; the
-// plain OpenAI list is trimmed to id/object/created/owned_by. Both shapes are
-// tried so API-key gateways still work. The values are advisory: they may be a
-// client-side catalog cap rather than what the server enforces.
+// Subscription runtimes only reveal windows through the subscription client
+// catalog; the plain OpenAI list is trimmed to id/object/created/owned_by. Both
+// shapes are tried so API-key gateways still work. The values are advisory:
+// they may be a client-side catalog cap rather than what the server enforces.
 func advertisedContextWindows(endpoint, apiKey string) (map[string]int, string) {
 	sources := []struct {
 		label string
 		fetch func(string, string) ([]protocol.ModelInfo, error)
 	}{
-		{"Codex client catalog", protocol.GetCodexClientModelInfos},
+		{"subscription client catalog", protocol.GetCodexClientModelInfos},
 		{"OpenAI /models", protocol.GetOpenAIModelInfos},
 	}
 	// Probe both shapes at once: sequentially this costs two request timeouts on
@@ -114,7 +113,7 @@ func advertisedContextWindows(endpoint, apiKey string) (map[string]int, string) 
 		}()
 	}
 	wait.Wait()
-	// Source order still decides the winner, so the Codex catalog keeps priority.
+	// Source order still decides the winner, so the subscription catalog keeps priority.
 	for _, candidate := range results {
 		if len(candidate.windows) > 0 {
 			return candidate.windows, candidate.label

@@ -209,7 +209,7 @@ type StartOptions struct {
 	// Runtime.ModelDisplayNames().
 	ModelLabels map[string]string
 	// DisableHistoryCache bypasses the loopback previous_response_id history
-	// cache when an outer gateway (such as codex.Gateway) already owns history.
+	// cache when a caller owns conversation history externally.
 	DisableHistoryCache bool
 }
 

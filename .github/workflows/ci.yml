@@ -84,10 +84,10 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Test portable filesystem, protocol and provider contracts
-        run: go test -race ./internal/fsutil ./internal/provider ./internal/protocol ./internal/modelrouting ./internal/modelsdev ./internal/proxymanager ./internal/codex ./internal/skills ./internal/webui
+        run: go test -race ./internal/fsutil ./internal/provider ./internal/protocol ./internal/modelrouting ./internal/modelsdev ./internal/skills ./internal/webui
       - name: Build native CLI
         run: go build -o gbx-verify${{ runner.os == 'Windows' && '.exe' || '' }} .
-      - name: Test standalone proxy process lifecycle
+      - name: Test serve process lifecycle
         env:
           GBX_TEST_BINARY: ${{ github.workspace }}/gbx-verify${{ runner.os == 'Windows' && '.exe' || '' }}
         run: go test -race -v ./integration/proxy
@@ -96,26 +96,9 @@ jobs:
         run: go test -race ./cmd -run 'Test(ConfigAllRows|PickersFollow|CJKCancel|ProviderSelectionFits|OAuthAndMapping|TooSmallTerminal|Proxy)'
       - name: Test OAuth credential and retry boundaries
         run: go test -race -v ./internal/oauthproxy -run 'Test(LoginQoder|Qoder|Cursor|LoginCursor|ProviderRefresh|ProviderCredential|ProviderNetwork|RetryUpstream)'
-      - name: Compile macOS menu bar script
-        if: runner.os == 'macOS'
-        run: osacompile -l JavaScript -o "$RUNNER_TEMP/gbx-menubar.scpt" internal/proxymanager/menubar.jxa
       - name: Test MCP server and compile macOS Computer Use helper
         if: runner.os == 'macOS'
         run: go test -race ./internal/mcpserver
       - name: Test MCP server and compile Windows Computer Use helper
         if: runner.os == 'Windows'
         run: go test -race -v ./internal/mcpserver -run 'TestWindowsCUA|TestCUA|TestMobile|TestAndroidCLI'
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-      - name: Install pinned Codex for shared proxy verification
-        run: npm install --prefix "${{ runner.temp }}/gbx-codex" --no-audit --no-fund @openai/codex@0.166.0
-      - name: Test real Codex catalog and local tool loop
-        env:
-          GBX_TEST_BINARY: ${{ github.workspace }}/gbx-verify${{ runner.os == 'Windows' && '.exe' || '' }}
-          GBX_TEST_CODEX: ${{ runner.temp }}/gbx-codex/node_modules/.bin/codex${{ runner.os == 'Windows' && '.cmd' || '' }}
-        # internal/codex already ran under -race in the portable step above;
-        # here only its real-client tests (TestRealCodex*) need the Codex binary.
-        run: |
-          go test -race -v ./integration/codex
-          go test -race -v -run '^TestRealCodex' ./internal/codex

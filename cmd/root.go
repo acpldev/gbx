@@ -16,7 +16,7 @@ import (
 
 var rootCmd = &cobra.Command{
 	Use:   "gbx",
-	Short: "Multi-provider launcher for Grok Build and Codex",
+	Short: "Multi-provider launcher for Grok Build",
 	Long: `gbx launches Grok Build with the active provider from ~/.gbx/config.yaml.
 
 Common commands:
@@ -27,7 +27,6 @@ Common commands:
   gbx ls                      List providers
   gbx preview [name]          Preview the Grok Build settings JSON
   gbx oauth <backend>         [Experimental] Log in with a subscription account (may be removed)
-  gbx codex run [-p <name>]   Connect models and open ChatGPT / Codex (auto-stop on quit)
   gbx serve -p <name>         Use Grok Build in a local browser
   gbx acp [--id <name>]       Run Grok Build as an ACP stdio proxy (ls/reload/restart/logs)
   gbx mcp-server [-w <dir>]   Expose local workspace coding tools over MCP stdio
@@ -50,14 +49,8 @@ Grok arguments pass through. Use gbx grok to bypass gbx command names
 
 func Execute() {
 	isMCPServer := len(os.Args) >= 2 && os.Args[1] == "mcp-server"
-	isSkillsCmd := len(os.Args) >= 2 && (os.Args[1] == "skills" || os.Args[1] == "skill")
 	if !isMCPServer {
 		configureLogging()
-	}
-	// gbx codex start/stop recover under their own lifecycle lock; mcp-server
-	// and skills run provider-free without touching proxy state.
-	if len(os.Args) < 2 || (os.Args[1] != "codex" && !isMCPServer && !isSkillsCmd) {
-		recoverStaleProxy()
 	}
 
 	if len(os.Args) > 1 {

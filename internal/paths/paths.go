@@ -62,15 +62,6 @@ func ModelsDevCachePath() (string, error) {
 	return filepath.Join(dir, "modelsdev.json"), nil
 }
 
-// ProxyDir returns ~/.gbx/proxy.
-func ProxyDir() (string, error) {
-	dir, err := GBXDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "proxy"), nil
-}
-
 // RunDir returns ~/.gbx/run.
 func RunDir() (string, error) {
 	dir, err := GBXDir()

@@ -1,5 +1,5 @@
 // Package providersession prepares the one provider runtime shape shared by
-// Grok Build, Codex, and management commands.
+// Grok Build and management commands.
 package providersession
 
 import (
@@ -24,8 +24,8 @@ type Session struct {
 
 // PrepareOptions customizes the embedded provider runtime.
 type PrepareOptions struct {
-	// DisableHistoryCache skips the loopback previous_response_id cache when an
-	// outer gateway (such as codex.Gateway) already maintains conversation history.
+	// DisableHistoryCache skips the loopback previous_response_id cache when a
+	// caller maintains conversation history externally.
 	DisableHistoryCache bool
 }
 

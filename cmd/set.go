@@ -152,7 +152,6 @@ func runSetProviderModelFields(cmd *cobra.Command, args []string, fields []provi
 			fmt.Fprintf(out, "✅ %s %q -> %s\n", locale.T("已设置默认模型：", "Updated default model for provider"), updated.Name, value)
 		}
 	}
-	printCodexModelUpdateNotice(out, updated.Name)
 	return nil
 }
 
@@ -371,7 +370,6 @@ func RunProviderSet(args []string) error {
 	} else {
 		fmt.Printf("✅ %s %q\n", locale.T("已添加 Provider", "Successfully added provider"), p.Name)
 	}
-	printCodexModelUpdateNotice(os.Stdout, p.Name)
 	return nil
 }
 

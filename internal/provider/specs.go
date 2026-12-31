@@ -8,9 +8,9 @@ import (
 )
 
 // OAuthProviderSpec is the canonical metadata registry entry for a supported
-// OAuth subscription backend. Subsystems (oauthproxy, codex, webui, cmd,
-// proxymanager) read shared identity, protocol, and models.dev metadata from
-// here instead of maintaining diverging switches.
+// OAuth subscription backend. Subsystems (oauthproxy, webui, cmd) read shared
+// identity, protocol, and models.dev metadata from here instead of maintaining
+// diverging switches.
 type OAuthProviderSpec struct {
 	// PublicName is the canonical CLI/UI name accepted by `gbx oauth <name>`.
 	PublicName string
