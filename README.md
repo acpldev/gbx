@@ -115,34 +115,34 @@ gbx doctor                         # 只读体检；加 --probe 才会逐个测�
 - **`/provider <provider> [model] [effort] [--save]`**（别名 `/p`；`/provider` 或 `/provider list` 查看列表）：
   - 与 `/model` 一致的 **三段式交互选择器**：**选择 Provider** → **选择模型**（展示包装后的人类可读模型名）→ **选择推理强度**（按 `Esc` 逐级返回）。
   - Provider 声明模型积分倍率时（如 Qoder、Kiro），自动显示倍率标记（`0.3×`、`2×`、`8×`、`0× (free)`；未声明时不显示；`/model` 与 `/helper-model` 同样支持）。
-  - 会话内热切换 provider 运行时而无需重启会话，并累计保留全部 token 统计；加 `--save`（或 `-s` / `--persist`）同步写入 `~/.gbx/config.yaml`。
+  - 会话内热切换 provider 运行时而无需重启会话，运行时按 `<provider> / <模型名>` 维度独立归因并保留累计 token 统计；加 `--save`（或 `-s` / `--persist`）同步写入 `~/.gbx/config.yaml`。
 - **`/usage` 与 `/session-info`**：
-  - `/usage` 展示当前 provider 套餐与实时额度/积分、代理权威累计 token 统计（输入、输出、缓存读/写、请求次数、缓存命中率与分模型明细）及当前代理日志路径。支持 **Qoder OAuth**（实时 Plan/Team Credits 与 Add-on Credits 及状态栏剩余积分）、**OpenRouter**（按域名自动探测）、**NewAPI / OneAPI**（`usage.type: newapi|oneapi`）、**自定义额度 URL**（`usage.type: custom`）以及手动 `usage:` YAML 配置。
-  - `/session-info` 在基础会话信息外补充当前 `gbx` `Provider`、`Plan`、`Cache Hit` 与 `GBX Proxy Log` 路径。
+  - `/usage` 组合展示两类数据：① 由 `gbx` `GET /gbx/v1/usage` 提供的 provider 套餐、实时额度/积分、传输状态与代理日志路径，支持 **Qoder OAuth**（实时 Plan/Team Credits 与 Add-on Credits 及状态栏剩余积分）、**OpenRouter**（按域名自动探测）、**NewAPI / OneAPI**（`usage.type: newapi|oneapi`）、**自定义额度 URL**（`usage.type: custom`）以及手动 `usage:` YAML 配置；② 由 `gbx-runtime-gb` 自身统计的会话累计 token 用量、Prompt Cache 命中率及按 `<provider> / <人类可读模型名>` 分组的明细（`gbx` 代理不再对 Grok Build 会话做 token / 缓存命中率拦截）。
+  - `/session-info` 在基础会话信息外补充当前 `gbx` `Provider`、`Plan`、运行时计算的 `Cache Hit` 与 `GBX Proxy Log` 路径。
 - **`/helper-model [show|clear|<role> <model|clear>|<model>] [--save]`**（按角色辅助模型路由）：
   - 运行时为每次推理请求自动附带 `x-gbx-role` 头（`main` / `summary` / `compact` / `classifier` / `subagent`）。代理将 `summary`、`compact`、`classifier` 路由至对应 `helperModels.<role>`（未设时回退全局 `helperModel`），`subagent` 仅在显式绑定 `helperModels.subagent` 时覆盖，`main` 永不改写。
 - **`/log [on|off|info|debug|path]`**：动态查看或切换当前会话的代理日志级别（`on` 为 `debug` 别名）与路径，无需重启会话（原 `/transcript` 保持不变）。
 - **上下文窗口与多模态切换护栏**：在活跃会话执行 `/model` 或 `/provider` 切换前，自动校验当前上下文是否达到目标模型窗口阈值（默认 `85%`）以及目标模型是否支持当前会话中的图片；触发时弹出护栏提供 **先压缩再切换**（自动 `/compact` 后接续切换）、**直接切换** 或 **取消**。
 - **实时重试进度、缓存命中率与限流恢复**：
-  - 回合运行期间按 1 秒轮询 `GET /gbx/v1/status`（空闲时零轮询），在加载动画中实时显示代理重试或切号状态；代理响应附带 `X-GBX-Cache-Hit-Pct` 与 `X-GBX-Retry-Count` 头，命中 Prompt Cache 时在状态栏（`缓存 N%` / `cache N%`）、`/usage` 与 `/session-info` 中展示。
+  - 回合运行期间按 1 秒轮询 `GET /gbx/v1/status`（空闲时零轮询），在加载动画中实时显示代理重试或切号状态（代理响应附带 `X-GBX-Retry-Count`）；命中 Prompt Cache 时由运行时直接计算命中率并在状态栏（`缓存 N%` / `cache N%`）、`/usage` 与 `/session-info` 中展示。
   - 遇到 `429` 限流、配额耗尽或 `401` 凭据过期时，自动渲染可操作的恢复横幅，列出可用备选 Provider 并给出 `/provider <name>` 切换指引而不丢失当前会话。
 - **双语 TUI 与多目录 Skills**：自动注入 `GBX_LANG`（`zh` / `en`）与 `GBX_SKILLS_DIRS`（默认 `~/.gbx/skills`、`~/.agents/skills`、`~/.grok/skills`），按项目目录 > `GBX_SKILLS_DIRS` 优先级去重发现本地 Skills。
 
 #### 统一退出摘要
 
-启动时不再打印旧版 `Using provider ...` stderr 横幅。退出交互式会话时，`gbx-runtime-gb` 将会话元数据（含当前模型及人类可读名称）写入 `GBX_EXIT_META_FILE` 并静默重复提示，由 `gbx` 输出一段统一摘要（`Provider:`、分模型 `Tokens:`、`/usage` 与 `/provider` 统一展示人类可读模型名；指定 `--json` / `--output-format json` 时自动静默）：
+启动时不再打印旧版 `Using provider ...` stderr 横幅。退出交互式会话时，`gbx-runtime-gb` 将会话元数据（含当前模型、人类可读模型名及运行时统计的累计 token 与按 `<provider> / <模型名>` 分组明细）写入 `GBX_EXIT_META_FILE` 并静默重复提示，由 `gbx` 直接渲染统一摘要（零代理侧 token 拦截；指定 `--json` / `--output-format json` 时自动静默）：
 
 ```text
 ── gbx ─────────────────────────────────────────────────
   Title:    会话标题
   Provider: qoder (Sonus)
-  Tokens:   12.4K in · 2.5K out · 4.0K cache (3 reqs)
+  Tokens:   12.4K in (4.0K cached) · 2.5K out (3 reqs)
   Resume:   gbx --resume <id>
   Log:      ~/.gbx/logs/gbx-debug-grok_<id>.log
 ────────────────────────────────────────────────────────
 ```
 
-> 使用 `gbx --provider <name>` 启动或会话内 `/provider` 未加 `--save` 切换时，`Resume:` 会自动携带 `gbx --provider <name> --resume <id>`。
+> 多模型或跨 `/provider` 热切换会话还会自动列出 `<provider> / <人类可读模型名>` 分项明细；使用 `gbx --provider <name>` 启动或会话内 `/provider` 未加 `--save` 切换时，`Resume:` 会自动携带 `gbx --provider <name> --resume <id>`。
 
 ### IDE 接入（`gbx acp`）
 
@@ -171,7 +171,7 @@ gbx serve status / gbx serve stop
 提供对话流式输出、工具审批、项目文件与 Git 面板、独立会话 Git worktree、网页终端（`--no-shell` 可关闭）、沙箱策略（`--sandbox workspace|off`）、Provider / OAuth / 云同步设置。服务仅监听 `127.0.0.1`（或 `--socket` 权限 `0600` Unix socket），常用选项：`-p`、`--workspace` / `-w`、`--workspace-root`、`-m`/`--model`、`--effort`、`--port`、`--no-open`、`--no-computer-use`。
 
 - **持久化 ACP Worker 池**：按工作区、沙箱配置与 Computer Use 策略复用常驻 ACP worker——多轮对话免重建、免重放 `session/load`，跨轮保持 MCP 连接，托管 Provider 间支持原地热切换，worker 异常崩溃时自动通过 `session/load` 恢复。
-- **内置 `/gbx/mcp` 与统一用量接口**：托管 worker 经 `ControlGateway` 的 Streamable HTTP `/gbx/mcp` 提供 Computer Use；API 统一返回包装后的人类可读模型名、可选 `rate_multiplier`/`rate_unit`，以及只读鉴权接口 `GET /api/usage`（支持 `?provider=`、`?session=`、`?refresh=1`）。
+- **内置 `/gbx/mcp` 与统一用量接口**：托管 worker 经 `ControlGateway` 的 Streamable HTTP `/gbx/mcp` 提供 Computer Use；回合 token 消耗直接读取 ACP 运行时返回的 `PromptResponse.Usage`（不再在代理层做 token 拦截）；API 统一返回包装后的人类可读模型名、可选 `rate_multiplier`/`rate_unit`，以及只读鉴权接口 `GET /api/usage`（支持 `?provider=`、`?session=`、`?refresh=1`，返回套餐、实时额度/积分、传输状态与日志路径）。
 - **与 CLI 会话互通**：底层会话统一保存在 `~/.gbx/sessions`（浏览器时间线元数据保存在 `~/.gbx/serve/sessions/`），可直接用 `gbx --resume <id>` 在终端继续同一对话。
 
 ### 内置与独立 MCP（`gbx mcp-server`）
@@ -234,6 +234,7 @@ providers:
 | `GBX_GROK_BIN` / `GBX_GROK_DOWNLOAD_URL` | 指定本地运行时二进制路径 / 自定义下载镜像基址 |
 | `GBX_GROK_*` / `GBX_XAI_API_KEY` | 隔离后的运行时配置与会话临时回环鉴权密钥（自动清除无前缀 `GROK_*` / `XAI_API_KEY`） |
 | `GBX_CONTROL_BASE_URL` | 回环控制面地址（`http://127.0.0.1:<port>/gbx/v1`） |
+| `GBX_PROVIDER_NAME` | 启动时传给运行时的当前激活 Provider 名称（用于首轮即精确归因 `<provider> / <模型名>`） |
 | `GBX_BUILTIN_MCP_URL` / `GBX_BUILTIN_MCP_NAME` | 内置回环 Streamable HTTP MCP 地址与服务名（默认 `gbx-computer-use`） |
 | `GBX_NO_COMPUTER_USE=1` | 全局关闭内置桌面/移动端 Computer Use |
 | `GBX_LANG` | 覆盖 CLI 与运行时 TUI 语言（`zh` / `zh-TW` / `en`） |
@@ -358,34 +359,34 @@ Managed `gbx-runtime-gb` launches connect to `gbx`'s `127.0.0.1` `ControlGateway
 - **`/provider <provider> [model] [effort] [--save]`** (alias `/p`; `/provider` or `/provider list` to list):
   - **3-stage interactive chained picker** mirroring `/model`: **Pick provider** → **Pick model** (wrapped human-facing display names) → **Pick reasoning effort** (`Esc` steps back).
   - Displays provider-advertised credit usage multipliers (`0.3×`, `2×`, `8×`, `0× (free)` for Qoder/Kiro; omitted cleanly when absent; also in `/model` and `/helper-model`).
-  - Hot-switches the active provider runtime in-process without restarting the session while preserving cumulative token totals; `--save` (or `-s` / `--persist`) persists `active_provider` to `~/.gbx/config.yaml`.
+  - Hot-switches the active provider runtime in-process without restarting the session while the runtime preserves cumulative token accounting attributed per `<provider> / <model>`; `--save` (or `-s` / `--persist`) persists `active_provider` to `~/.gbx/config.yaml`.
 - **`/usage` & `/session-info`**:
-  - `/usage` displays provider plan and live quotas/credits, authoritative cumulative proxy token totals (input, output, cache read/write, requests, prompt cache hit %, per-model breakdown), and proxy log path. Supports **Qoder OAuth** (live Plan/Team & Add-on credits + status-bar indicator), **OpenRouter** (auto-detected by host), **NewAPI / OneAPI** (`usage.type: newapi|oneapi`), **custom quota URLs** (`usage.type: custom`), and manual `usage:` YAML config.
-  - `/session-info` augments session metadata with active `gbx` `Provider`, `Plan`, `Cache Hit`, and `GBX Proxy Log`.
+  - `/usage` combines: (1) provider metadata, live quotas/credits, transport status, and proxy log path from `gbx`'s `GET /gbx/v1/usage` — supporting **Qoder OAuth** (live Plan/Team & Add-on credits + status-bar indicator), **OpenRouter** (auto-detected by host), **NewAPI / OneAPI** (`usage.type: newapi|oneapi`), **custom quota URLs** (`usage.type: custom`), and manual `usage:` YAML config; and (2) runtime-tracked session token totals, prompt cache hit %, and per-`<provider> / <display model>` breakdown directly from `gbx-runtime-gb` (`gbx`'s `ControlGateway` no longer intercepts or aggregates Grok Build token/cache-hit counts).
+  - `/session-info` augments session metadata with active `gbx` `Provider`, `Plan`, runtime-computed `Cache Hit`, and `GBX Proxy Log`.
 - **`/helper-model [show|clear|<role> <model|clear>|<model>] [--save]`** (per-role helper routing):
   - The runtime tags outgoing requests with `x-gbx-role` (`main`, `summary`, `compact`, `classifier`, `subagent`). `ControlGateway` routes `summary`, `compact`, and `classifier` to `helperModels.<role>` (falling back to global `helperModel`), routes `subagent` only when `helperModels.subagent` is explicitly set, and never rewrites `main`.
 - **`/log [on|off|info|debug|path]`**: inspects or dynamically toggles live proxy session logging (`on` aliases `debug`) without restarting (`/transcript` remains canonical).
 - **Context-window & modality switch guard**: before `/model` or `/provider` switches in an active session, checks current context usage against the target model's threshold (default `85%`) and image-modality compatibility; when triggered, prompts with **Compact then switch** (auto-resuming after `/compact`), **Switch anyway**, or **Cancel**.
 - **Live retry spinner, prompt cache hit pill & 429/quota/401 recovery**:
-  - Polls `GET /gbx/v1/status` every 1s only while a turn is running (zero idle polling) to surface proxy `retrying` / `switching_account` progress in the turn spinner; proxied responses also attach `X-GBX-Cache-Hit-Pct` and `X-GBX-Retry-Count`, and prompt cache hits (>0%) appear in the status bar (`cache N%` / `缓存 N%`), `/usage`, and `/session-info`.
+  - Polls `GET /gbx/v1/status` every 1s only while a turn is running (zero idle polling) to surface proxy `retrying` / `switching_account` progress in the turn spinner (proxied responses also attach `X-GBX-Retry-Count`); prompt cache hit rates (>0%) are computed directly by the runtime and shown in the status bar (`cache N%` / `缓存 N%`), `/usage`, and `/session-info`.
   - On `rate_limit` (`429`), `quota_exceeded`, or `auth_expired` (`401`) turn errors, shows an actionable recovery banner listing ready alternative providers and `/provider <name>` hints without losing the session.
 - **Bilingual TUI & multi-directory skills**: automatically injects `GBX_LANG` (`zh` / `en`) and `GBX_SKILLS_DIRS` (default `~/.gbx/skills`, `~/.agents/skills`, `~/.grok/skills`) with deduplicated project-first discovery.
 
 #### Unified post-exit summary
 
-The legacy pre-launch `Using provider ...` stderr banner is removed. On quit, `gbx-runtime-gb` writes exit metadata (including active model ID and wrapped display name) to `GBX_EXIT_META_FILE` and suppresses duplicate stderr lines so `gbx` prints one unified footer using wrapped display model names everywhere (silenced under `--json` / `--output-format json`):
+The legacy pre-launch `Using provider ...` stderr banner is removed. On quit, `gbx-runtime-gb` writes exit metadata (including active model ID, wrapped display name, and runtime-tracked `usage` totals with per-`<provider> / <model>` wrapped display names) to `GBX_EXIT_META_FILE` and suppresses duplicate stderr lines so `gbx` renders one unified footer directly from the runtime payload (zero proxy token interception; silenced under `--json` / `--output-format json`):
 
 ```text
 ── gbx ─────────────────────────────────────────────────
   Title:    Session title
   Provider: qoder (Sonus)
-  Tokens:   12.4K in · 2.5K out · 4.0K cache (3 reqs)
+  Tokens:   12.4K in (4.0K cached) · 2.5K out (3 reqs)
   Resume:   gbx --resume <id>
   Log:      ~/.gbx/logs/gbx-debug-grok_<id>.log
 ────────────────────────────────────────────────────────
 ```
 
-> When launched via `gbx --provider <name>` or hot-switched via `/provider` without `--save`, `Resume:` automatically emits `gbx --provider <name> --resume <id>`.
+> Multi-model sessions and sessions hot-switched across `/provider` also display per-`<provider> / <display model>` breakdown rows; when launched via `gbx --provider <name>` or switched via `/provider` without `--save`, `Resume:` automatically emits `gbx --provider <name> --resume <id>`.
 
 ### IDE integration (`gbx acp`)
 
@@ -414,7 +415,7 @@ gbx serve status / gbx serve stop
 Provides streaming chat, tool approvals, project file & Git panels, isolated session Git worktrees, web terminal (`--no-shell` to disable), sandbox control (`--sandbox workspace|off`), and provider / OAuth / cloud sync settings. Listens strictly on `127.0.0.1` (or a `0600` Unix `--socket`); common flags: `-p`, `-w`/`--workspace`, `--workspace-root`, `-m`/`--model`, `--effort`, `--port`, `--no-open`, `--no-computer-use`.
 
 - **Persistent ACP worker pool**: pools long-lived ACP workers keyed by workspace, sandbox profile, and Computer Use policy — reusing warm workers across multi-turn conversations without respawning or replaying `session/load`, keeping MCP servers connected across turns, hot-switching managed providers in-place, and recovering transparently from crashes via `session/load`.
-- **Built-in `/gbx/mcp` & unified usage**: managed workers expose built-in Computer Use over `ControlGateway`'s Streamable HTTP `/gbx/mcp`; WebUI APIs surface wrapped model display names, optional `rate_multiplier`/`rate_unit`, and the read-only authenticated `GET /api/usage` endpoint (`?provider=`, `?session=`, `?refresh=1`).
+- **Built-in `/gbx/mcp` & unified usage**: managed workers expose built-in Computer Use over `ControlGateway`'s Streamable HTTP `/gbx/mcp`; per-turn token usage is read directly from ACP runtime `PromptResponse.Usage` (zero proxy token interception); WebUI APIs surface wrapped model display names, optional `rate_multiplier`/`rate_unit`, and the read-only authenticated `GET /api/usage` endpoint (`?provider=`, `?session=`, `?refresh=1`, returning provider plan, live quotas/credits, transport status, and proxy log path).
 - **CLI session interoperability**: agent sessions live in shared `~/.gbx/sessions` (WebUI timeline metadata in `~/.gbx/serve/sessions/`), so browser conversations resume seamlessly in the terminal via `gbx --resume <id>`.
 
 ### Built-in & standalone MCP (`gbx mcp-server`)
@@ -477,6 +478,7 @@ providers:
 | `GBX_GROK_BIN` / `GBX_GROK_DOWNLOAD_URL` | Override runtime executable path / pinned release download mirror base URL |
 | `GBX_GROK_*` / `GBX_XAI_API_KEY` | Isolated runtime config & ephemeral per-session loopback bearer key (unprefixed `GROK_*` / `XAI_API_KEY` are scrubbed) |
 | `GBX_CONTROL_BASE_URL` | Loopback control gateway base URL (`http://127.0.0.1:<port>/gbx/v1`) |
+| `GBX_PROVIDER_NAME` | Initial active provider name passed at launch so the runtime attributes `<provider> / <model>` from turn 1 |
 | `GBX_BUILTIN_MCP_URL` / `GBX_BUILTIN_MCP_NAME` | Built-in loopback Streamable HTTP MCP endpoint & name (default `gbx-computer-use`) |
 | `GBX_NO_COMPUTER_USE=1` | Disable built-in desktop/mobile Computer Use globally |
 | `GBX_LANG` | Override CLI & runtime TUI language (`zh` / `zh-TW` / `en`) |
