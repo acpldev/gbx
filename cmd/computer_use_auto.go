@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/mcpserver"
 	toml "github.com/pelletier/go-toml/v2"
 )
 
@@ -43,7 +44,35 @@ func computerUseBackgroundOnlyByEnv() bool {
 	}
 }
 
+// newBuiltinComputerUseMCPServer constructs an in-process Computer-Use-only
+// MCP server for mounting on ControlGateway (/gbx/mcp), avoiding ~/.grok/config.toml
+// mutation and per-session stdio subprocess spawning for managed launches.
+// Returns (nil, nil) when GBX_NO_COMPUTER_USE is enabled.
+func newBuiltinComputerUseMCPServer() (*mcpserver.Server, error) {
+	if computerUseDisabledByEnv() {
+		return nil, nil
+	}
+	bgOnly := computerUseBackgroundOnlyByEnv()
+	return mcpserver.New(mcpserver.Config{
+		LockWorkspaces:       true,
+		ComputerUseOnly:      true,
+		ComputerUseOnlySet:   true,
+		EnableComputerUse:    true,
+		EnableComputerUseSet: true,
+		BackgroundOnly:       bgOnly,
+		BackgroundOnlySet:    true,
+		ServeURL:             strings.TrimSpace(os.Getenv(envMCPServeURL)),
+		ServeToken:           strings.TrimSpace(os.Getenv(envMCPServeToken)),
+		ServeSocket:          strings.TrimSpace(os.Getenv(envMCPServeSocket)),
+		Version:              Version,
+		Quiet:                true,
+	})
+}
+
 func resolveGrokConfigPath() (string, error) {
+	if grokHome := strings.TrimSpace(os.Getenv("GBX_GROK_HOME")); grokHome != "" {
+		return filepath.Join(grokHome, "config.toml"), nil
+	}
 	if grokHome := strings.TrimSpace(os.Getenv("GROK_HOME")); grokHome != "" {
 		return filepath.Join(grokHome, "config.toml"), nil
 	}

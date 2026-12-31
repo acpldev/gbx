@@ -3,12 +3,14 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
 
 	"github.com/acpldev/gbx/internal/groklaunch"
 	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/mcpserver"
 	"github.com/acpldev/gbx/internal/oauthproxy"
 	"github.com/acpldev/gbx/internal/process"
 	"github.com/acpldev/gbx/internal/provider"
@@ -177,11 +179,6 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 	}
 	subcmd, infoOnly := inspectGrokInvocation(args)
 	args = applyGrokBypassMode(args, cfg.BypassMode)
-	if !localOnly {
-		// Best-effort zero-config registration of built-in desktop/mobile
-		// Computer Use for terminal Grok Build sessions.
-		_ = ensureGrokComputerUseConfig()
-	}
 	var gbxGrokHome string
 	if !infoOnly {
 		shareAuth := native || subcmd == "login" || subcmd == "logout"
@@ -192,10 +189,24 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 		}
 	}
 	if native || localOnly {
+		if native && !localOnly {
+			// Best-effort zero-config registration of built-in desktop/mobile
+			// Computer Use only for native Grok Build launches without ControlGateway.
+			_ = ensureGrokComputerUseConfig()
+		}
 		cmd := process.Command(grokPath, args...)
 		cmd.Env = groklaunch.WithNoUpdateEnv(os.Environ())
 		if gbxGrokHome != "" {
-			cmd.Env = withEnvOverride(cmd.Env, "GROK_HOME", gbxGrokHome)
+			cmd.Env = groklaunch.WithGrokHome(cmd.Env, gbxGrokHome)
+		}
+		cmd.Env = withEnvOverride(cmd.Env, "GBX_RESUME_CMD", "gbx")
+		var exitMetaPath string
+		if !localOnly && !infoOnly {
+			if path, merr := groklaunch.CreateExitMetaFile("native"); merr == nil {
+				exitMetaPath = path
+				defer os.Remove(exitMetaPath)
+				cmd.Env = groklaunch.WithExitMetaFile(cmd.Env, exitMetaPath)
+			}
 		}
 		if computerUseDisabledByEnv() {
 			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
@@ -203,16 +214,42 @@ func runGrokAgentWithOptions(cfg *provider.Config, name string, explicitProvider
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		return groklaunch.RunCommand(cmd)
+		runErr := groklaunch.RunCommand(cmd)
+		if exitMetaPath != "" && !groklaunch.ShouldSilenceBanner(args) {
+			if summary := groklaunch.FormatExitSummary(groklaunch.ExitSummaryInput{
+				Meta:      groklaunch.ReadExitMetaFile(exitMetaPath),
+				ResumeCmd: "gbx",
+			}); summary != "" {
+				fmt.Fprint(os.Stderr, summary)
+			}
+		}
+		return runErr
 	}
 	oauthproxy.ConfigureLogLevel(configuredLogLevel(cfg.LogLevel))
-	defer func() {
-		if logPath := oauthproxy.LogFilePath(); logPath != "" {
-			fmt.Fprintf(os.Stderr, "\n[gbx log] run finished · file: %s\n", logPath)
-			oauthproxy.CloseLog()
+	defer oauthproxy.CloseLog()
+	resumeCmd := "gbx"
+	if explicitProvider && strings.TrimSpace(p.Name) != "" {
+		resumeCmd = "gbx --provider " + p.Name
+	}
+	var mcpSrv *mcpserver.Server
+	var mcpHandler http.Handler
+	if !computerUseDisabledByEnv() {
+		var mcpErr error
+		mcpSrv, mcpErr = newBuiltinComputerUseMCPServer()
+		if mcpErr != nil {
+			fmt.Fprintf(os.Stderr, "gbx: start builtin computer-use MCP: %v\n", mcpErr)
+		} else if mcpSrv != nil {
+			defer mcpSrv.Close()
+			mcpHandler = mcpSrv.HTTPHandler()
 		}
-	}()
-	return groklaunch.RunWithProfile(grokPath, p, gbxGrokHome, args)
+	}
+	return groklaunch.RunWithOptions(grokPath, p, groklaunch.PrepareOptions{
+		Profile:        gbxGrokHome,
+		ResumeCmd:      resumeCmd,
+		EnableControl:  true,
+		MCPHandler:     mcpHandler,
+		BuiltinMCPName: grokComputerUseServerName,
+	}, args)
 }
 
 func withEnvOverride(env []string, key, value string) []string {
@@ -251,6 +288,7 @@ type preparedGrokACP struct {
 	grokHome        string
 	bypassEnabled   bool
 	managedProvider bool
+	control         *groklaunch.ControlGateway
 	cleanup         func()
 }
 
@@ -277,16 +315,16 @@ func prepareGrokACP(ctx context.Context, name string, grokArgs []string, sharedS
 			"Grok Build CLI not found. Install Grok Build first (https://x.ai/cli)",
 		))
 	}
-	_ = ensureGrokComputerUseConfig()
 	acpGrokHome, homeErr := resolveACPGrokHome(sharedSessions, native)
 	if homeErr != nil {
 		fmt.Fprintf(os.Stderr, "gbx acp: prepare ~/.gbx/sessions: %v\n", homeErr)
 	}
 	if native {
+		_ = ensureGrokComputerUseConfig()
 		cmd := process.Command(grokPath, grokArgs...)
 		cmd.Env = groklaunch.WithNoUpdateEnv(os.Environ())
 		if acpGrokHome != "" {
-			cmd.Env = withEnvOverride(cmd.Env, "GROK_HOME", acpGrokHome)
+			cmd.Env = groklaunch.WithGrokHome(cmd.Env, acpGrokHome)
 		}
 		if computerUseDisabledByEnv() {
 			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
@@ -308,13 +346,35 @@ func prepareGrokACP(ctx context.Context, name string, grokArgs []string, sharedS
 		return nil, err
 	}
 	oauthproxy.ConfigureLogLevel(configuredLogLevel(cfg.LogLevel))
-	launch, err := groklaunch.PrepareWithProfile(ctx, grokPath, p, acpGrokHome)
+	var mcpSrv *mcpserver.Server
+	var mcpHandler http.Handler
+	if !computerUseDisabledByEnv() {
+		var mcpErr error
+		mcpSrv, mcpErr = newBuiltinComputerUseMCPServer()
+		if mcpErr != nil {
+			fmt.Fprintf(os.Stderr, "gbx acp: start builtin computer-use MCP: %v\n", mcpErr)
+		} else if mcpSrv != nil {
+			mcpHandler = mcpSrv.HTTPHandler()
+		}
+	}
+	launch, err := groklaunch.PrepareWithOptions(ctx, grokPath, p, groklaunch.PrepareOptions{
+		Profile:        acpGrokHome,
+		EnableControl:  true,
+		MCPHandler:     mcpHandler,
+		BuiltinMCPName: grokComputerUseServerName,
+	})
 	if err != nil {
+		if mcpSrv != nil {
+			mcpSrv.Close()
+		}
 		oauthproxy.CloseLog()
 		return nil, err
 	}
 	cleanup := func() {
 		launch.Close()
+		if mcpSrv != nil {
+			mcpSrv.Close()
+		}
 		oauthproxy.CloseLog()
 	}
 	cmd := launch.Command(grokArgs...)
@@ -327,6 +387,7 @@ func prepareGrokACP(ctx context.Context, name string, grokArgs []string, sharedS
 		grokHome:        acpGrokHome,
 		bypassEnabled:   cfg.BypassMode,
 		managedProvider: true,
+		control:         launch.Control,
 		cleanup:         cleanup,
 	}, nil
 }

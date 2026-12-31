@@ -14,17 +14,21 @@ type fakeGrokTrace struct {
 	AuthContents string
 	ListURL      string
 	AuthProvider string
+	ControlURL   string
+	ResumeCmd    string
 }
 
 func main() {
 	trace := fakeGrokTrace{
 		Args:         os.Args[1:],
-		GrokBase:     os.Getenv("GROK_MODELS_BASE_URL"),
-		XAIKey:       os.Getenv("XAI_API_KEY"),
-		GrokCfg:      os.Getenv("GROK_CONFIG"),
-		GrokAuth:     os.Getenv("GROK_AUTH_PATH"),
-		ListURL:      os.Getenv("GROK_MODELS_LIST_URL"),
-		AuthProvider: os.Getenv("GROK_AUTH_PROVIDER_COMMAND"),
+		GrokBase:     os.Getenv("GBX_GROK_MODELS_BASE_URL"),
+		XAIKey:       os.Getenv("GBX_XAI_API_KEY"),
+		GrokCfg:      os.Getenv("GBX_GROK_CONFIG"),
+		GrokAuth:     os.Getenv("GBX_GROK_AUTH_PATH"),
+		ListURL:      os.Getenv("GBX_GROK_MODELS_LIST_URL"),
+		AuthProvider: os.Getenv("GBX_GROK_AUTH_PROVIDER_COMMAND"),
+		ControlURL:   os.Getenv("GBX_CONTROL_BASE_URL"),
+		ResumeCmd:    os.Getenv("GBX_RESUME_CMD"),
 	}
 	if trace.GrokAuth != "" {
 		raw, err := os.ReadFile(trace.GrokAuth)

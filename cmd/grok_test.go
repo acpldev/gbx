@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,7 +79,7 @@ func TestRunGrokAgentLaunchesLoopbackRuntimeAndForwardsArgs(t *testing.T) {
 	})
 	tracePath := useFakeGrok(t)
 	t.Setenv("XAI_API_KEY", "ambient-xai-key")
-	t.Setenv("GROK_MODELS_BASE_URL", "https://ambient.invalid/v1")
+	t.Setenv("GBX_GROK_MODELS_BASE_URL", "https://ambient.invalid/v1")
 
 	if err := runGrok([]string{"--agent", "fixture", "-p", "hello grok"}, ""); err != nil {
 		t.Fatalf("runGrok: %v", err)
@@ -236,8 +238,8 @@ func TestLeadingProviderPreservesGrokArguments(t *testing.T) {
 func TestLegacyDefaultAccountRequiresExplicitSwitch(t *testing.T) {
 	saveGrokFixture(t, &provider.Config{ActiveProvider: provider.DefaultProvider, LegacyClaudeDefault: "old"})
 	trace := useFakeGrok(t)
-	t.Setenv("GROK_MODELS_BASE_URL", "https://native.invalid/v1")
-	t.Setenv("GROK_AUTH_PATH", "")
+	t.Setenv("GBX_GROK_MODELS_BASE_URL", "https://native.invalid/v1")
+	t.Setenv("GBX_GROK_AUTH_PATH", "")
 	if err := runGrok(nil, ""); err == nil || !strings.Contains(err.Error(), "gbx use default") {
 		t.Fatalf("retired default account: %v", err)
 	}
@@ -293,7 +295,7 @@ func TestLocalGrokSubcommandsSkipProxyStartup(t *testing.T) {
 		},
 	})
 	tracePath := useFakeGrok(t)
-	t.Setenv("GROK_MODELS_BASE_URL", "https://ambient.invalid/v1")
+	t.Setenv("GBX_GROK_MODELS_BASE_URL", "https://ambient.invalid/v1")
 
 	if err := runGrok([]string{"--debug", "mcp", "list"}, ""); err != nil {
 		t.Fatalf("runGrok(mcp list): %v", err)
@@ -309,5 +311,112 @@ func TestLocalGrokSubcommandsSkipProxyStartup(t *testing.T) {
 	// Explicit invalid --provider must still fail even on a local subcommand.
 	if err := runGrok([]string{"mcp", "list"}, "missing-provider"); err == nil {
 		t.Fatal("expected explicit missing --provider to fail")
+	}
+}
+
+func envLookup(env []string, key string) string {
+	val := ""
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok && strings.EqualFold(k, key) {
+			val = v
+		}
+	}
+	return val
+}
+
+func TestManagedGrokAndACPMountBuiltinMCPWithoutMutatingConfigTOML(t *testing.T) {
+	saveGrokFixture(t, &provider.Config{
+		ActiveProvider: "gw",
+		Providers: map[string]provider.Provider{
+			"gw": {
+				Name:     "gw",
+				Type:     "openai",
+				Endpoint: "https://gw.invalid/v1",
+				APIKey:   "upstream-secret",
+				Model:    "gpt-5.4",
+			},
+		},
+	})
+	_ = useFakeGrok(t)
+
+	fakeSelf := filepath.Join(t.TempDir(), "gbx")
+	if err := os.WriteFile(fakeSelf, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prevBin := computerUseAutoBinary
+	computerUseAutoBinary = func() string { return fakeSelf }
+	t.Cleanup(func() { computerUseAutoBinary = prevBin })
+
+	grokCfgDir := t.TempDir()
+	t.Setenv("GROK_HOME", grokCfgDir)
+	t.Setenv("GBX_GROK_HOME", "")
+	t.Setenv(envNoComputerUse, "")
+
+	// 1. Managed CLI launch must NOT create ~/.grok/config.toml.
+	if err := runGrok([]string{"-p", "hello"}, ""); err != nil {
+		t.Fatalf("runGrok managed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(grokCfgDir, "config.toml")); !os.IsNotExist(err) {
+		t.Fatalf("managed CLI launch mutated config.toml (stat err=%v)", err)
+	}
+
+	// 2. Managed ACP launch exposes prep.control, mounts /gbx/mcp, sets GBX_BUILTIN_MCP_URL, and does NOT mutate config.toml.
+	prep, err := prepareGrokACP(context.Background(), "gw", []string{"agent"}, false)
+	if err != nil {
+		t.Fatalf("prepareGrokACP managed: %v", err)
+	}
+	defer prep.cleanup()
+	if _, err := os.Stat(filepath.Join(grokCfgDir, "config.toml")); !os.IsNotExist(err) {
+		t.Fatalf("managed ACP launch mutated config.toml (stat err=%v)", err)
+	}
+	if prep.control == nil {
+		t.Fatal("expected preparedGrokACP.control to be non-nil for managed provider")
+	}
+	mcpURL := envLookup(prep.cmd.Env, "GBX_BUILTIN_MCP_URL")
+	mcpName := envLookup(prep.cmd.Env, "GBX_BUILTIN_MCP_NAME")
+	if mcpURL == "" || mcpURL != prep.control.BuiltinMCPURL() {
+		t.Fatalf("GBX_BUILTIN_MCP_URL = %q, want %q", mcpURL, prep.control.BuiltinMCPURL())
+	}
+	if mcpName != grokComputerUseServerName {
+		t.Fatalf("GBX_BUILTIN_MCP_NAME = %q, want %q", mcpName, grokComputerUseServerName)
+	}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, mcpURL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`))
+	req.Header.Set("Authorization", "Bearer "+prep.control.APIKey())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", mcpURL, err)
+	}
+	sid := resp.Header.Get("Mcp-Session-Id")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || sid == "" {
+		t.Fatalf("ACP /gbx/mcp initialize status=%d sid=%q", resp.StatusCode, sid)
+	}
+
+	// 3. Managed ACP launch with GBX_NO_COMPUTER_USE=1 skips mounting /gbx/mcp.
+	t.Setenv(envNoComputerUse, "1")
+	disabledPrep, err := prepareGrokACP(context.Background(), "gw", []string{"agent"}, false)
+	if err != nil {
+		t.Fatalf("prepareGrokACP disabled CUA: %v", err)
+	}
+	defer disabledPrep.cleanup()
+	if disabledPrep.control == nil || disabledPrep.control.BuiltinMCPURL() != "" {
+		t.Fatalf("expected BuiltinMCPURL empty when %s=1, got control=%v url=%q", envNoComputerUse, disabledPrep.control, disabledPrep.control.BuiltinMCPURL())
+	}
+	if got := envLookup(disabledPrep.cmd.Env, "GBX_BUILTIN_MCP_URL"); got != "" {
+		t.Fatalf("expected GBX_BUILTIN_MCP_URL omitted when %s=1, got %q", envNoComputerUse, got)
+	}
+
+	// 4. Native default ACP launch still registers config.toml for stock Grok Build without ControlGateway.
+	t.Setenv(envNoComputerUse, "")
+	nativePrep, err := prepareGrokACP(context.Background(), provider.DefaultProvider, []string{"agent"}, false)
+	if err != nil {
+		t.Fatalf("prepareGrokACP native: %v", err)
+	}
+	defer nativePrep.cleanup()
+	if nativePrep.control != nil {
+		t.Fatalf("expected native ACP control to be nil")
+	}
+	if _, err := os.Stat(filepath.Join(grokCfgDir, "config.toml")); err != nil {
+		t.Fatalf("expected native ACP launch to create config.toml, stat err=%v", err)
 	}
 }

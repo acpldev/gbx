@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,5 +128,34 @@ func TestUpsertGrokComputerUseTOMLEdgeCases(t *testing.T) {
 		strings.ReplaceAll(newBin, `\`, `\\`) + "\", args = [\"mcp-server\"], enabled = false } }\n"
 	if gotInline, changedInline := upsertGrokComputerUseTOML(inlineTable, newBin); changedInline || gotInline != inlineTable {
 		t.Fatalf("expected inline table untouched, got changed=%v:\n%s", changedInline, gotInline)
+	}
+}
+
+func TestNewBuiltinComputerUseMCPServer(t *testing.T) {
+	t.Setenv(envNoComputerUse, "1")
+	disabledSrv, err := newBuiltinComputerUseMCPServer()
+	if err != nil || disabledSrv != nil {
+		t.Fatalf("expected (nil, nil) when %s=1, got srv=%v err=%v", envNoComputerUse, disabledSrv, err)
+	}
+
+	t.Setenv(envNoComputerUse, "")
+	t.Setenv(envCUABackgroundOnly, "1")
+	srv, err := newBuiltinComputerUseMCPServer()
+	if err != nil || srv == nil {
+		t.Fatalf("newBuiltinComputerUseMCPServer: srv=%v err=%v", srv, err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.HTTPHandler())
+	defer ts.Close()
+
+	initResp, err := ts.Client().Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := initResp.Header.Get("Mcp-Session-Id")
+	initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK || sid == "" {
+		t.Fatalf("builtin MCP initialize status=%d sid=%q", initResp.StatusCode, sid)
 	}
 }
