@@ -129,6 +129,11 @@ type Server struct {
 	cancel context.CancelFunc
 
 	runtimePool *runtimePool
+	workerPool  *workerPool
+
+	usageGatewaysMu sync.Mutex
+	usageGateways   map[string]*cachedUsageGateway
+	usageFetcher    func(ctx context.Context, p provider.Provider, refresh bool) groklaunch.UsageResponse
 
 	defaultsMu       sync.RWMutex
 	defaults         metaDefaults
@@ -190,13 +195,14 @@ type metaDefaults struct {
 
 // ProviderInfo is one selectable provider, as the browser sees it.
 type ProviderInfo struct {
-	Name         string        `json:"name"`
-	IsDefault    bool          `json:"isDefault"`
-	Models       []string      `json:"models"`
-	DefaultModel string        `json:"defaultModel,omitempty"`
-	EffortLevel  string        `json:"effortLevel,omitempty"`
-	Active       bool          `json:"active,omitempty"`
-	ModelChoices []ModelChoice `json:"modelChoices,omitempty"`
+	Name             string        `json:"name"`
+	IsDefault        bool          `json:"isDefault"`
+	Models           []string      `json:"models"`
+	DefaultModel     string        `json:"defaultModel,omitempty"`
+	DefaultModelName string        `json:"defaultModelName,omitempty"`
+	EffortLevel      string        `json:"effortLevel,omitempty"`
+	Active           bool          `json:"active,omitempty"`
+	ModelChoices     []ModelChoice `json:"modelChoices,omitempty"`
 }
 
 // SessionView is a conversation as the browser sees it. Running is known only
@@ -320,6 +326,12 @@ func New(cfg Config) (*Server, error) {
 		mcpMobileBackend:          cfg.MCPMobileBackend,
 	}
 	server.initMCPBridge(cfg)
+	if cfg.Launch == nil {
+		wp := newWorkerPool(max(concurrency*2, defaultWorkerPoolMaxSize), defaultWorkerPoolIdleTTL, server.spawnPooledWorker)
+		wp.cuaPolicyFor = server.workerCUAPolicyKey
+		server.workerPool = wp
+		runner.workerPool = wp
+	}
 	runner.OnRuntimeCatalog = server.recordProviderCatalog
 	defProvider := strings.TrimSpace(cfg.DefaultProvider)
 	// Turns ask before tools as the terminal would, unless gbx's bypass mode
@@ -411,8 +423,12 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	s.logins.mu.Unlock()
 	s.closeTerminals()
-	s.closeMCPCUA()
 	defer func() {
+		if s.workerPool != nil {
+			s.workerPool.Close()
+		}
+		s.closeUsageGateways()
+		s.closeMCPCUA()
 		if s.runtimePool != nil {
 			s.runtimePool.Close()
 		}
@@ -448,6 +464,7 @@ func (s *Server) Handler() http.Handler {
 	handleFunc("/api/config/providers/", s.authenticated(s.handleConfigProvider))
 	handleFunc("/api/sessions", s.authenticated(s.handleSessions))
 	handleFunc("/api/capabilities", s.authenticated(s.handleCapabilities))
+	handleFunc("/api/usage", s.authenticated(s.handleUsage))
 	handleFunc("/api/workspaces", s.authenticated(s.handleWorkspaces))
 	handleFunc("/api/workspaces/", s.authenticated(s.handleWorkspaces))
 	handleFunc("/api/directories", s.authenticated(s.handleDirectories))
@@ -719,12 +736,13 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 		p := cfg.Providers[name]
 		choices := s.modelChoicesForProvider(name, p)
 		providers = append(providers, ProviderInfo{
-			Name:         name,
-			Models:       modelsOfChoices(choices),
-			DefaultModel: p.DefaultModel,
-			EffortLevel:  strings.TrimSpace(p.EffortLevel),
-			Active:       name == cfg.ActiveProvider,
-			ModelChoices: choices,
+			Name:             name,
+			Models:           modelsOfChoices(choices),
+			DefaultModel:     p.DefaultModel,
+			DefaultModelName: resolveDefaultModelDisplayName(p.DefaultModel, choices, p.ModelLabels),
+			EffortLevel:      strings.TrimSpace(p.EffortLevel),
+			Active:           name == cfg.ActiveProvider,
+			ModelChoices:     choices,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"providers": providers, "current": cfg.ActiveProvider})
@@ -1238,6 +1256,13 @@ func (s *Server) sessionMCPServers() []acp.McpServer {
 
 func (s *Server) startMessageTurn(ctx context.Context, session *Session, text string, attachments []Attachment, now bool) (*TurnHandle, error) {
 	meta := session.Meta()
+	var mcpServers []acp.McpServer
+	// Managed pooled workers mount built-in Computer Use directly on
+	// ControlGateway (/gbx/mcp) via GBX_BUILTIN_MCP_URL; keep the stdio
+	// fallback only for native default launches or custom injected launchers.
+	if s.workerPool == nil || isNativeProvider(meta.Provider) {
+		mcpServers = s.sessionMCPServers()
+	}
 	spec := LaunchSpec{
 		Provider:           meta.Provider,
 		Subscription:       s.isSubscription(meta.Provider),
@@ -1246,7 +1271,7 @@ func (s *Server) startMessageTurn(ctx context.Context, session *Session, text st
 		Workspace:          meta.Workspace,
 		Resume:             meta.AgentSessionID,
 		Sandbox:            sessionSandbox(meta),
-		MCPServers:         s.sessionMCPServers(),
+		MCPServers:         mcpServers,
 		DisableComputerUse: !s.computerUse,
 		Prompt:             text,
 		// An empty mode follows the server default.

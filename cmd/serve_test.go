@@ -145,6 +145,15 @@ func TestServeCommandSocketLifecycle(t *testing.T) {
 	if !strings.Contains(string(body), `"gbx-computer-use"`) {
 		t.Fatalf("computer-use flag did not surface gbx-computer-use in /api/capabilities: %s", body)
 	}
+	usageResp, err := client.Get("http://127.0.0.1/api/usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageBody, err := io.ReadAll(usageResp.Body)
+	_ = usageResp.Body.Close()
+	if err != nil || usageResp.StatusCode != http.StatusOK || !strings.Contains(string(usageBody), `"provider"`) {
+		t.Fatalf("GET /api/usage over socket = %d: %s (%v)", usageResp.StatusCode, usageBody, err)
+	}
 	if !strings.Contains(stderr.String(), "sandbox") && !strings.Contains(stderr.String(), "沙盒") {
 		t.Fatalf("off flag omitted warning: %q", stderr.String())
 	}

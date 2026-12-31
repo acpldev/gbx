@@ -99,6 +99,8 @@ type Runner struct {
 	// turn preparation so /api/config and /api/providers/{name}/models stay fresh.
 	OnRuntimeCatalog func(name string, models []string, labels map[string]string, details map[string]protocol.ModelInfo)
 
+	workerPool *workerPool
+
 	sem chan struct{}
 
 	mu sync.Mutex
@@ -153,12 +155,12 @@ func applyWorkspaceSandboxEnv(env []string, workspace, sandbox string) []string 
 	out := make([]string, 0, len(env)+1)
 	for _, entry := range env {
 		key, _, ok := strings.Cut(entry, "=")
-		if ok && strings.EqualFold(key, "GROK_SANDBOX") {
+		if ok && (strings.EqualFold(key, "GBX_GROK_SANDBOX") || strings.EqualFold(key, "GROK_SANDBOX")) {
 			continue
 		}
 		out = append(out, entry)
 	}
-	return append(out, "GROK_SANDBOX="+profile)
+	return append(out, "GBX_GROK_SANDBOX="+profile)
 }
 
 func applyComputerUseEnv(env []string, disable bool) []string {
@@ -395,6 +397,15 @@ func pickManagedEffort(levels []string, target string) string {
 	return levels[0]
 }
 
+func usageFromTotals(totals []oauthproxy.UsageModelTotals) Usage {
+	var out Usage
+	for _, item := range totals {
+		out.InputTokens += item.InputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		out.OutputTokens += item.OutputTokens
+	}
+	return out
+}
+
 func usageFromRuntime(rt *oauthproxy.Runtime) Usage {
 	if rt == nil {
 		return Usage{}
@@ -403,12 +414,7 @@ func usageFromRuntime(rt *oauthproxy.Runtime) Usage {
 	if !ok {
 		return Usage{}
 	}
-	var out Usage
-	for _, item := range totals {
-		out.InputTokens += item.InputTokens + item.CacheReadTokens + item.CacheWriteTokens
-		out.OutputTokens += item.OutputTokens
-	}
-	return out
+	return usageFromTotals(totals)
 }
 
 // buildArgs is the Grok Build ACP command line for one turn.
@@ -495,11 +501,25 @@ type turn struct {
 	reaped     bool
 	// cancelRequested records a user stop so the exit is not reported as a crash.
 	cancelRequested bool
-	mu              sync.Mutex
+	// pooled marks a turn executing on a persistent ACP worker.
+	pooled         bool
+	promptDone     chan struct{}
+	promptDoneOnce sync.Once
+	forceKill      func()
+	workerKilled   bool
+	mu             sync.Mutex
 
 	stdin   io.Closer
 	closed  bool
 	pending map[string]pendingPermission
+}
+
+func (e *turn) markPromptDone() {
+	e.promptDoneOnce.Do(func() {
+		if e.promptDone != nil {
+			close(e.promptDone)
+		}
+	})
 }
 
 func (e *turn) triggerAbort() {
@@ -820,6 +840,10 @@ func (t *Timeline) launch(r *Runner, session *Session, entry *turn, spec LaunchS
 		return fail(nil, err)
 	}
 
+	if r.workerPool != nil {
+		return t.launchPooled(r, session, entry, spec, blocks, ctx, cancel, relinquish)
+	}
+
 	var fallbackUsage func() Usage
 	spec.runtimeUsage = &fallbackUsage
 	var routeDefaults acpRouteDefaults
@@ -901,11 +925,67 @@ func (t *Timeline) cancelEntry(entry *turn, force bool) {
 	sessionID := entry.sessionID
 	cmd := entry.cmd
 	cancel := entry.cancel
+	pooled := entry.pooled
+	promptDone := entry.promptDone
+	forceKill := entry.forceKill
 	entry.mu.Unlock()
 	if alreadyRequested && !force {
 		return
 	}
 	entry.triggerAbort()
+	if pooled {
+		if conn != nil && sessionID != "" {
+			go func() {
+				cancelCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+				defer stop()
+				_ = conn.Cancel(cancelCtx, acp.CancelNotification{SessionId: sessionID})
+				waitTimer := time.NewTimer(workerCancelGrace)
+				defer waitTimer.Stop()
+				select {
+				case <-promptDone:
+					return
+				case <-entry.done:
+					return
+				case <-waitTimer.C:
+				}
+				entry.mu.Lock()
+				entry.workerKilled = true
+				fk := entry.forceKill
+				entry.mu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+				if fk != nil {
+					fk()
+				}
+			}()
+			return
+		}
+		if cancel != nil {
+			cancel()
+		}
+		if forceKill != nil {
+			go func() {
+				waitTimer := time.NewTimer(workerCancelGrace)
+				defer waitTimer.Stop()
+				select {
+				case <-promptDone:
+					return
+				case <-entry.done:
+					return
+				case <-waitTimer.C:
+				}
+				entry.mu.Lock()
+				entry.workerKilled = true
+				fk := entry.forceKill
+				entry.mu.Unlock()
+				if fk != nil {
+					fk()
+				}
+			}()
+		}
+		return
+	}
 	if conn != nil && sessionID != "" {
 		go func() {
 			cancelCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1012,7 +1092,7 @@ func (t *Timeline) pump(
 			return fmt.Errorf("unsupported Grok Build ACP protocol version %d", info.ProtocolVersion)
 		}
 		client.seedSlashCommands(slashCommandsFromInitMeta(info.Meta))
-		if hasNonEmptyEnv(entry.cmd.Env, "XAI_API_KEY") && supportsAPIKeyAuth(info.AuthMethods) {
+		if (hasNonEmptyEnv(entry.cmd.Env, "GBX_XAI_API_KEY") || hasNonEmptyEnv(entry.cmd.Env, "XAI_API_KEY")) && supportsAPIKeyAuth(info.AuthMethods) {
 			if _, err := conn.Authenticate(setupCtx, acp.AuthenticateRequest{
 				MethodId: "xai.api_key",
 				Meta:     map[string]any{"headless": true},
@@ -1310,9 +1390,9 @@ func applyACPSessionMode(ctx context.Context, conn *acp.ClientSideConnection, se
 // effort onto the ACP session. Grok Build's session/load restores the saved
 // session's Turn-1 model and effort over CLI -m / --reasoning-effort, so
 // resumed turns must apply session/set_config_option explicitly.
-func applyACPSessionRoute(ctx context.Context, conn *acp.ClientSideConnection, sessionID acp.SessionId, options []acp.SessionConfigOption, model, effort string, resumed bool) {
+func applyACPSessionRoute(ctx context.Context, conn *acp.ClientSideConnection, sessionID acp.SessionId, options []acp.SessionConfigOption, model, effort string, resumed bool) []acp.SessionConfigOption {
 	if conn == nil || sessionID == "" {
-		return
+		return options
 	}
 	setOption := func(configID, value string) ([]acp.SessionConfigOption, bool) {
 		optCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1349,12 +1429,17 @@ func applyACPSessionRoute(ctx context.Context, conn *acp.ClientSideConnection, s
 		if sel := findSelectConfigOption(options, "reasoning_effort"); sel != nil {
 			target := matchAllowedEffort(selectableConfigValues(sel), effort)
 			if target != "" && !strings.EqualFold(string(sel.CurrentValue), target) {
-				_, _ = setOption("reasoning_effort", target)
+				if updated, ok := setOption("reasoning_effort", target); ok && len(updated) > 0 {
+					options = updated
+				}
 			}
 		} else if resumed && len(options) == 0 {
-			_, _ = setOption("reasoning_effort", effort)
+			if updated, ok := setOption("reasoning_effort", effort); ok && len(updated) > 0 {
+				options = updated
+			}
 		}
 	}
+	return options
 }
 
 func findSelectConfigOption(options []acp.SessionConfigOption, id string) *acp.SessionConfigOptionSelect {
@@ -1581,11 +1666,31 @@ type acpTurnClient struct {
 	contextWindow int64
 	// lastContext is the newest reported size, re-published with the window.
 	lastContext int64
+	// emittedContent records whether this turn has already emitted visible
+	// assistant output, tool events, or permission prompts so crash recovery
+	// never replays a turn after partial output.
+	emittedContent bool
+}
+
+func (c *acpTurnClient) hasEmittedContent() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.emittedContent
 }
 
 func (c *acpTurnClient) appendEventsLocked(events []translatedEvent) {
+	hasContent := false
 	for _, ev := range events {
+		switch ev.kind {
+		case EventToken, EventThinking, EventToolUse, EventToolResult, EventTask, EventPermission:
+			hasContent = true
+		}
 		_, _ = c.session.Append(ev.kind, ev.payload)
+	}
+	if hasContent {
+		c.mu.Lock()
+		c.emittedContent = true
+		c.mu.Unlock()
 	}
 }
 
@@ -1830,6 +1935,17 @@ func (c *acpTurnClient) RequestPermission(ctx context.Context, req acp.RequestPe
 	requestID := uuid.NewString()
 	payload, pending := buildPermissionRequest(requestID, req)
 
+	if mode == "bypassPermissions" && payload.ToolName != "AskUserQuestion" {
+		if opt := firstNonEmpty(string(pending.allowOnce), string(pending.allowAlways)); opt != "" {
+			return acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{
+				Selected: &acp.RequestPermissionOutcomeSelected{
+					Outcome:  "selected",
+					OptionId: acp.PermissionOptionId(opt),
+				},
+			}}, nil
+		}
+	}
+
 	if mode == "acceptEdits" &&
 		req.ToolCall.Kind != nil && *req.ToolCall.Kind == acp.ToolKindEdit &&
 		payload.ToolName != "ExitPlanMode" && payload.ToolName != "AskUserQuestion" &&
@@ -1853,6 +1969,9 @@ func (c *acpTurnClient) RequestPermission(ctx context.Context, req acp.RequestPe
 	c.entry.pending[requestID] = pending
 	c.entry.mu.Unlock()
 
+	c.mu.Lock()
+	c.emittedContent = true
+	c.mu.Unlock()
 	_, _ = c.session.Append(EventPermission, payload)
 
 	withdraw := func() {

@@ -57,17 +57,18 @@ type DefaultView struct {
 
 // ProviderView is one provider with its credential masked.
 type ProviderView struct {
-	Name          string `json:"name"`
-	Type          string `json:"type"`
-	Endpoint      string `json:"endpoint"`
-	APIKey        string `json:"apiKey"`
-	HasKey        bool   `json:"hasKey"`
-	OAuthProvider string `json:"oauthProvider,omitempty"`
-	EffortLevel   string `json:"effortLevel,omitempty"`
-	Models        string `json:"models,omitempty"`
-	DefaultModel  string `json:"defaultModel,omitempty"`
-	FastMode      bool   `json:"fastMode,omitempty"`
-	ContextPreset string `json:"contextPreset,omitempty"`
+	Name             string `json:"name"`
+	Type             string `json:"type"`
+	Endpoint         string `json:"endpoint"`
+	APIKey           string `json:"apiKey"`
+	HasKey           bool   `json:"hasKey"`
+	OAuthProvider    string `json:"oauthProvider,omitempty"`
+	EffortLevel      string `json:"effortLevel,omitempty"`
+	Models           string `json:"models,omitempty"`
+	DefaultModel     string `json:"defaultModel,omitempty"`
+	DefaultModelName string `json:"defaultModelName,omitempty"`
+	FastMode         bool   `json:"fastMode,omitempty"`
+	ContextPreset    string `json:"contextPreset,omitempty"`
 	// ContextWindow is the window a Balanced preset caps every model to; zero
 	// for Default, where a model's [1m] marker decides.
 	ContextWindow int  `json:"contextWindow,omitempty"`
@@ -553,6 +554,10 @@ func (s *Server) invalidateProviderCatalog(name string) {
 	if s.runtimePool != nil {
 		s.runtimePool.Invalidate(name)
 	}
+	if s.workerPool != nil {
+		s.workerPool.InvalidateProvider(name)
+	}
+	s.invalidateUsageGateway(name)
 }
 
 func (s *Server) invalidateAllProviderCatalogs() {
@@ -566,6 +571,10 @@ func (s *Server) invalidateAllProviderCatalogs() {
 	if s.runtimePool != nil {
 		s.runtimePool.InvalidateAll()
 	}
+	if s.workerPool != nil {
+		s.workerPool.InvalidateAll()
+	}
+	s.closeUsageGateways()
 }
 
 func (s *Server) cachedProviderCatalog(name string) (providerRuntimeCatalog, bool) {
@@ -949,9 +958,12 @@ func (s *Server) configView() (ConfigView, error) {
 type ModelChoice struct {
 	Value          string   `json:"value"`
 	Label          string   `json:"label"`
+	DisplayName    string   `json:"displayName,omitempty"`
 	SupportsEffort bool     `json:"supportsEffort"`
 	EffortLevels   []string `json:"effortLevels,omitempty"`
 	DefaultEffort  string   `json:"defaultEffort,omitempty"`
+	RateMultiplier *float64 `json:"rate_multiplier,omitempty"`
+	RateUnit       string   `json:"rate_unit,omitempty"`
 }
 
 func (s *Server) modelChoicesForProvider(name string, p provider.Provider) []ModelChoice {
@@ -1030,8 +1042,19 @@ func modelChoicesWithCatalog(p provider.Provider, cached *providerRuntimeCatalog
 		}
 
 		choice := ModelChoice{Value: value, Label: value}
-		if rawLabel != "" && !strings.EqualFold(rawLabel, value) {
-			choice.Label = rawLabel + " (" + value + ")"
+		if rawLabel != "" {
+			if !strings.EqualFold(rawLabel, value) {
+				choice.Label = rawLabel + " (" + value + ")"
+				choice.DisplayName = rawLabel
+			} else if rawLabel != value {
+				choice.Label = rawLabel
+				choice.DisplayName = rawLabel
+			}
+		}
+		if hasDetail && detail.RateMultiplier != nil {
+			rate := *detail.RateMultiplier
+			choice.RateMultiplier = &rate
+			choice.RateUnit = strings.TrimSpace(detail.RateUnit)
 		}
 
 		supports, levels, resolvedDefault := oauthproxy.ResolveGrokModelEffort(index, mdProviderID, value, rawLabel, detail, hasDetail)
@@ -1077,22 +1100,48 @@ func providerView(cfg *provider.Config, name string, p provider.Provider) Provid
 	return providerViewWithChoices(cfg, name, p, modelChoices(p))
 }
 
+func resolveDefaultModelDisplayName(defaultModel string, choices []ModelChoice, labels map[string]string) string {
+	raw := strings.TrimSpace(defaultModel)
+	if raw == "" {
+		return ""
+	}
+	bare := strings.TrimSpace(stripOneM(raw))
+	for _, choice := range choices {
+		if strings.EqualFold(choice.Value, raw) || (bare != "" && strings.EqualFold(choice.Value, bare)) {
+			if name := strings.TrimSpace(choice.DisplayName); name != "" {
+				return name
+			}
+			break
+		}
+	}
+	if name := lookupCaseInsensitiveLabel(labels, raw); name != "" && name != raw && name != bare {
+		return name
+	}
+	if bare != "" && bare != raw {
+		if name := lookupCaseInsensitiveLabel(labels, bare); name != "" && name != raw && name != bare {
+			return name
+		}
+	}
+	return ""
+}
+
 func providerViewWithChoices(cfg *provider.Config, name string, p provider.Provider, choices []ModelChoice) ProviderView {
 	return ProviderView{
-		Name:          name,
-		Type:          provider.EffectiveType(p),
-		Endpoint:      p.Endpoint,
-		APIKey:        maskKey(p.APIKey),
-		HasKey:        strings.TrimSpace(p.APIKey) != "",
-		OAuthProvider: p.OAuthProvider,
-		EffortLevel:   p.EffortLevel,
-		Models:        p.Model,
-		DefaultModel:  p.DefaultModel,
-		FastMode:      p.FastMode,
-		ContextPreset: p.ContextPreset,
-		ContextWindow: presetContextWindow(p),
-		Active:        cfg.ActiveProvider == name,
-		ModelChoices:  choices,
+		Name:             name,
+		Type:             provider.EffectiveType(p),
+		Endpoint:         p.Endpoint,
+		APIKey:           maskKey(p.APIKey),
+		HasKey:           strings.TrimSpace(p.APIKey) != "",
+		OAuthProvider:    p.OAuthProvider,
+		EffortLevel:      p.EffortLevel,
+		Models:           p.Model,
+		DefaultModel:     p.DefaultModel,
+		DefaultModelName: resolveDefaultModelDisplayName(p.DefaultModel, choices, p.ModelLabels),
+		FastMode:         p.FastMode,
+		ContextPreset:    p.ContextPreset,
+		ContextWindow:    presetContextWindow(p),
+		Active:           cfg.ActiveProvider == name,
+		ModelChoices:     choices,
 	}
 }
 

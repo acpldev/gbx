@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -15,22 +18,31 @@ import (
 )
 
 type fakeACPAgent struct {
-	conn       *acp.AgentSideConnection
-	cancelOnce sync.Once
-	cancelled  chan struct{}
+	conn *acp.AgentSideConnection
 
-	mu          sync.Mutex
-	sessionMeta map[string]any
-	mcpServers  []acp.McpServer
-	modes       []string
-	configCalls []string
+	mu              sync.Mutex
+	cancelled       chan struct{}
+	cancelRequested bool
+	sessionMeta     map[string]any
+	mcpServers      []acp.McpServer
+	modes           []string
+	configCalls     []string
+	initCount       int
+	newSessionCount int
+	loadCount       int
+	promptCount     int
+	reloadCalls     []map[string]any
+	reloadMCPCalls  int
 }
 
 func newFakeACPAgent() *fakeACPAgent {
-	return &fakeACPAgent{cancelled: make(chan struct{})}
+	return &fakeACPAgent{}
 }
 
 func (a *fakeACPAgent) Initialize(_ context.Context, _ acp.InitializeRequest) (acp.InitializeResponse, error) {
+	a.mu.Lock()
+	a.initCount++
+	a.mu.Unlock()
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		AgentCapabilities: acp.AgentCapabilities{
@@ -52,12 +64,14 @@ func (a *fakeACPAgent) Logout(_ context.Context, _ acp.LogoutRequest) (acp.Logou
 
 func (a *fakeACPAgent) NewSession(ctx context.Context, params acp.NewSessionRequest) (acp.NewSessionResponse, error) {
 	a.mu.Lock()
+	a.newSessionCount++
 	a.sessionMeta = params.Meta
 	a.mcpServers = append([]acp.McpServer(nil), params.McpServers...)
+	seq := a.newSessionCount
 	a.mu.Unlock()
 	sid := os.Getenv("GBX_WEBUI_HELPER_SESSION_ID")
 	if sid == "" {
-		sid = "grok-1"
+		sid = fmt.Sprintf("grok-%d", seq)
 	}
 	if cmds := os.Getenv("GBX_WEBUI_HELPER_COMMANDS"); cmds != "" {
 		var list []acp.AvailableCommand
@@ -78,6 +92,7 @@ func (a *fakeACPAgent) NewSession(ctx context.Context, params acp.NewSessionRequ
 
 func (a *fakeACPAgent) LoadSession(ctx context.Context, params acp.LoadSessionRequest) (acp.LoadSessionResponse, error) {
 	a.mu.Lock()
+	a.loadCount++
 	a.sessionMeta = params.Meta
 	a.mcpServers = append([]acp.McpServer(nil), params.McpServers...)
 	a.mu.Unlock()
@@ -108,7 +123,16 @@ func (a *fakeACPAgent) LoadSession(ctx context.Context, params acp.LoadSessionRe
 }
 
 func (a *fakeACPAgent) Cancel(_ context.Context, _ acp.CancelNotification) error {
-	a.cancelOnce.Do(func() { close(a.cancelled) })
+	a.mu.Lock()
+	a.cancelRequested = true
+	if a.cancelled != nil {
+		select {
+		case <-a.cancelled:
+		default:
+			close(a.cancelled)
+		}
+	}
+	a.mu.Unlock()
 	return nil
 }
 
@@ -158,8 +182,27 @@ func (a *fakeACPAgent) SetSessionMode(_ context.Context, req acp.SetSessionModeR
 	return acp.SetSessionModeResponse{}, nil
 }
 
-func (a *fakeACPAgent) HandleExtensionMethod(_ context.Context, method string, _ json.RawMessage) (any, error) {
-	if method == "_x.ai/mcp/list" {
+func (a *fakeACPAgent) HandleExtensionMethod(_ context.Context, method string, params json.RawMessage) (any, error) {
+	switch method {
+	case "_x.ai/gbx/reload_provider_models", "x.ai/gbx/reload_provider_models":
+		if os.Getenv("GBX_WEBUI_HELPER_NO_HOT_RELOAD") == "1" {
+			return nil, acp.NewMethodNotFound(method)
+		}
+		var parsed map[string]any
+		_ = json.Unmarshal(params, &parsed)
+		a.mu.Lock()
+		a.reloadCalls = append(a.reloadCalls, parsed)
+		a.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	case "_x.ai/gbx/reload_mcp", "x.ai/gbx/reload_mcp":
+		if os.Getenv("GBX_WEBUI_HELPER_NO_HOT_RELOAD") == "1" {
+			return nil, acp.NewMethodNotFound(method)
+		}
+		a.mu.Lock()
+		a.reloadMCPCalls++
+		a.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	case "_x.ai/mcp/list":
 		switch os.Getenv("GBX_WEBUI_HELPER_MCP") {
 		case "1":
 			return map[string]any{
@@ -227,6 +270,69 @@ func (a *fakeACPAgent) promptBackgroundSubagents(ctx context.Context, sid acp.Se
 }
 
 func (a *fakeACPAgent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.PromptResponse, error) {
+	a.mu.Lock()
+	a.promptCount++
+	turnNum := a.promptCount
+	cancelCh := make(chan struct{})
+	if a.cancelRequested {
+		close(cancelCh)
+		a.cancelRequested = false
+	}
+	a.cancelled = cancelCh
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.cancelled = nil
+		a.cancelRequested = false
+		a.mu.Unlock()
+	}()
+
+	if crashTurn, err := strconv.Atoi(os.Getenv("GBX_WEBUI_HELPER_CRASH_ON_TURN")); err == nil && crashTurn > 0 && turnNum == crashTurn {
+		_, _ = os.Stderr.WriteString("simulated worker crash on turn\n")
+		os.Exit(1)
+	}
+	if sleepTurn, err := strconv.Atoi(os.Getenv("GBX_WEBUI_HELPER_SLEEP_ON_TURN")); err == nil && sleepTurn > 0 && turnNum == sleepTurn {
+		select {
+		case <-cancelCh:
+			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
+		case <-ctx.Done():
+			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
+		case <-time.After(30 * time.Second):
+		}
+	}
+	if os.Getenv("GBX_WEBUI_HELPER_STATS") == "1" {
+		a.mu.Lock()
+		payload := map[string]any{
+			"pid":              os.Getpid(),
+			"init_count":       a.initCount,
+			"new_count":        a.newSessionCount,
+			"load_count":       a.loadCount,
+			"prompt_count":     a.promptCount,
+			"session_id":       string(params.SessionId),
+			"reload_calls":     append([]map[string]any(nil), a.reloadCalls...),
+			"reload_mcp_calls": a.reloadMCPCalls,
+			"config_calls":     append([]string(nil), a.configCalls...),
+			"modes":            append([]string(nil), a.modes...),
+			"mcp_servers":      append([]acp.McpServer(nil), a.mcpServers...),
+			"builtin_mcp_url":  os.Getenv("GBX_BUILTIN_MCP_URL"),
+			"builtin_mcp_name": os.Getenv("GBX_BUILTIN_MCP_NAME"),
+			"no_computer_use":  os.Getenv("GBX_NO_COMPUTER_USE"),
+			"grok_home":        os.Getenv("GBX_GROK_HOME"),
+			"sandbox":          os.Getenv("GBX_GROK_SANDBOX"),
+		}
+		a.mu.Unlock()
+		if os.Getenv("GBX_WEBUI_HELPER_PROBE_MCP") == "1" {
+			if mcpURL := strings.TrimSpace(os.Getenv("GBX_BUILTIN_MCP_URL")); mcpURL != "" {
+				payload["mcp_probe"] = probeBuiltinMCP(mcpURL, os.Getenv("GBX_XAI_API_KEY"))
+			}
+		}
+		encoded, _ := json.Marshal(payload)
+		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: params.SessionId,
+			Update:    acp.UpdateAgentMessageText(string(encoded)),
+		})
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
 	if os.Getenv("GBX_WEBUI_HELPER_ECHO_MCP") == "1" {
 		a.mu.Lock()
 		servers := append([]acp.McpServer(nil), a.mcpServers...)
@@ -383,7 +489,7 @@ func (a *fakeACPAgent) Prompt(ctx context.Context, params acp.PromptRequest) (ac
 
 	if os.Getenv("GBX_WEBUI_HELPER_SLEEP") != "" {
 		select {
-		case <-a.cancelled:
+		case <-cancelCh:
 			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
 		case <-ctx.Done():
 			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
@@ -516,6 +622,68 @@ func (a *fakeACPAgent) Prompt(ctx context.Context, params acp.PromptRequest) (ac
 		StopReason: acp.StopReasonEndTurn,
 		Usage:      usage,
 	}, nil
+}
+
+func probeBuiltinMCP(mcpURL, apiKey string) map[string]any {
+	out := map[string]any{}
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Unauthenticated POST must fail with 401.
+	unauthReq, _ := http.NewRequest(http.MethodPost, mcpURL, bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}`))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	if resp, err := client.Do(unauthReq); err == nil {
+		out["unauth_status"] = resp.StatusCode
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+
+	// 2. Authenticated initialize -> 200 OK with Mcp-Session-Id.
+	initReq, _ := http.NewRequest(http.MethodPost, mcpURL, bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}`))
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Authorization", "Bearer "+apiKey)
+	initResp, err := client.Do(initReq)
+	if err != nil {
+		out["error"] = err.Error()
+		return out
+	}
+	initBody, _ := io.ReadAll(initResp.Body)
+	_ = initResp.Body.Close()
+	out["init_status"] = initResp.StatusCode
+	sid := initResp.Header.Get("Mcp-Session-Id")
+	out["session_id"] = sid
+	if initResp.StatusCode != http.StatusOK || sid == "" {
+		out["init_body"] = string(initBody)
+		return out
+	}
+
+	// 3. Authenticated tools/list -> returns Computer Use tools.
+	listReq, _ := http.NewRequest(http.MethodPost, mcpURL, bytes.NewBufferString(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
+	listReq.Header.Set("Content-Type", "application/json")
+	listReq.Header.Set("Authorization", "Bearer "+apiKey)
+	listReq.Header.Set("Mcp-Session-Id", sid)
+	listResp, err := client.Do(listReq)
+	if err != nil {
+		out["error"] = err.Error()
+		return out
+	}
+	listBody, _ := io.ReadAll(listResp.Body)
+	_ = listResp.Body.Close()
+	out["list_status"] = listResp.StatusCode
+	var rpc struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(listBody, &rpc) == nil {
+		names := make([]string, 0, len(rpc.Result.Tools))
+		for _, tool := range rpc.Result.Tools {
+			names = append(names, tool.Name)
+		}
+		out["tools"] = names
+	}
+	return out
 }
 
 func main() {

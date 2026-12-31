@@ -13,8 +13,11 @@ import (
 	"github.com/acpldev/gbx/internal/fsutil"
 )
 
-// grokConfigDir is where Grok Build keeps its user files: GROK_HOME, else ~/.grok.
+// grokConfigDir is where the runtime keeps its user files: GBX_GROK_HOME, else ~/.grok.
 func grokConfigDir() string {
+	if dir := os.Getenv("GBX_GROK_HOME"); dir != "" {
+		return dir
+	}
 	if dir := os.Getenv("GROK_HOME"); dir != "" {
 		return dir
 	}

@@ -112,8 +112,9 @@ func newServeCommand() *cobra.Command {
 常驻后台模式（gbx serve start / status / stop）：
   gbx serve start 在后台常驻运行，关闭浏览器不会停止服务，直到手动执行 gbx serve stop。
 
-每一个回合起一个新的 Grok Build ACP 进程，并用 LoadSession 续接同一会话，因此 Provider、模型、推理强度（effort）和权限模式
-在回合边界生效；停止当前回合会立即取消 ACP 请求并回收进程。会话历史存放在 ~/.gbx/serve/sessions/<id>/，重启后仍在。
+受管 Provider 使用持久化的 Grok Build ACP 工作进程池与内置流式 HTTP Computer Use（/gbx/mcp），
+多回合对话直接复用预热会话与 MCP 连接；回合间切换受管 Provider、模型、推理强度（effort）和权限模式时可原地热切换，
+停止当前回合会立即发送 ACP 取消请求。会话同时写入 ~/.gbx/sessions（支持 gbx --resume 互通）与 ~/.gbx/serve/sessions/<id>/。
 
 沙盒默认开启。--sandbox workspace|off 覆盖本次启动的新对话默认值；网页设置可修改并保存该默认值。
 服务严格绑定在回环地址 127.0.0.1（或 0600 权限的本机 Unix socket --socket）。TCP 模式默认自动生成一次性会话 token 并通过
@@ -129,9 +130,10 @@ Persistent background mode (gbx serve start / status / stop):
   gbx serve start runs detached in the background and stays alive even after closing the browser, until you run
   gbx serve stop.
 
-Every turn starts a fresh Grok Build ACP worker and resumes the conversation with LoadSession, so provider, model,
-reasoning effort, and permission mode take effect at turn boundaries. Session history lives under
-~/.gbx/serve/sessions/<id>/ and survives restarts.
+Managed providers reuse a persistent pool of warm Grok Build ACP workers with built-in Streamable HTTP Computer Use
+(/gbx/mcp), keeping sessions and MCP servers alive across turns while hot-switching managed providers, models,
+reasoning effort, and permission modes in place. Sessions interoperate via ~/.gbx/sessions (resumable with
+gbx --resume) alongside WebUI history under ~/.gbx/serve/sessions/<id>/.
 
 The OS sandbox defaults to workspace. TCP always binds 127.0.0.1 with loopback Host/Origin checks and a per-run
 random token passed via the launch URL #fragment (unless --token or GBX_SERVE_TOKEN is set). --socket serves the

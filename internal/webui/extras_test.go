@@ -270,16 +270,19 @@ func TestCleanGrokCLISubcommandEnv(t *testing.T) {
 	got := cleanGrokCLISubcommandEnv([]string{
 		"PATH=/usr/bin",
 		"GROK_CONFIG={\"bad\":1}",
-		"GROK_CONFIG_PATH=/tmp/bad.toml",
+		"GBX_GROK_CONFIG={\"bad\":1}",
+		"GBX_GROK_CONFIG_PATH=/tmp/bad.toml",
 		"GROK_DISABLE_AUTOUPDATER=0",
-		"GROK_CHANGELOG_OFFLINE=0",
-		"GROK_HOME=/tmp/gh",
+		"GBX_GROK_CHANGELOG_OFFLINE=0",
+		"GBX_GROK_HOME=/tmp/gh",
 	})
 	joined := "\n" + strings.Join(got, "\n") + "\n"
-	if strings.Contains(joined, "\nGROK_CONFIG=") || strings.Contains(joined, "\nGROK_CONFIG_PATH=") {
-		t.Fatalf("cleanGrokCLISubcommandEnv kept GROK_CONFIG: %v", got)
+	if strings.Contains(joined, "\nGROK_CONFIG=") ||
+		strings.Contains(joined, "\nGBX_GROK_CONFIG=") ||
+		strings.Contains(joined, "\nGBX_GROK_CONFIG_PATH=") {
+		t.Fatalf("cleanGrokCLISubcommandEnv kept config env: %v", got)
 	}
-	if !strings.Contains(joined, "\nGROK_DISABLE_AUTOUPDATER=1\n") || !strings.Contains(joined, "\nGROK_CHANGELOG_OFFLINE=1\n") || !strings.Contains(joined, "\nGROK_HOME=/tmp/gh\n") {
+	if !strings.Contains(joined, "\nGBX_GROK_DISABLE_AUTOUPDATER=1\n") || !strings.Contains(joined, "\nGBX_GROK_CHANGELOG_OFFLINE=1\n") || !strings.Contains(joined, "\nGBX_GROK_HOME=/tmp/gh\n") {
 		t.Fatalf("cleanGrokCLISubcommandEnv = %v", got)
 	}
 }

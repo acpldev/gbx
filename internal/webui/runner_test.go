@@ -470,7 +470,9 @@ func TestDefaultLauncherDefaultProviderUsesGrok(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("GBX_GROK_HOME", "")
 	t.Setenv("GROK_HOME", "")
+	t.Setenv("GBX_GROK_SANDBOX", "off")
 	t.Setenv("GROK_SANDBOX", "off")
 	bin := t.TempDir()
 	// Windows resolves commands only with a PATHEXT extension.
@@ -499,15 +501,15 @@ func TestDefaultLauncherDefaultProviderUsesGrok(t *testing.T) {
 		t.Fatalf("args = %v", cmd.Args)
 	}
 	env := strings.Join(cmd.Env, "\n")
-	wantGrokHome := "GROK_HOME=" + filepath.Join(home, ".gbx", "grok")
-	if strings.Contains(env, "GROK_SANDBOX=off") || !strings.Contains(env, "GROK_SANDBOX=workspace") || !strings.Contains(env, "GROK_DISABLE_AUTOUPDATER=1") || !strings.Contains(env, wantGrokHome) || strings.Contains(env, "GROK_CONFIG=") {
+	wantGrokHome := "GBX_GROK_HOME=" + filepath.Join(home, ".gbx", "grok")
+	if strings.Contains(env, "GBX_GROK_SANDBOX=off") || !strings.Contains(env, "GBX_GROK_SANDBOX=workspace") || !strings.Contains(env, "GBX_GROK_DISABLE_AUTOUPDATER=1") || !strings.Contains(env, wantGrokHome) || strings.Contains(env, "GBX_GROK_CONFIG=") {
 		t.Fatalf("unexpected env = %s", env)
 	}
 	if target, err := os.Readlink(filepath.Join(home, ".gbx", "grok", "sessions")); err != nil || filepath.Clean(target) != filepath.Clean(filepath.Join(home, ".gbx", "sessions")) {
 		t.Fatalf("expected ~/.gbx/grok/sessions -> ~/.gbx/sessions, got (%q, %v)", target, err)
 	}
 
-	// Session worktrees with a synthesized .grok/sandbox.toml profile must select GROK_SANDBOX=gbx_worktree.
+	// Session worktrees with a synthesized .grok/sandbox.toml profile must select GBX_GROK_SANDBOX=gbx_worktree.
 	wt := t.TempDir()
 	_ = os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: /tmp/repo/.git/worktrees/w1\n"), 0o600)
 	_ = os.MkdirAll(filepath.Join(wt, ".grok"), 0o755)
@@ -517,8 +519,8 @@ func TestDefaultLauncherDefaultProviderUsesGrok(t *testing.T) {
 		t.Fatalf("DefaultLauncher(worktree): %v", err)
 	}
 	defer wtClean()
-	if !strings.Contains(strings.Join(wtCmd.Env, "\n"), "GROK_SANDBOX=gbx_worktree") {
-		t.Fatalf("expected GROK_SANDBOX=gbx_worktree in %v", wtCmd.Env)
+	if !strings.Contains(strings.Join(wtCmd.Env, "\n"), "GBX_GROK_SANDBOX=gbx_worktree") {
+		t.Fatalf("expected GBX_GROK_SANDBOX=gbx_worktree in %v", wtCmd.Env)
 	}
 
 	// LegacyClaudeDefault must refuse launching silently on default until cleared.

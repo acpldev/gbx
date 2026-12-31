@@ -454,7 +454,7 @@ func cleanGrokCLISubcommandEnv(inherited []string) []string {
 			continue
 		}
 		switch strings.ToUpper(key) {
-		case "GROK_CONFIG", "GROK_CONFIG_PATH":
+		case "GROK_CONFIG", "GROK_CONFIG_PATH", "GBX_GROK_CONFIG", "GBX_GROK_CONFIG_PATH":
 			continue
 		}
 		env = append(env, entry)
@@ -479,6 +479,16 @@ func (s *Server) runGrokMCP(w http.ResponseWriter, r *http.Request, ws Workspace
 	if err := cmd.Run(); err != nil {
 		writeError(w, http.StatusBadRequest, firstNonEmpty(redactSecrets(strings.TrimSpace(output.String())), err.Error()))
 		return
+	}
+	if s.workerPool != nil {
+		targetWS := ws.Path
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--scope" && args[i+1] == "user" {
+				targetWS = ""
+				break
+			}
+		}
+		s.workerPool.MarkMCPDirty(targetWS)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": mcpServers(r.Context(), ws)})
 }

@@ -224,8 +224,9 @@ func TestSandboxLauncherPoliciesAndProviderIsolation(t *testing.T) {
 	}
 	t.Setenv(groklaunch.BinaryEnv, bin)
 	t.Setenv("GROK_SANDBOX", "off")
+	t.Setenv("GBX_GROK_SANDBOX", "off")
 	seedConfig(t, func(c *provider.Config) {
-		c.Providers["fake"] = provider.Provider{Name: "fake", Type: "openai", Endpoint: "http://127.0.0.1:9/v1", APIKey: "fake", Model: "fake-model", Env: map[string]string{"GROK_SANDBOX": "off"}}
+		c.Providers["fake"] = provider.Provider{Name: "fake", Type: "openai", Endpoint: "http://127.0.0.1:9/v1", APIKey: "fake", Model: "fake-model", Env: map[string]string{"GBX_GROK_SANDBOX": "off"}}
 	})
 	worktree := t.TempDir()
 	_ = os.WriteFile(filepath.Join(worktree, ".git"), []byte("gitdir: /tmp/repo/.git/worktrees/test\n"), 0o600)
@@ -247,18 +248,18 @@ func TestSandboxLauncherPoliciesAndProviderIsolation(t *testing.T) {
 					}
 					var values []string
 					for _, e := range cmd.Env {
-						if strings.HasPrefix(e, "GROK_SANDBOX=") {
+						if strings.HasPrefix(e, "GBX_GROK_SANDBOX=") {
 							values = append(values, e)
 						}
 					}
 					cleanup()
-					if !slices.Equal(values, []string{"GROK_SANDBOX=" + want}) {
+					if !slices.Equal(values, []string{"GBX_GROK_SANDBOX=" + want}) {
 						t.Fatalf("%s/%s/%s = %v", name, mode, dir, values)
 					}
 					if slices.Contains(cmd.Args, "--always-approve") != (permission == "bypassPermissions") {
 						t.Fatalf("sandbox altered approvals: %v", cmd.Args)
 					}
-					if !slices.Contains(cmd.Env, "GROK_DISABLE_AUTOUPDATER=1") {
+					if !slices.Contains(cmd.Env, "GBX_GROK_DISABLE_AUTOUPDATER=1") {
 						t.Fatal("lost updater policy")
 					}
 				}
