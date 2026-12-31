@@ -291,12 +291,6 @@ func (m *AdvancedConfigModel) handleDefaultModelPickerKey(ke tui.KeyEvent) {
 			m.defaultModelCursor++
 		}
 		m.keepPickersVisible()
-	case tui.KeyTab:
-		if len(m.defaultModelFiltered) > 0 && m.defaultModelCursor >= 0 && m.defaultModelCursor < len(m.defaultModelFiltered) {
-			if choice := m.defaultModelFiltered[m.defaultModelCursor]; choice != "" {
-				m.togglePoolModelOneM(choice)
-			}
-		}
 	case tui.KeyEnter:
 		if len(m.defaultModelFiltered) > 0 && m.defaultModelCursor >= 0 && m.defaultModelCursor < len(m.defaultModelFiltered) {
 			m.applyDefaultModelChoice(m.defaultModelFiltered[m.defaultModelCursor])
@@ -648,7 +642,7 @@ func (m *AdvancedConfigModel) handleKey(ke tui.KeyEvent) {
 			return
 		}
 		switch m.currentRow() {
-		case rowSource, rowDefaultModel, rowContext, rowProtocol, rowFast, rowActive:
+		case rowSource, rowDefaultModel, rowProtocol, rowActive:
 			m.adjustReviewField(-1)
 		}
 		m.markDirty()
@@ -662,7 +656,7 @@ func (m *AdvancedConfigModel) handleKey(ke tui.KeyEvent) {
 			return
 		}
 		switch m.currentRow() {
-		case rowSource, rowDefaultModel, rowContext, rowProtocol, rowFast, rowActive:
+		case rowSource, rowDefaultModel, rowProtocol, rowActive:
 			m.adjustReviewField(1)
 		}
 		m.markDirty()
@@ -855,15 +849,12 @@ func (m *AdvancedConfigModel) handleEnter() {
 		}
 	case rowTest:
 		m.activateRow(rowTest)
-	case rowProtocol, rowFast:
+	case rowProtocol:
 		m.adjustReviewField(1)
 	case rowDefaultModel:
 		m.activateRow(rowDefaultModel)
 	case rowTestModels:
 		m.activateRow(rowTestModels)
-	case rowContext:
-		// Context & Compact is edited inline; nothing to open yet.
-		setDebugf("context row selected")
 	case rowActive:
 		m.IsActiveChosen = !m.IsActiveChosen
 		setDebugf("active choice toggled active_chosen=%t", m.IsActiveChosen)

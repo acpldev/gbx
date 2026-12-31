@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/acpldev/gbx/internal/protocol"
 	"github.com/acpldev/gbx/internal/provider"
 )
 
@@ -63,30 +62,6 @@ func TestFormatTokenCountIsReadableAndExact(t *testing.T) {
 			t.Errorf("formatTokenCount(%d) = %q, want %q", tokens, got, want)
 		}
 	}
-}
-
-func TestPrintDoctorOneMConsistencyFlagsOversigrokMarkers(t *testing.T) {
-	// The check is output-only; assert the decision inputs it depends on, so a
-	// [1m] model whose backend window is small is recognizable.
-	p := provider.Provider{
-		Model: "gpt-5.6-sol[1m],claude-sonnet-4-6[1m],gpt-5.6-luna",
-	}
-	models := oneMModelsFromProvider(p)
-	if len(models) != 2 || models[0] != "gpt-5.6-sol" || models[1] != "claude-sonnet-4-6" {
-		t.Fatalf("one-M models = %#v", models)
-	}
-	windows := map[string]int{
-		"gpt-5.6-sol":       272_000,
-		"claude-sonnet-4-6": 1_000_000,
-	}
-	if protocol.ContextWindowSuggests1M(windows["gpt-5.6-sol"]) {
-		t.Error("272K must not count as a 1M-class window")
-	}
-	if !protocol.ContextWindowSuggests1M(windows["claude-sonnet-4-6"]) {
-		t.Error("1M must count as a 1M-class window")
-	}
-	// Must not panic or warn when no catalog is available.
-	printDoctorOneMConsistency(p, nil)
 }
 
 func TestAutoClawModelAvailabilityUsesLiveLocalRuntime(t *testing.T) {

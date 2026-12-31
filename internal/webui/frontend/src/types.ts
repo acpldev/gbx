@@ -197,10 +197,6 @@ export interface ProviderView {
   models?: string;
   // Optional preferred default model ID (including [1m] if configured).
   defaultModel?: string;
-  fastMode?: boolean;
-  contextPreset?: string;
-  // The window a Balanced context preset declares; absent for Default.
-  contextWindow?: number;
   active: boolean;
   modelChoices: ModelChoice[];
 }

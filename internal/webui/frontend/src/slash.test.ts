@@ -13,7 +13,6 @@ describe("slash /effort helpers", () => {
       oauthProvider: "",
       effortLevel: "high",
       models: "claude-opus-4-6,gpt-4o",
-      contextWindow: 0,
       active: true,
       modelChoices: [
         { value: "claude-opus-4-6", label: "claude-opus-4-6", supportsEffort: true, effortLevels: ["low", "medium", "high", "max"] },

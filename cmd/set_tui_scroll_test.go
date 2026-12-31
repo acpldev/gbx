@@ -29,8 +29,8 @@ func TestCursorScrollFollowsMovement(t *testing.T) {
 		t.Fatalf("cursor at top should not scroll, offset=%d", m.scrollOffset)
 	}
 
-	// Cursor down through Models and Runtime: the window must follow.
-	for _, kind := range []configRowKind{rowTest, rowTestModels, rowContext, rowSave} {
+	// Cursor down through Models and Actions: the window must follow.
+	for _, kind := range []configRowKind{rowTest, rowDefaultModel, rowTestModels, rowActive, rowSave} {
 		m.cursor = m.mainRowIndex(kind)
 		m.keepCursorVisible()
 		line := m.cursorBodyLine(body)

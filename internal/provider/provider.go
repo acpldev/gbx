@@ -142,7 +142,7 @@ type Provider struct {
 	OAuthAccountCredential string `yaml:"oauthAccountCredential,omitempty"`
 
 	EffortLevel string `yaml:"effortLevel,omitempty"`
-	// FastMode requests priority service from GPT's Codex Responses backend.
+	// FastMode is a retained legacy setting (no longer exposed in UI/CLI).
 	FastMode bool `yaml:"fastMode,omitempty"`
 	// StatuslineDisabled is a retained legacy setting.
 	StatuslineDisabled bool `yaml:"statuslineDisabled,omitempty"`
@@ -162,7 +162,7 @@ type Provider struct {
 	// whatever they like; empty (configs saved before this field) falls back to
 	// Name, which used to be forced to the catalog ID.
 	ModelsDevProvider string `yaml:"modelsDevProvider,omitempty"`
-	// ContextPreset selects provider context window and compaction metadata.
+	// ContextPreset is a retained legacy setting (no longer exposed in UI/CLI).
 	ContextPreset string `yaml:"contextPreset,omitempty"`
 	// Usage configures optional provider plan/quota reporting for gbx-runtime-gb's /usage view.
 	Usage *UsageConfig `yaml:"usage,omitempty"`

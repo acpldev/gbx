@@ -247,7 +247,7 @@ func (m *AdvancedConfigModel) viewConnectionSection() []bodyLine {
 		// model catalog, so there is nothing left to detect.
 		return append(rows, plainBodyLines(
 			m.kvRow("Provider", span(m.p.OAuthProvider, stCyan)),
-			m.kvRow("Fast", span(providerFastSummary(*m.p), stCyan)),
+			m.kvRow(locale.T("协议", "Protocol"), span(m.getProtocol(), stAvailable)),
 			m.kvRow(locale.T("鉴权", "Auth"), span(providerAuthLabel(*m.p), stAvailable)),
 			m.localProxyRow(),
 		)...)
@@ -578,29 +578,10 @@ func (m *AdvancedConfigModel) customModelPoolRow(pool []string, ready bool) *tui
 	return line(span("  ", tui.NewStyle()), span(labelText, stPurple), span(truncateMiddle(m.modelPoolSummary(pool), budget), valStyle))
 }
 
-// viewRuntimeSection renders the Runtime block: the OAuth read-only protocol
-// display (when applicable), the Context & Compact stepper, the
-// Fast and Status Line steppers, plus the active-provider checkbox.
+// viewRuntimeSection renders the active-provider checkbox directly above the
+// Save/Cancel actions (without an empty Runtime section heading).
 func (m *AdvancedConfigModel) viewRuntimeSection() []bodyLine {
-	rows := plainBodyLines(
-		plainLine(""),
-		spanLine(locale.T("运行时", "Runtime"), stTitle),
-	)
-	ready := m.connectionReady()
-	renderEditable := func(kind configRowKind, label, value string) {
-		rows = append(rows, taggedBodyLine(m.stepperRow(label, value, ready && m.cursor == m.mainRowIndex(kind)), kind))
-	}
-	if m.usesOAuth() {
-		// OAuth subscriptions keep the read-only protocol display here: their
-		// Connection block is subscription metadata with no protocol concept.
-		rows = append(rows, plainBodyLine(m.kvRow(locale.T("协议", "Protocol"), span(m.getProtocol(), stAvailable))))
-	}
-	// Context & Compact — per-slot [1m] via Space on the model rows above; the
-	// provider-wide fallback cycles with ←→ (shown as ‹ › like other editable
-	// values).
-	renderEditable(rowContext, locale.T("上下文与压缩", "Context & Compact"), "‹ "+m.compactSummary()+" ›")
-	renderEditable(rowFast, "Fast", formatFastLabel(m.p.FastMode))
-	// place a user can keep a personal one.
+	rows := plainBodyLines(plainLine(""))
 
 	// Active checkbox.
 	activeBox := "[ ]"
@@ -979,9 +960,6 @@ func (m *AdvancedConfigModel) viewDefaultModelPicker() *tui.Element {
 				display = locale.T("自动（跟随模型池首个模型）", "Auto (follow first pool model)")
 			} else {
 				display = m.modelDisplayLabel(id)
-				if m.poolModelHasOneM(id) {
-					display += " [1m]"
-				}
 			}
 			prefix := "  "
 			prefixStyle := tui.NewStyle()
@@ -999,7 +977,7 @@ func (m *AdvancedConfigModel) viewDefaultModelPicker() *tui.Element {
 	}
 
 	root.AddChild(plainLine(""))
-	root.AddChild(spanLine(locale.T("输入过滤 · ↑↓ 选择 · tab 切换[1m] · enter 确认 · esc 取消", "type to filter · ↑↓ choose · tab toggle [1m] · enter confirm · esc cancel"), stGray))
+	root.AddChild(spanLine(locale.T("输入过滤 · ↑↓ 选择 · enter 确认 · esc 取消", "type to filter · ↑↓ choose · enter confirm · esc cancel"), stGray))
 	return m.wrapPicker(root)
 }
 

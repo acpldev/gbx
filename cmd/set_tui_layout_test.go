@@ -51,23 +51,23 @@ func TestTruncateMiddleEmoji(t *testing.T) {
 	}
 }
 
-func TestReviewShowsFastStatus(t *testing.T) {
+func TestReviewOmitsFastRow(t *testing.T) {
 	chatgpt := providerFrom("gpt", "https://api.openai.com/v1", "openai_responses")
 	chatgpt.OAuthProvider = "gpt"
 	chatgpt.FastMode = true
 	m := NewAdvancedConfigModel(&chatgpt)
 	enterDetectedReview(m, "m")
-	view := renderView(t, m)
-	if !strings.Contains(view, "Fast") || !strings.Contains(view, "‹ On ›") {
-		t.Fatalf("review page missing Fast=on: %q", view)
+	view := stripANSI(renderView(t, m))
+	if strings.Contains(view, "Fast") {
+		t.Fatalf("OAuth review page should omit removed Fast row:\n%s", view)
 	}
 
-	off := providerFrom("plain", "https://example.com/v1", "openai")
-	m = NewAdvancedConfigModel(&off)
+	plain := providerFrom("plain", "https://example.com/v1", "openai")
+	m = NewAdvancedConfigModel(&plain)
 	enterDetectedReview(m, "m")
-	view = renderView(t, m)
-	if !strings.Contains(view, "Fast") || !strings.Contains(view, "‹ Off ›") {
-		t.Fatalf("review page missing Fast=off: %q", view)
+	view = stripANSI(renderView(t, m))
+	if strings.Contains(view, "Fast") {
+		t.Fatalf("Custom review page should omit removed Fast row:\n%s", view)
 	}
 }
 
@@ -95,13 +95,13 @@ func providerFrom(name, endpoint, typ string) provider.Provider {
 }
 
 // enterDetectedReview puts a model into the post-detection state: a populated
-// pool, discovered flag set, and the cursor on Context & Compact.
+// pool, discovered flag set, and the cursor on Default Model.
 func enterDetectedReview(m *AdvancedConfigModel, models ...string) *AdvancedConfigModel {
 	m.live().modelPool = append([]string(nil), models...)
 	m.live().modelPoolFromDiscovery = true
 	m.p.Model = strings.Join(models, ",")
 	if len(models) > 0 {
-		if idx := m.mainRowIndex(rowContext); idx >= 0 {
+		if idx := m.mainRowIndex(rowDefaultModel); idx >= 0 {
 			m.cursor = idx
 		}
 	}
@@ -150,23 +150,20 @@ func TestReviewFitsCommonTerminalHeights(t *testing.T) {
 	}
 }
 
-func TestPage2MapsOldContextPresetToDefault(t *testing.T) {
+func TestReviewOmitsObsoleteContextAndFastRows(t *testing.T) {
 	p := provider.Provider{
-		Type:     "openai_responses",
-		Endpoint: "https://example.test/v1",
-		Env: map[string]string{
-			maxContextTokensEnv:  "300000",
-			autoCompactWindowEnv: "200000",
-		},
+		Type:          "openai_responses",
+		Endpoint:      "https://example.test/v1",
+		ContextPreset: provider.ContextPresetNameBalanced500K,
+		FastMode:      true,
 	}
 	m := NewAdvancedConfigModel(&p)
-	if m.live().compactPreset != compactPresetDefault {
-		t.Fatalf("compact preset = %v, want Default", m.live().compactPreset)
-	}
-	// The legacy preset is dropped, not surfaced, so the saved provider clears the
-	// stale context env on apply.
-	if !hasUnsupportedContextConfig(*m.p) {
-		t.Fatal("old compact env should be retired on save")
+	enterDetectedReview(m, "gpt-5.4")
+	view := stripANSI(renderView(t, m))
+	for _, removed := range []string{"Context & Compact", "上下文与压缩", "Balanced 500K", "Balanced 800K", "Fast", "Runtime", "运行时"} {
+		if strings.Contains(view, removed) {
+			t.Fatalf("review page must omit removed %q:\n%s", removed, view)
+		}
 	}
 }
 
@@ -601,21 +598,17 @@ func TestModelsDevRefreshKeepsPoolOnFetchError(t *testing.T) {
 	}
 }
 
-// TestProtocolMovedOutOfRuntime verifies the fine-grained Protocol row now lives
-// in the Connection section (before Auto Configure) and no longer renders in the
-// Runtime section.
+// TestProtocolLivesInConnectionSection verifies the fine-grained Protocol row
+// lives in the Connection section (before Auto Configure) and no obsolete
+// Runtime heading renders below Models.
 func TestProtocolMovedOutOfRuntime(t *testing.T) {
 	m := NewAdvancedConfigModel(&provider.Provider{Type: "openai", Endpoint: "https://example.test/v1"})
 	if m.mainRowIndex(rowProtocol) >= m.mainRowIndex(rowTest) {
 		t.Fatalf("Protocol (%d) should precede Auto Configure (%d)", m.mainRowIndex(rowProtocol), m.mainRowIndex(rowTest))
 	}
-	view := renderView(t, m)
-	idx := strings.Index(view, locale.T("运行时", "Runtime"))
-	if idx < 0 {
-		t.Fatalf("Runtime heading missing from view")
-	}
-	if strings.Contains(view[idx:], "Protocol") {
-		t.Fatalf("Runtime section still renders a Protocol row:\n%s", view[idx:])
+	view := stripANSI(renderView(t, m))
+	if strings.Contains(view, locale.T("运行时", "Runtime")) {
+		t.Fatalf("obsolete Runtime heading still renders:\n%s", view)
 	}
 }
 
@@ -770,7 +763,7 @@ func TestDefaultModelStepperAndPickerFlow(t *testing.T) {
 		t.Fatalf("after wrapping Left, DefaultModel = %q, want empty (auto)", m.p.DefaultModel)
 	}
 
-	// Open picker overlay via Enter, filter, Tab toggle [1m], Enter confirm.
+	// Open picker overlay via Enter, filter, Enter confirm.
 	m.handleKey(tui.KeyEvent{Key: tui.KeyEnter})
 	if !m.defaultModelPicker {
 		t.Fatal("Enter on rowDefaultModel did not open defaultModelPicker")
@@ -781,16 +774,12 @@ func TestDefaultModelStepperAndPickerFlow(t *testing.T) {
 	if len(m.defaultModelFiltered) != 1 || m.defaultModelFiltered[0] != "beta-2" {
 		t.Fatalf("filtered = %v, want [beta-2]", m.defaultModelFiltered)
 	}
-	m.handleKey(tui.KeyEvent{Key: tui.KeyTab})
-	if !m.poolModelHasOneM("beta-2") {
-		t.Fatal("Tab inside defaultModelPicker did not toggle [1m]")
-	}
 	m.handleKey(tui.KeyEvent{Key: tui.KeyEnter})
 	if m.defaultModelPicker {
 		t.Fatal("Enter inside defaultModelPicker did not close picker")
 	}
-	if m.p.DefaultModel != "beta-2[1m]" {
-		t.Fatalf("confirmed DefaultModel = %q, want beta-2[1m]", m.p.DefaultModel)
+	if m.p.DefaultModel != "beta-2" {
+		t.Fatalf("confirmed DefaultModel = %q, want beta-2", m.p.DefaultModel)
 	}
 
 	// Reset to Auto inside picker.
@@ -804,11 +793,11 @@ func TestDefaultModelStepperAndPickerFlow(t *testing.T) {
 		t.Fatalf("reset to Auto DefaultModel = %q, want empty", m.p.DefaultModel)
 	}
 
-	// Re-detection preserves surviving DefaultModel (with [1m]) and clears dropped ones.
+	// Re-detection preserves surviving DefaultModel and clears dropped ones.
 	m.p.DefaultModel = "beta-2"
 	m.applyModelDetectionResult("openai", "alpha-1,beta-2", p.Endpoint, nil)
-	if m.p.DefaultModel != "beta-2[1m]" {
-		t.Fatalf("surviving DefaultModel = %q, want beta-2[1m]", m.p.DefaultModel)
+	if m.p.DefaultModel != "beta-2" {
+		t.Fatalf("surviving DefaultModel = %q, want beta-2", m.p.DefaultModel)
 	}
 	m.applyModelDetectionResult("openai", "alpha-1,delta-4", p.Endpoint, nil)
 	if m.p.DefaultModel != "" {

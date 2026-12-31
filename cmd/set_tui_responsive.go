@@ -18,12 +18,6 @@ func (m *AdvancedConfigModel) stepperRow(label, value string, selected bool) *tu
 	if m.bodyWidth() >= 48 {
 		return stepperRow(label, value, selected)
 	}
-	if label == "Context & Compact" {
-		label = "Context"
-	}
-	if label == "上下文与压缩" {
-		label = "上下文"
-	}
 	if label == "Default Model" {
 		label = "Default"
 	}

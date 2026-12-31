@@ -401,8 +401,7 @@ func TestRunAuthPreservesFastModeOnReauth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Re-auth never rewrites FastMode; only the Claude Code /fast toggle
-	// or gbx set Review & Apply does.
+	// Re-auth preserves any legacy YAML fastMode field untouched for backward compatibility.
 	if err := runAuth(context.Background(), &bytes.Buffer{}, []string{"gpt", "work"}, authOptions{}); err != nil {
 		t.Fatalf("runAuth() error: %v", err)
 	}
@@ -411,19 +410,7 @@ func TestRunAuthPreservesFastModeOnReauth(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !cfg.Providers["work"].FastMode {
-		t.Fatalf("FastMode cleared on re-auth: %+v", cfg.Providers["work"])
-	}
-}
-
-func TestProviderFastSummary(t *testing.T) {
-	if got := providerFastSummary(provider.Provider{FastMode: true, OAuthProvider: "gpt"}); got != "on" {
-		t.Fatalf("gpt fast = %q, want on", got)
-	}
-	if got := providerFastSummary(provider.Provider{FastMode: true, OAuthProvider: "grok"}); got != "off" {
-		t.Fatalf("grok fast = %q, want off", got)
-	}
-	if got := providerFastSummary(provider.Provider{FastMode: false, OAuthProvider: "gpt"}); got != "off" {
-		t.Fatalf("gpt off = %q, want off", got)
+		t.Fatalf("legacy FastMode cleared on re-auth: %+v", cfg.Providers["work"])
 	}
 }
 

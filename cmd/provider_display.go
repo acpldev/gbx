@@ -37,16 +37,6 @@ func providerDefaultModelSummary(p provider.Provider) string {
 	return "auto"
 }
 
-// providerFastSummary reports the Codex fastMode state for display. Only Codex
-// Responses OAuth backends (gpt) honour it; other providers show
-// "off" regardless of the stored flag.
-func providerFastSummary(p provider.Provider) string {
-	if p.FastMode && strings.EqualFold(p.OAuthProvider, "gpt") {
-		return "on"
-	}
-	return "off"
-}
-
 func providerCatalogModelLabel(model string, names map[string]string) string {
 	technical := strings.TrimSpace(model)
 	base := stripOneMSuffix(technical)
@@ -70,22 +60,6 @@ func providerCatalogModelLabel(model string, names map[string]string) string {
 	return label
 }
 
-func providerOneMSummary(p provider.Provider) string {
-	oneM := oneMModelsFromProvider(p)
-	contextPart := "off"
-	if len(oneM) > 0 {
-		contextPart = strings.Join(oneM, ",")
-	}
-	switch provider.ProviderContextPreset(p) {
-	case provider.ContextPresetBalanced500K:
-		return "500K/425K · " + contextPart
-	case provider.ContextPresetBalanced800K:
-		return "800K/680K · " + contextPart
-	default:
-		return "default (200K/1M) · " + contextPart
-	}
-}
-
 func setProviderAuthHeaders(req *http.Request, p provider.Provider) {
 	req.Header.Set("Authorization", "Bearer "+p.APIKey)
 }
@@ -93,9 +67,6 @@ func setProviderAuthHeaders(req *http.Request, p provider.Provider) {
 func printProviderExperienceWarnings(p provider.Provider) {
 	if level := strings.TrimSpace(p.EffortLevel); level != "" {
 		doctorInfo(fmt.Sprintf("Effort starts at %s each session (change or clear it in gbx set).", level))
-	}
-	if p.FastMode {
-		doctorInfo("Fast is on: gbx asks the Codex upstream for priority service (faster, higher usage); turn it off in gbx set Review & Apply.")
 	}
 	if p.OAuthProvider == "" && provider.IsOpenAICompatibleType(p.Type) && endpointPathIsEmpty(p.Endpoint) {
 		doctorWarn("OpenAI-compatible endpoint has no path; if model tests fail, try adding /v1.")

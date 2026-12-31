@@ -192,7 +192,7 @@ gbx serve status / gbx serve stop
 - **Provider 协议与模型配置**：
   - API Key provider 的 `type` 可选 `openai`（Chat Completions）或 `openai_responses`（OAuth provider 由其后端决定）。
   - 默认模型通过 `gbx set -m <model>` 或 TUI 设置；辅助模型通过 `gbx set --helper-model <model>` 或会话内 `/helper-model` 设置，亦可在 YAML 中通过 `helperModels:` 按角色覆写（配置 `helperModel` 或 `helperModels.summary` 后自动开启 `GBX_GROK_PROMPT_SUGGESTIONS=true` 与 `GBX_GROK_TURN_SUMMARY=1`，未配置时默认关闭，均可由环境变量显式覆盖）。
-  - 上下文预设支持 `Default`、`Balanced 500K` 与 `Balanced 800K`（可用 `gbx doctor` 查看上下文窗口与模型池校验结果）。
+  - 模型上下文窗口与压缩阈值由 `gbx-runtime-gb` 根据 `/v1/models` 返回的真实 `context_window` 动态管理（可用 `gbx doctor` 查看已探测的模型上下文窗口）。
 
 ```yaml
 providers:
@@ -421,7 +421,7 @@ Provides streaming chat, tool approvals, project file & Git panels, isolated ses
 - **Protocols, models & presets**:
   - API-key provider `type`: `openai` (Chat Completions) or `openai_responses` (OAuth backends choose their own protocol).
   - Pin default model with `gbx set -m <model>` and helper model with `gbx set --helper-model <model>` or in-session `/helper-model`; optional `helperModels:` overrides individual roles (`summary`, `compact`, `classifier`, `subagent`). Configuring `helperModel` or `helperModels.summary` auto-enables `GBX_GROK_PROMPT_SUGGESTIONS=true` and `GBX_GROK_TURN_SUMMARY=1` (off by default when unset; always overridable via env).
-  - Context presets: `Default`, `Balanced 500K`, and `Balanced 800K` (run `gbx doctor` to inspect context-window diagnostics).
+  - Context windows and auto-compaction are driven dynamically by `gbx-runtime-gb` from each model's real `/v1/models` `context_window` metadata (run `gbx doctor` to inspect discovered context windows).
 
 ```yaml
 providers:

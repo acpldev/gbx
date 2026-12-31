@@ -634,16 +634,6 @@ func TestSetTUICursorMidStringEditingAcrossInputs(t *testing.T) {
 	if sm.p.Type != "openai_responses" {
 		t.Fatalf("rowProtocol Right -> %q, want openai_responses", sm.p.Type)
 	}
-	sm.cursor = sm.mainRowIndex(rowContext)
-	sm.handleKey(tui.KeyEvent{Key: tui.KeyRight})
-	if sm.live().compactPreset != compactPresetBalanced500K {
-		t.Fatalf("rowContext Right -> %v, want Balanced500K", sm.live().compactPreset)
-	}
-	sm.cursor = sm.mainRowIndex(rowFast)
-	sm.handleKey(tui.KeyEvent{Key: tui.KeyRight})
-	if !sm.p.FastMode {
-		t.Fatal("rowFast Right did not toggle FastMode")
-	}
 	sm.cursor = sm.mainRowIndex(rowDefaultModel)
 	sm.handleKey(tui.KeyEvent{Key: tui.KeyRight})
 	if sm.p.DefaultModel != "m1" {

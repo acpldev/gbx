@@ -193,7 +193,7 @@ func runDoctor(ctx context.Context, probe bool, target providerTarget) error {
 		printDoctorOAuthHealth(configuredProvider, runtime)
 	}
 	modelNames := runtime.ModelDisplayNames()
-	printDoctorContextBudget(p, configuredProvider, modelNames)
+	printDoctorContextWindows(p, configuredProvider, modelNames)
 
 	// 4. Test Endpoint reachability and API Authentication key
 	probeTarget := modelProbeTarget(configuredProvider, p)
@@ -223,139 +223,29 @@ func runDoctor(ctx context.Context, probe bool, target providerTarget) error {
 	return nil
 }
 
-// printDoctorContextBudget reports how this session will be sized.
-//
-// GBX advertises a default 200K or 1M window and two Balanced presets
-// that compact at 85% of their advertised window.
-//
-// runtimeProvider carries the live endpoint/key of the embedded runtime;
-// configured carries the user's gbx config.
-func printDoctorContextBudget(runtimeProvider, configured provider.Provider, modelNames map[string]string) {
-	doctorSection("Context budget")
-
-	// The effective context env is the preset's expansion, or hand-written
-	// values when there is no preset.
-	contextEnv := provider.ContextPresetEnv(configured)
-	if contextEnv == nil {
-		contextEnv = configured.Env
-	}
-	maxContext := parseDoctorTokenEnv(contextEnv[provider.EnvMaxContextTokens])
-	compactWindow := parseDoctorTokenEnv(contextEnv[provider.EnvAutoCompactWindow])
-	compactPct := strings.TrimSpace(contextEnv[provider.EnvAutoCompactPct])
-	overridden := maxContext > 0 || compactWindow > 0 || compactPct != ""
-	// Never probe with an unset endpoint: NormalizeOpenAIModelsURL falls back to
-	// api.openai.com, which would ship this provider's key to OpenAI. Fixed
-	// managed catalogs such as AutoClaw do not serve this generic catalog either.
+// printDoctorContextWindows reports real advertised context windows from the
+// live catalog (used natively by gbx-runtime-gb for context metering and auto-compact).
+func printDoctorContextWindows(runtimeProvider, configured provider.Provider, modelNames map[string]string) {
 	var windows map[string]int
 	var source string
 	if endpoint := strings.TrimSpace(runtimeProvider.Endpoint); endpoint != "" &&
 		!provider.IsAnthropicType(runtimeProvider.Type) {
 		windows, source = advertisedContextWindows(endpoint, runtimeProvider.APIKey)
 	}
-	smallest, smallestModel, unknown := smallestPoolWindow(configured, windows)
-
-	oauthproxy.LogDebugf("doctor context budget provider=%q max_context=%d compact_window=%d compact_pct=%q balanced=%t catalog=%q models=%d smallest=%d smallest_model=%q",
-		configured.Name, maxContext, compactWindow, compactPct,
-		provider.ProviderContextPreset(configured) != provider.ContextPresetDefault, source, len(windows), smallest, smallestModel)
-
-	oneMModels := oneMModelsFromProvider(configured)
-	oneMSet := make(map[string]bool, len(oneMModels))
-	for _, m := range oneMModels {
-		oneMSet[strings.ToLower(m)] = true
-	}
-	preset := provider.ProviderContextPreset(configured)
-	balanced := preset != provider.ContextPresetDefault
-	unsupported := overridden && !balanced
-	balancedWindow := ""
-	balancedCompactAt := ""
-	switch preset {
-	case provider.ContextPresetBalanced500K:
-		balancedWindow = "500K"
-		balancedCompactAt = "425K"
-	case provider.ContextPresetBalanced800K:
-		balancedWindow = "800K"
-		balancedCompactAt = "680K"
-	}
-	if balanced {
-		doctorKV("Sizing", fmt.Sprintf("Balanced %s / %s", balancedWindow, balancedCompactAt))
-		doctorKV("Assumed context", fmt.Sprintf("%s (%d)", balancedWindow, maxContext))
-		doctorKV("Auto-compact window", fmt.Sprintf("%s (%d)", balancedWindow, compactWindow))
-		doctorKV("Auto-compact pct", fmt.Sprintf("85%% (~%s)", balancedCompactAt))
-	} else if unsupported {
-		doctorKV("Sizing", "Default (unsupported context override is ignored)")
-		doctorKV("Auto-compact at", "Default for the model's window")
-		overridden = false
-	} else {
-		doctorKV("Sizing", "Default (200K / 1M)")
-		doctorKV("Auto-compact at", "Default for the model's window")
-	}
-
-	if len(oneMModels) > 0 {
-		for _, model := range oneMModels {
-			sizing := balancedWindow + " Balanced"
-			if !balanced {
-				sizing = "1M ([1m])"
-			}
-			advertised := "backend window unknown"
-			if window, ok := windows[strings.ToLower(model)]; ok && window > 0 {
-				advertised = "backend " + formatTokenCount(window) + ", " + contextClassLabel(window)
-			}
-			doctorKV("[1m] model", fmt.Sprintf("%s · %s · %s", providerCatalogModelLabel(model, modelNames), sizing, advertised))
-		}
-	}
-	_ = oneMSet
 	if len(windows) == 0 {
-		doctorInfo("Backend does not advertise context windows, so [1m] markers cannot be verified here")
 		return
 	}
+	doctorSection("Context windows")
 	doctorKV("Window source", source)
+	smallest, smallestModel, unknown := smallestPoolWindow(configured, windows)
+	if smallest > 0 {
+		doctorKV("Smallest pool window", fmt.Sprintf("%s (%s)", formatTokenCount(smallest), providerCatalogModelLabel(smallestModel, modelNames)))
+	}
 	if unknown > 0 {
 		doctorInfo(fmt.Sprintf("%d pooled model(s) are absent from the catalog; their window is unknown", unknown))
 	}
-
-	printDoctorOneMConsistency(configured, windows)
-	if poolContextClassesDiffer(configured, windows) {
-		if balanced {
-			doctorInfo(fmt.Sprintf("Pooled models span both context classes; Default sizes them per model, while Balanced applies one %s cap", balancedWindow))
-		} else {
-			doctorInfo("Pooled models span both context classes; Default sizes them independently per model")
-		}
-	}
-	printDoctorIgnoredContextEnv()
-	if !overridden {
-		doctorOK("Default mode; uses the model's native 200K/1M sizing")
-		return
-	}
-	if smallest > 0 && maxContext > smallest {
-		doctorWarn(fmt.Sprintf("Balanced context %s exceeds the %s window of %s",
-			formatTokenCount(maxContext), formatTokenCount(smallest), providerCatalogModelLabel(smallestModel, modelNames)))
-		doctorHint("Requests can be rejected with context_length_exceeded (HTTP 400) before auto-compaction triggers")
-	}
-	doctorOK(fmt.Sprintf("Balanced mode; compacts at 85%% of the %s window (~%s)", balancedWindow, balancedCompactAt))
-}
-
-// printDoctorOneMConsistency checks the [1m] markers against the advertised
-// windows.
-//
-// The [1m] suffix tells GBX to advertise a 1M window and its matching compact limit.
-func printDoctorOneMConsistency(p provider.Provider, windows map[string]int) {
-	if len(windows) == 0 || provider.ProviderContextPreset(p) != provider.ContextPresetDefault {
-		return
-	}
-	oneMModels := oneMModelsFromProvider(p)
-	if len(oneMModels) == 0 {
-		return
-	}
-	for _, model := range oneMModels {
-		window, ok := windows[strings.ToLower(model)]
-		if !ok || window <= 0 || protocol.ContextWindowSuggests1M(window) {
-			continue
-		}
-		doctorWarn(fmt.Sprintf("%s is marked [1m] but advertises only %s",
-			model, formatTokenCount(window)))
-		doctorHint("The session (and its compact buffer) is sized for 1M, so it compacts after the backend already refuses the request")
-		doctorHint("Remove the [1m] suffix for that model, or confirm the backend really accepts 1M")
-	}
+	oauthproxy.LogDebugf("doctor context windows provider=%q catalog=%q models=%d smallest=%d smallest_model=%q",
+		configured.Name, source, len(windows), smallest, smallestModel)
 }
 
 // smallestPoolWindow returns the smallest advertised context window across the
@@ -373,27 +263,6 @@ func smallestPoolWindow(p provider.Provider, windows map[string]int) (smallest i
 		}
 	}
 	return smallest, model, unknown
-}
-
-// printDoctorIgnoredContextEnv names context variables exported in the shell.
-//
-// gbx no longer passes those through, so a value left over from an older
-// workaround has no effect. Saying so is the difference between "my export does
-// nothing" being a mystery and being expected.
-func printDoctorIgnoredContextEnv() {
-	for _, key := range provider.ManagedContextEnvKeys() {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			doctorInfo(fmt.Sprintf("%s=%s is set in your shell and is ignored: gbx manages context sizing from provider configuration", key, value))
-		}
-	}
-}
-
-func parseDoctorTokenEnv(value string) int {
-	parsed, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || parsed < 0 {
-		return 0
-	}
-	return parsed
 }
 
 // formatTokenCount renders a token count as a compact K/M label plus the exact
@@ -1008,8 +877,6 @@ func printDoctorProviderDetails(p provider.Provider) {
 		doctorKV("Helper model", helper)
 	}
 	doctorKV("Effort", providerEffortSummary(p))
-	doctorKV("Fast", providerFastSummary(p))
-	doctorKV("Context/Compact", providerOneMSummary(p))
 }
 
 func doctorEndpointDisplay(p provider.Provider) string {

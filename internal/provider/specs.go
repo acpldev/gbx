@@ -25,8 +25,6 @@ type OAuthProviderSpec struct {
 	// DefaultModels is the static CSV model pool for backends without eager
 	// live /models discovery at runtime start.
 	DefaultModels string
-	// SupportsFastMode reports whether the provider honors Provider.FastMode.
-	SupportsFastMode bool
 	// SupportsDesktopImport reports whether `gbx oauth --from-desktop` is supported.
 	SupportsDesktopImport bool
 	// DiscoveryInterval is the periodic background rediscovery interval (zero if none).
@@ -43,7 +41,6 @@ var oauthProviderSpecs = []OAuthProviderSpec{
 		Aliases:             []string{"codex"},
 		RuntimeType:         "openai_responses",
 		ModelsDevProviderID: "openai",
-		SupportsFastMode:    true,
 		NativeCodexTools:    true,
 	},
 	{

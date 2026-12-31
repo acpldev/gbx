@@ -116,13 +116,6 @@ Details:
 	return cmd
 }
 
-// supportsFastMode reports whether the subscription backend honours the
-// configured fast mode.
-func supportsFastMode(providerName string) bool {
-	spec, ok := provider.LookupOAuthSpec(providerName)
-	return ok && spec.SupportsFastMode
-}
-
 func runAuth(ctx context.Context, out io.Writer, args []string, opts authOptions) error {
 	target, err := oauthproxy.ValidateLoginProvider(args[0])
 	if err != nil {
@@ -185,7 +178,7 @@ func runAuth(ctx context.Context, out io.Writer, args []string, opts authOptions
 		}
 	}
 
-	providerName, p, err := activateProvider(target, alias, result)
+	providerName, _, err := activateProvider(target, alias, result)
 	if err != nil {
 		return err
 	}
@@ -193,9 +186,6 @@ func runAuth(ctx context.Context, out io.Writer, args []string, opts authOptions
 	fmt.Fprintf(out, "Authenticated %s as provider %q and switched active provider.\n", target, providerName)
 	fmt.Fprintf(out, "Credentials: %s\n", result.Path)
 	fmt.Fprintf(out, "Protocol: %s (fixed for this OAuth backend)\n", provider.ProtocolLabel(protocolType))
-	if supportsFastMode(target) {
-		fmt.Fprintf(out, "Fast: %s (toggle with gbx set Review & Apply)\n", providerFastSummary(p))
-	}
 	_ = refreshModelsDevMetadata(ctx, out)
 	return nil
 }
@@ -265,9 +255,6 @@ func configureOAuthProvider(p provider.Provider, name, oauthProvider, credential
 		if strings.TrimSpace(p.Model) == "" {
 			p.Model = provider.OAuthDefaultModels(oauthProvider)
 		}
-	}
-	if !supportsFastMode(oauthProvider) {
-		p.FastMode = false
 	}
 	return p
 }

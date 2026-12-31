@@ -150,7 +150,7 @@ func (m *AdvancedConfigModel) applyModelDetectionResultWithSource(detectedType, 
 	m.live().autoConfigured = true
 	m.live().detectionError = nil
 	m.live().hadLocalModelPool = countCSV(m.p.Model) > 0
-	if index := m.mainRowIndex(rowContext); index >= 0 {
+	if index := m.mainRowIndex(rowDefaultModel); index >= 0 {
 		m.cursor = index
 	} else {
 		m.cursor = m.mainRowIndex(rowSave)

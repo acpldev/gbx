@@ -1159,7 +1159,7 @@ func RunWithOptions(grokPath string, p provider.Provider, opts PrepareOptions, a
 		oauthproxy.LogInfoEvent("session_exit", "agent", "grokbuild", "provider", p.Name, "oauth", p.OAuthProvider,
 			"protocol", provider.ProtocolLabelForProvider(p), "base", oauthproxy.SafeLogEndpoint(launch.Session.Provider.Endpoint),
 			"model_count", modelCount, "env_override", len(p.Env),
-			"fast", p.FastMode, "outcome", outcome,
+			"outcome", outcome,
 			"duration", time.Since(start).Round(time.Millisecond))
 	}
 	return runErr

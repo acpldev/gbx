@@ -9,47 +9,6 @@ import (
 	"github.com/acpldev/gbx/internal/provider"
 )
 
-const (
-	maxContextTokensEnv  = provider.EnvMaxContextTokens
-	autoCompactWindowEnv = provider.EnvAutoCompactWindow
-	autoCompactPctEnv    = provider.EnvAutoCompactPct
-)
-
-// compactPreset selects the provider-wide context behavior exposed by the TUI.
-type compactPreset = provider.ContextPreset
-
-const (
-	compactPresetDefault      = provider.ContextPresetDefault
-	compactPresetBalanced500K = provider.ContextPresetBalanced500K
-	compactPresetBalanced800K = provider.ContextPresetBalanced800K
-	// compactPresetBalanced keeps existing call sites and tests pinned to the
-	// original 500K Balanced tier.
-	compactPresetBalanced = compactPresetBalanced500K
-)
-
-func compactPresetFromProvider(p provider.Provider) compactPreset {
-	return provider.ProviderContextPreset(p)
-}
-
-func hasUnsupportedContextConfig(p provider.Provider) bool {
-	return p.ContextPreset == "" && provider.HasUnsupportedContextEnv(p)
-}
-
-func compactPresetLabel(preset compactPreset) string {
-	switch preset {
-	case compactPresetBalanced500K:
-		return "Balanced 500K / 1M & 85%"
-	case compactPresetBalanced800K:
-		return "Balanced 800K / 1M & 85%"
-	default:
-		return "Default  200K / 1M & 85%"
-	}
-}
-
-func applyCompactPreset(p *provider.Provider, preset compactPreset) {
-	provider.SetProviderContextPreset(p, preset)
-}
-
 func oneMModelsFromProvider(p provider.Provider) []string {
 	var models []string
 	seen := make(map[string]struct{})

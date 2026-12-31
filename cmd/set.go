@@ -325,14 +325,12 @@ func RunProviderSet(args []string) error {
 		return nil
 	}
 
-	applyCompactPreset(&p, updatedModel.live().compactPreset)
 	setDebugf(
-		"after applyCompactPreset provider=%q type=%q effort=%q model_count=%d compact=%s active_chosen=%t",
+		"saving provider=%q type=%q effort=%q model_count=%d active_chosen=%t",
 		p.Name,
 		p.Type,
 		p.EffortLevel,
 		countCSV(p.Model),
-		updatedModel.compactSummary(),
 		updatedModel.IsActiveChosen,
 	)
 

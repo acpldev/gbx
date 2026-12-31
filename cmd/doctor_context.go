@@ -9,33 +9,6 @@ import (
 	"github.com/acpldev/gbx/internal/provider"
 )
 
-const (
-	// defaultContextWindow is the default window assumed for a model whose
-	// context size is not advertised by its gateway.
-	defaultContextWindow = 200_000
-	// oneMClassContextWindow is the smallest window treated as 1M-class.
-	oneMClassContextWindow = 900_000
-)
-
-// contextClass buckets an advertised window into the two default sizing classes.
-func contextClass(window int) int {
-	if window >= oneMClassContextWindow {
-		return oneMClassContextWindow
-	}
-	return defaultContextWindow
-}
-
-// contextClassLabel names the sizing class for an advertised window, for diagnostics.
-func contextClassLabel(window int) string {
-	if window <= 0 {
-		return "unknown"
-	}
-	if contextClass(window) == oneMClassContextWindow {
-		return "1M-class"
-	}
-	return "200K default"
-}
-
 // configuredPoolModels returns unique base model IDs from the provider's model pool.
 func configuredPoolModels(p provider.Provider) []string {
 	var models []string
@@ -53,19 +26,6 @@ func configuredPoolModels(p provider.Provider) []string {
 		models = append(models, base)
 	}
 	return models
-}
-
-// poolContextClassesDiffer reports whether the provider's pooled models fall
-// into more than one context class, which is when no session-wide context value
-// could be correct for all of them.
-func poolContextClassesDiffer(p provider.Provider, windows map[string]int) bool {
-	classes := make(map[int]struct{}, 2)
-	for _, model := range configuredPoolModels(p) {
-		if window, ok := windows[strings.ToLower(model)]; ok && window > 0 {
-			classes[contextClass(window)] = struct{}{}
-		}
-	}
-	return len(classes) > 1
 }
 
 // advertisedContextWindows reads the context window of every model a runtime

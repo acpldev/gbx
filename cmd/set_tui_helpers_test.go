@@ -43,11 +43,9 @@ var rowClickLabels = map[configRowKind]rowClickLabel{
 	rowProvider:     {en: "Provider"},
 	rowTest:         {en: "Auto Configure"},
 	rowProtocol:     {en: "Protocol", zh: "协议"},
-	rowFast:         {en: "Fast"},
 	rowModelPool:    {en: "Model Pool", zh: "模型列表"},
 	rowDefaultModel: {en: "Default Model", zh: "默认模型"},
 	rowTestModels:   {en: "Check", zh: "检查"},
-	rowContext:      {en: "Context & Compact", zh: "上下文与压缩"},
 	rowActive:       {en: "Set as active provider", zh: "设为当前激活 Provider"},
 	rowSave:         {en: "Save & Activate", zh: "保存并激活"},
 	rowCancel:       {en: "Cancel", zh: "取消"},
@@ -178,9 +176,6 @@ func rowClickLabelPrefixes(kind configRowKind) []string {
 	}
 	if kind == rowSave {
 		prefixes = append(prefixes, "Save Provider", "保存 Provider")
-	}
-	if kind == rowContext {
-		prefixes = append(prefixes, "Context", "上下文")
 	}
 	if kind == rowDefaultModel {
 		prefixes = append(prefixes, "Default")

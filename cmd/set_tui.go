@@ -71,11 +71,9 @@ const (
 	rowCopyURL  // click the endpoint value to copy the URL
 	rowTest     // Auto Configure
 	rowProtocol
-	rowFast
 	rowModelPool
 	rowDefaultModel
 	rowTestModels // Test model availability (optional, costs quota)
-	rowContext    // Context & Compact entry
 	rowActive
 	rowSave
 	rowCancel
@@ -83,7 +81,7 @@ const (
 
 type configRow struct {
 	kind configRowKind
-	// editable marks rows adjusted with ←→ (Protocol/Fast/Runtime) or enter
+	// editable marks rows adjusted with ←→ (Protocol/DefaultModel/Active) or enter
 	// (model rows / save). Endpoint and API Key are always text-editable.
 	editable bool
 }
@@ -111,10 +109,8 @@ type connDraft struct {
 	// for requests.
 	modelDisplayMetadata map[string]protocol.ModelInfo
 	// modelContextWindows stores advisory context_window values from /models
-	// catalogs (keyed by model id). Zero/missing means unknown — never treat as
-	// a hard guarantee of 1M support.
+	// catalogs (keyed by model id).
 	modelContextWindows map[string]int
-	compactPreset       compactPreset
 
 	probeEndpoint string
 	probeAPIKey   string
@@ -414,8 +410,6 @@ func (m *AdvancedConfigModel) visibleRows() []configRow {
 		rows = append(rows,
 			configRow{kind: rowDefaultModel, editable: ready},
 			configRow{kind: rowTestModels, editable: ready},
-			configRow{kind: rowContext, editable: ready},
-			configRow{kind: rowFast, editable: ready},
 			configRow{kind: rowActive, editable: ready},
 			configRow{kind: rowSave},
 			configRow{kind: rowCancel},
@@ -445,16 +439,13 @@ func (m *AdvancedConfigModel) visibleRows() []configRow {
 	}
 	ready := m.connectionReady()
 	modelTestReady := ready && (!m.usesModelsDev() || m.live().keyVerified)
-	// Render order matches View: Connection → Models → Context →
-	// Runtime (Fast) → Active → actions.
+	// Render order matches View: Connection → Models → Active → actions.
 	if m.source == sourceCustom {
 		rows = append(rows, configRow{kind: rowModelPool, editable: true})
 	}
 	rows = append(rows,
 		configRow{kind: rowDefaultModel, editable: ready},
 		configRow{kind: rowTestModels, editable: modelTestReady},
-		configRow{kind: rowContext, editable: ready},
-		configRow{kind: rowFast, editable: ready},
 		configRow{kind: rowActive, editable: ready},
 		configRow{kind: rowSave},
 		configRow{kind: rowCancel},
@@ -462,14 +453,14 @@ func (m *AdvancedConfigModel) visibleRows() []configRow {
 	return rows
 }
 
-// focusDetectionAction moves the cursor onto Auto Configure, or onto Context
-// when the page has no manual connection action (OAuth/models.dev).
+// focusDetectionAction moves the cursor onto Auto Configure, or onto Default
+// Model / Save when the page has no manual connection action (OAuth/models.dev).
 func (m *AdvancedConfigModel) focusDetectionAction() {
 	if index := m.mainRowIndex(rowTest); index >= 0 {
 		m.cursor = index
 		return
 	}
-	if index := m.mainRowIndex(rowContext); index >= 0 {
+	if index := m.mainRowIndex(rowDefaultModel); index >= 0 {
 		m.cursor = index
 		return
 	}
@@ -601,7 +592,7 @@ func (m *AdvancedConfigModel) requestSave() bool {
 		return false
 	}
 	m.saveConfirmed = true
-	setDebugf("save requested provider=%q type=%q model_count=%d compact=%s active_chosen=%t fast_mode=%t", m.p.Name, m.p.Type, countCSV(m.p.Model), m.compactSummary(), m.IsActiveChosen, m.p.FastMode)
+	setDebugf("save requested provider=%q type=%q model_count=%d active_chosen=%t", m.p.Name, m.p.Type, countCSV(m.p.Model), m.IsActiveChosen)
 	return true
 }
 
@@ -695,7 +686,6 @@ func NewAdvancedConfigModel(p *provider.Provider) *AdvancedConfigModel {
 		p:                    customP,
 		modelContextWindows:  make(map[string]int),
 		modelDisplayMetadata: make(map[string]protocol.ModelInfo),
-		compactPreset:        compactPresetFromProvider(*customP),
 		probeEndpoint:        customP.Endpoint,
 		probeAPIKey:          customP.APIKey,
 		probeModels:          customP.Model,
@@ -707,7 +697,6 @@ func NewAdvancedConfigModel(p *provider.Provider) *AdvancedConfigModel {
 		p:                    modelsDevP,
 		modelContextWindows:  make(map[string]int),
 		modelDisplayMetadata: make(map[string]protocol.ModelInfo),
-		compactPreset:        compactPresetFromProvider(*modelsDevP),
 	}
 
 	source := sourceCustom
@@ -1067,13 +1056,6 @@ func formatEditableValue(label string, isDefault bool) string {
 	return "‹ " + label + " ›"
 }
 
-func formatFastLabel(on bool) string {
-	if on {
-		return formatEditableValue("On", false)
-	}
-	return formatEditableValue("Off", false)
-}
-
 func (m *AdvancedConfigModel) adjustReviewField(delta int) {
 	// The Source stepper must cycle before a connection is established: it is how
 	// the user picks Custom vs models.dev in the first place. Gating it on
@@ -1092,16 +1074,10 @@ func (m *AdvancedConfigModel) adjustReviewField(delta int) {
 	switch m.currentRow() {
 	case rowDefaultModel:
 		m.cycleDefaultModel(delta)
-	case rowContext:
-		m.cycleCompactPreset(delta)
 	case rowProtocol:
 		if !m.usesModelsDev() {
 			m.cycleCustomProtocol(delta)
 		}
-	case rowFast:
-		// Toggle like Protocol; left/right/enter all flip the pin.
-		m.p.FastMode = !m.p.FastMode
-		setDebugf("fast toggled fast_mode=%t", m.p.FastMode)
 	case rowActive:
 		if delta < 0 {
 			m.IsActiveChosen = true
@@ -1109,36 +1085,6 @@ func (m *AdvancedConfigModel) adjustReviewField(delta int) {
 			m.IsActiveChosen = false
 		}
 	}
-}
-
-// cycleCompactPreset moves the provider-wide compact budget through Default,
-// Balanced 500K, and Balanced 800K. Per-slot [1m] markers remain independent.
-func (m *AdvancedConfigModel) cycleCompactPreset(delta int) {
-	if delta == 0 {
-		return
-	}
-	presets := []compactPreset{
-		compactPresetDefault,
-		compactPresetBalanced500K,
-		compactPresetBalanced800K,
-	}
-	index := 0
-	for i, preset := range presets {
-		if m.live().compactPreset == preset {
-			index = i
-			break
-		}
-	}
-	index = (index + delta) % len(presets)
-	if index < 0 {
-		index += len(presets)
-	}
-	m.live().compactPreset = presets[index]
-	setDebugf("cycle compact preset delta=%d preset=%v summary=%s", delta, m.live().compactPreset, m.compactSummary())
-}
-
-func (m *AdvancedConfigModel) compactSummary() string {
-	return compactPresetLabel(m.live().compactPreset)
 }
 
 func (m *AdvancedConfigModel) markDirty() {
@@ -1218,71 +1164,6 @@ func (m *AdvancedConfigModel) BindApp(app *tui.App) {
 	}
 }
 
-func (m *AdvancedConfigModel) poolModelHasOneM(baseID string) bool {
-	want := stripOneMSuffix(baseID)
-	if want == "" {
-		return false
-	}
-	for _, raw := range parseModelList(m.p.Model) {
-		if strings.EqualFold(stripOneMSuffix(raw), want) && hasOneMSuffix(raw) {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *AdvancedConfigModel) togglePoolModelOneM(baseID string) {
-	want := stripOneMSuffix(baseID)
-	if want == "" || len(m.live().modelPool) == 0 {
-		return
-	}
-	enable := !m.poolModelHasOneM(want)
-	marked := make(map[string]bool)
-	for _, raw := range parseModelList(m.p.Model) {
-		if hasOneMSuffix(raw) {
-			if base := stripOneMSuffix(raw); base != "" {
-				marked[strings.ToLower(base)] = true
-			}
-		}
-	}
-	marked[strings.ToLower(want)] = enable
-	out := make([]string, 0, len(m.live().modelPool))
-	for _, mod := range m.live().modelPool {
-		base := stripOneMSuffix(mod)
-		if base == "" {
-			continue
-		}
-		if marked[strings.ToLower(base)] {
-			out = append(out, base+"[1m]")
-		} else {
-			out = append(out, base)
-		}
-	}
-	m.p.Model = strings.Join(out, ",")
-	if m.source == sourceCustom && m.modelsText != nil {
-		m.modelsText.Set(m.p.Model)
-		m.modelsCursor.resetToEnd(m.p.Model)
-		m.live().inputModels = m.p.Model
-		if !m.live().connectionDirty {
-			m.live().detectedInputModels = m.p.Model
-		}
-	}
-	if strings.EqualFold(stripOneMSuffix(m.p.DefaultModel), want) {
-		canonical := want
-		for _, mod := range m.live().modelPool {
-			if b := stripOneMSuffix(mod); strings.EqualFold(b, want) {
-				canonical = b
-				break
-			}
-		}
-		if enable {
-			m.p.DefaultModel = canonical + "[1m]"
-		} else {
-			m.p.DefaultModel = canonical
-		}
-	}
-}
-
 func (m *AdvancedConfigModel) reconcileDefaultModelWithPool() {
 	if strings.TrimSpace(m.p.DefaultModel) == "" {
 		return
@@ -1303,7 +1184,7 @@ func (m *AdvancedConfigModel) reconcileDefaultModelWithPool() {
 		m.p.DefaultModel = ""
 		return
 	}
-	if hasOneMSuffix(m.p.DefaultModel) || m.poolModelHasOneM(canonical) {
+	if hasOneMSuffix(m.p.DefaultModel) {
 		m.p.DefaultModel = canonical + "[1m]"
 	} else {
 		m.p.DefaultModel = canonical
@@ -1313,11 +1194,7 @@ func (m *AdvancedConfigModel) reconcileDefaultModelWithPool() {
 func (m *AdvancedConfigModel) defaultModelSummary() string {
 	if def := strings.TrimSpace(m.p.DefaultModel); def != "" {
 		base := stripOneMSuffix(def)
-		label := m.modelDisplayLabel(base)
-		if hasOneMSuffix(def) || m.poolModelHasOneM(base) {
-			label += " · 1M"
-		}
-		return label
+		return m.modelDisplayLabel(base)
 	}
 	if len(m.live().modelPool) > 0 {
 		first := stripOneMSuffix(m.live().modelPool[0])
@@ -1335,11 +1212,7 @@ func (m *AdvancedConfigModel) applyDefaultModelChoice(baseID string) {
 		setDebugf("default model cleared (auto)")
 		return
 	}
-	if m.poolModelHasOneM(baseID) {
-		m.p.DefaultModel = baseID + "[1m]"
-	} else {
-		m.p.DefaultModel = baseID
-	}
+	m.p.DefaultModel = baseID
 	setDebugf("default model selected model=%q", m.p.DefaultModel)
 }
 

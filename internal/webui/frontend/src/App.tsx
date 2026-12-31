@@ -506,7 +506,7 @@ export function App() {
   const context = contextOf(
     current ? conversation.events : [],
     contextRoute?.model,
-    contextProvider?.contextWindow,
+    undefined,
     contextProvider?.defaultModel || (contextProvider ? contextProvider.models?.split(",")[0]?.trim() : capabilities.defaultModel),
   );
   const workspace = activeWorkspace?.path || health?.workspace || "";

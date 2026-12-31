@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -67,12 +66,7 @@ type ProviderView struct {
 	Models           string `json:"models,omitempty"`
 	DefaultModel     string `json:"defaultModel,omitempty"`
 	DefaultModelName string `json:"defaultModelName,omitempty"`
-	FastMode         bool   `json:"fastMode,omitempty"`
-	ContextPreset    string `json:"contextPreset,omitempty"`
-	// ContextWindow is the window a Balanced preset caps every model to; zero
-	// for Default, where a model's [1m] marker decides.
-	ContextWindow int  `json:"contextWindow,omitempty"`
-	Active        bool `json:"active"`
+	Active           bool   `json:"active"`
 	// ModelChoices is what a conversation on this provider can pick.
 	ModelChoices []ModelChoice `json:"modelChoices"`
 }
@@ -88,8 +82,6 @@ type ProviderInput struct {
 	EffortLevel   *string `json:"effortLevel"`
 	Models        *string `json:"models"`
 	DefaultModel  *string `json:"defaultModel"`
-	FastMode      *bool   `json:"fastMode"`
-	ContextPreset *string `json:"contextPreset"`
 }
 
 var errNoProvider = fmt.Errorf("provider not found")
@@ -1137,23 +1129,9 @@ func providerViewWithChoices(cfg *provider.Config, name string, p provider.Provi
 		Models:           p.Model,
 		DefaultModel:     p.DefaultModel,
 		DefaultModelName: resolveDefaultModelDisplayName(p.DefaultModel, choices, p.ModelLabels),
-		FastMode:         p.FastMode,
-		ContextPreset:    p.ContextPreset,
-		ContextWindow:    presetContextWindow(p),
 		Active:           cfg.ActiveProvider == name,
 		ModelChoices:     choices,
 	}
-}
-
-// presetContextWindow is the context size p's Balanced preset declares, or
-// zero for Default.
-func presetContextWindow(p provider.Provider) int {
-	maxContext, _, _, ok := provider.ContextPresetValues(provider.ProviderContextPreset(p))
-	if !ok {
-		return 0
-	}
-	window, _ := strconv.Atoi(maxContext)
-	return window
 }
 
 // maskKey keeps the last four characters; everything else is hidden.
@@ -1207,12 +1185,6 @@ func applyProviderInput(p *provider.Provider, input *ProviderInput, clearKey boo
 			return fmt.Errorf("effortLevel: expected one of %s, got %q", strings.Join(EffortLevels, ", "), *input.EffortLevel)
 		}
 		p.EffortLevel = level
-	}
-	if input.FastMode != nil {
-		p.FastMode = *input.FastMode
-	}
-	if input.ContextPreset != nil {
-		p.ContextPreset = strings.TrimSpace(*input.ContextPreset)
 	}
 	return nil
 }

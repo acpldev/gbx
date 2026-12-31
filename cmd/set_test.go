@@ -296,109 +296,14 @@ func TestReviewPageShowsModelMapping(t *testing.T) {
 	enterDetectedReview(m, "model-a", "model-b", "model-c")
 
 	view := renderView(t, m)
-	for _, expected := range []string{"Models", "Model Pool", "model-a", "model-b", "model-c", "Context & Compact"} {
+	for _, expected := range []string{"Models", "Model Pool", "model-a", "model-b", "model-c", "Default Model"} {
 		if !strings.Contains(view, expected) {
 			t.Fatalf("expected review page to contain %q, got %q", expected, view)
 		}
 	}
 }
 
-func TestReviewShowsPerSlotContextRecommendationAndUnknownSafety(t *testing.T) {
-	original := locale.Current()
-	t.Cleanup(func() { locale.SetLanguage(original) })
-	locale.SetLanguage("en")
-
-	p := provider.Provider{
-		Type:     "openai",
-		Endpoint: "https://example.test/v1",
-		Model:    "gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna",
-	}
-	m := NewAdvancedConfigModel(&p)
-	enterDetectedReview(m, "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
-	view := renderView(t, m)
-	// Only Default and Balanced exist, so old/custom presets are absent.
-	for _, removed := range []string{"300K", "Switch-safe", "Maximum", "Custom (preserve)"} {
-		if strings.Contains(view, removed) {
-			t.Fatalf("single page still offers the removed preset %q: %q", removed, view)
-		}
-	}
-	if !strings.Contains(view, "Default  200K / 1M & 85%") {
-		t.Fatalf("expected default compact summary, got %q", view)
-	}
-
-	// OAuth providers use the same explicit choices.
-	oauth := p
-	oauth.OAuthProvider = "gpt"
-	mo := readyOAuthPage(NewAdvancedConfigModel(&oauth))
-	enterDetectedReview(mo, "gpt-5.6-sol")
-	if view := renderView(t, mo); !strings.Contains(view, "Default  200K / 1M & 85%") {
-		t.Fatalf("expected Default context choice for OAuth, got %q", view)
-	}
-}
-
-func TestCompactPresetCyclesAllSupportedTiers(t *testing.T) {
-	original := locale.Current()
-	t.Cleanup(func() { locale.SetLanguage(original) })
-	locale.SetLanguage("en")
-
-	p := provider.Provider{
-		Model: "model[1m]",
-		Env: map[string]string{
-			autoCompactWindowEnv: "750000",
-			autoCompactPctEnv:    "82",
-		},
-	}
-	m := NewAdvancedConfigModel(&p)
-	enterDetectedReview(m, "model")
-	p.Model = "model[1m]"
-	// Unsupported old/custom settings open on Default and are cleared on save.
-	if m.live().compactPreset != compactPresetDefault || !hasUnsupportedContextConfig(*m.p) {
-		t.Fatalf("compact preset = %v, want Default with unsupported env", m.live().compactPreset)
-	}
-	m.cursor = m.mainRowIndex(rowContext)
-
-	forward := []struct {
-		preset compactPreset
-		label  string
-	}{
-		{compactPresetBalanced500K, "Balanced 500K / 1M & 85%"},
-		{compactPresetBalanced800K, "Balanced 800K / 1M & 85%"},
-		{compactPresetDefault, "Default  200K / 1M & 85%"},
-	}
-	for _, want := range forward {
-		m.handleKey(tui.KeyEvent{Key: tui.KeyRight})
-		if m.live().compactPreset != want.preset || m.compactSummary() != want.label {
-			t.Fatalf("right cycle = preset %v summary %q, want %v %q", m.live().compactPreset, m.compactSummary(), want.preset, want.label)
-		}
-		if p.Model != "model[1m]" {
-			t.Fatalf("cycling compact cleared [1m] marker in pool: %q", p.Model)
-		}
-	}
-
-	// Left cycles in the reverse order: Default → 800K → 500K → Default.
-	for _, want := range []compactPreset{compactPresetBalanced800K, compactPresetBalanced500K, compactPresetDefault} {
-		m.handleKey(tui.KeyEvent{Key: tui.KeyLeft})
-		if m.live().compactPreset != want {
-			t.Fatalf("left cycle = %v, want %v", m.live().compactPreset, want)
-		}
-	}
-
-	applyCompactPreset(&p, m.live().compactPreset)
-	for _, key := range []string{maxContextTokensEnv, autoCompactWindowEnv, autoCompactPctEnv} {
-		if value, ok := p.Env[key]; ok {
-			t.Fatalf("%s = %q, want it unset on Default", key, value)
-		}
-	}
-
-	view := renderView(t, m)
-	for _, expected := range []string{"Context & Compact", "Default"} {
-		if !strings.Contains(view, expected) {
-			t.Fatalf("single page view missing %q: %s", expected, view)
-		}
-	}
-}
-
-func TestManualReviewPageShowsRuntimeSettings(t *testing.T) {
+func TestManualReviewPageShowsActiveAndActions(t *testing.T) {
 	original := locale.Current()
 	t.Cleanup(func() { locale.SetLanguage(original) })
 	locale.SetLanguage("en")
@@ -413,8 +318,7 @@ func TestManualReviewPageShowsRuntimeSettings(t *testing.T) {
 	view := renderView(t, m)
 	for _, expected := range []string{
 		"Models", "gpt-5.6-sol",
-		"Runtime",
-		"Fast",
+		"Default Model",
 		"Set as active provider",
 		"Save & Activate",
 	} {
@@ -422,8 +326,8 @@ func TestManualReviewPageShowsRuntimeSettings(t *testing.T) {
 			t.Fatalf("expected manual review to contain %q, got %q", expected, view)
 		}
 	}
-	if strings.Contains(view, "Tool Search") || strings.Contains(view, "Default · 3") {
-		t.Fatalf("tool settings should not be shown in review: %q", view)
+	if strings.Contains(view, "Tool Search") || strings.Contains(view, "Default · 3") || strings.Contains(view, "Fast") || strings.Contains(view, "Context & Compact") {
+		t.Fatalf("removed settings should not be shown in review: %q", view)
 	}
 }
 
@@ -452,7 +356,7 @@ func TestReviewPageFitsThirtyLineTerminal(t *testing.T) {
 	}
 }
 
-func TestAutoReviewPageShowsRuntimeControls(t *testing.T) {
+func TestAutoReviewPageShowsModelsAndActiveControls(t *testing.T) {
 	original := locale.Current()
 	t.Cleanup(func() { locale.SetLanguage(original) })
 	locale.SetLanguage("en")
@@ -462,9 +366,8 @@ func TestAutoReviewPageShowsRuntimeControls(t *testing.T) {
 	enterDetectedReview(m, "gpt-5.6-sol")
 
 	view := renderView(t, m)
-	// Runtime editors are always available on the single page.
-	if !strings.Contains(view, "Runtime") || !strings.Contains(view, "Fast") {
-		t.Fatalf("review should show runtime editors, got %q", view)
+	if !strings.Contains(view, "Default Model") || !strings.Contains(view, "Set as active provider") {
+		t.Fatalf("review should show model and active controls, got %q", view)
 	}
 }
 
@@ -479,7 +382,7 @@ func TestReviewPageCanSelectOpenAIResponses(t *testing.T) {
 		t.Fatalf("protocol toggle stored %q, want openai_responses", p.Type)
 	}
 	view := renderView(t, m)
-	for _, want := range []string{"‹ Responses ›", "Fast"} {
+	for _, want := range []string{"‹ Responses ›", "Default Model"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("Responses review should contain %q, got %q", want, view)
 		}
@@ -498,16 +401,16 @@ func TestOpenAIReviewStaysOnSinglePage(t *testing.T) {
 	m := NewAdvancedConfigModel(&p)
 	enterDetectedReview(m, "gpt-test")
 
-	// Detection success places the cursor on Context & Compact.
-	if m.cursor != m.mainRowIndex(rowContext) {
-		t.Fatalf("cursor=%d, want rowContext %d", m.cursor, m.mainRowIndex(rowContext))
+	// Detection success places the cursor on Default Model.
+	if m.cursor != m.mainRowIndex(rowDefaultModel) {
+		t.Fatalf("cursor=%d, want rowDefaultModel %d", m.cursor, m.mainRowIndex(rowDefaultModel))
 	}
 	view := renderView(t, m)
 	if !strings.Contains(view, "Protocol") {
 		t.Fatalf("single page missing editable Protocol row: %q", view)
 	}
-	if !strings.Contains(view, "Context & Compact") {
-		t.Fatalf("single page must show Context & Compact: %q", view)
+	if !strings.Contains(view, "Default Model") {
+		t.Fatalf("single page must show Default Model: %q", view)
 	}
 }
 

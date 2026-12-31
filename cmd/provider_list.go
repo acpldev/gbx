@@ -101,8 +101,6 @@ func printProviderDetails(out io.Writer, cfg *provider.Config, names []string) e
 			fmt.Fprintf(out, "    Helper   : %s\n", helper)
 		}
 		fmt.Fprintf(out, "    Effort   : %s\n", providerEffortSummary(p))
-		fmt.Fprintf(out, "    Fast     : %s\n", providerFastSummary(p))
-		fmt.Fprintf(out, "    Context  : %s\n", providerOneMSummary(p))
 		fmt.Fprintf(out, "    Models   : %s\n", formatModelCount(p.Model))
 		if p.Model != "" {
 			fmt.Fprintf(out, "    Pool IDs : %s\n", p.Model)
