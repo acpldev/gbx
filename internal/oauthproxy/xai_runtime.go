@@ -352,6 +352,6 @@ func startXaiOAuth(parent context.Context, modelSpec, credentialFile string) (*R
 		runtime.cleanup = append([]func(){stopRefresh}, runtime.cleanup...)
 	}
 	LogInfof("runtime start oauth provider=grok backend=xai protocol=openai_responses port=%s credential_file=%s model_count=%d catalog_cached=%t",
-		strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.models), resolvedCatalog.fromCache)
+		strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.Models()), resolvedCatalog.fromCache)
 	return runtime, nil
 }

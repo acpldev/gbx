@@ -275,7 +275,7 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 		runtime.cleanup = append([]func(){stopRefresh}, runtime.cleanup...)
 	}
 	LogInfof("runtime start oauth provider=gpt backend=codex auth_mode=%s protocol=codex_responses port=%s credential_file=%s model_count=%d catalog_cached=%t",
-		authModeLabel, strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.models), resolvedCatalog.fromCache)
+		authModeLabel, strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.Models()), resolvedCatalog.fromCache)
 	return runtime, nil
 }
 

@@ -177,13 +177,22 @@ func (c *kiroModelCatalog) store(path string, models []kiroAvailableModel, fetch
 	c.cache[path] = kiroModelCacheEntry{models: models, fetchedAt: fetchedAt}
 }
 
-func (c *kiroModelCatalog) markStaleFailure(path string, until time.Time) {
+func (c *kiroModelCatalog) storeStaleFailure(path string, fallback kiroModelCacheEntry, until time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.cache == nil {
+		c.cache = make(map[string]kiroModelCacheEntry)
+	}
 	if entry, ok := c.cache[path]; ok {
 		entry.retryAfter = until
 		c.cache[path] = entry
+		return
 	}
+	if len(fallback.models) == 0 {
+		return
+	}
+	fallback.retryAfter = until
+	c.cache[path] = fallback
 }
 
 // retain evicts cached catalogs for credentials that are no longer selected, so
@@ -333,7 +342,7 @@ func (s *kiroService) availableModels(ctx context.Context) ([]kiroAvailableModel
 		result := <-results
 		if result.err != nil {
 			if result.pending.hasCache {
-				catalog.markStaleFailure(result.pending.credential.path, oauthModelCacheNow().Add(kiroModelsStaleFailureBackoff))
+				catalog.storeStaleFailure(result.pending.credential.path, result.pending.cached, oauthModelCacheNow().Add(kiroModelsStaleFailureBackoff))
 				mergeKiroAvailableModels(merged, result.pending.cached.models)
 				successes++
 				LogWarnf("kiro model discovery uses stale cache credential=%q error=%v", result.pending.credential.fileName, result.err)

@@ -521,10 +521,25 @@ func TestCodexXaiCursorAndKiroOAuthModelDiskCache(t *testing.T) {
 	})
 
 	t.Run("kiro", func(t *testing.T) {
+		var clockMu sync.Mutex
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		origNow := oauthModelCacheNow
+		oauthModelCacheNow = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		t.Cleanup(func() { oauthModelCacheNow = origNow })
+
 		var hits atomic.Int32
+		var failUpstream atomic.Bool
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/ListAvailableModels" {
 				hits.Add(1)
+				if failUpstream.Load() {
+					http.Error(w, "temporary outage", http.StatusInternalServerError)
+					return
+				}
 				_, _ = io.WriteString(w, `{"models":[{"modelId":"claude-sonnet-4-6","modelName":"Claude Sonnet 4.6"}]}`)
 				return
 			}
@@ -543,13 +558,8 @@ func TestCodexXaiCursorAndKiroOAuthModelDiskCache(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(authDir, credFile), raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		fetchModels := func() []string {
+		fetchModelsOnRuntime := func(rt *Runtime) []string {
 			t.Helper()
-			rt, err := StartOAuth(context.Background(), ProviderKiro, "", credFile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rt.Stop()
 			req, _ := http.NewRequest(http.MethodGet, rt.Endpoint()+"/models", nil)
 			req.Header.Set("Authorization", "Bearer "+rt.APIKey())
 			resp, err := http.DefaultClient.Do(req)
@@ -574,10 +584,41 @@ func TestCodexXaiCursorAndKiroOAuthModelDiskCache(t *testing.T) {
 			}
 			return ids
 		}
+		fetchModels := func() []string {
+			t.Helper()
+			rt, err := StartOAuth(context.Background(), ProviderKiro, "", credFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Stop()
+			return fetchModelsOnRuntime(rt)
+		}
 		ids1 := fetchModels()
 		ids2 := fetchModels()
 		if hits.Load() != 1 || !slices.Contains(ids1, "claude-sonnet-4-6") || !slices.Contains(ids2, "claude-sonnet-4-6") {
 			t.Fatalf("kiro disk cache: hits=%d ids1=%v ids2=%v", hits.Load(), ids1, ids2)
+		}
+
+		// Expired disk cache + failing upstream: falls back to expired disk cache AND
+		// records kiroModelsStaleFailureBackoff so an immediate retry does not re-hit upstream.
+		clockMu.Lock()
+		now = now.Add(3 * time.Hour)
+		clockMu.Unlock()
+		failUpstream.Store(true)
+
+		rtExpired, err := StartOAuth(context.Background(), ProviderKiro, "", credFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rtExpired.Stop()
+		ids3 := fetchModelsOnRuntime(rtExpired)
+		hitsAfterFirstFail := hits.Load()
+		if hitsAfterFirstFail <= 1 || !slices.Contains(ids3, "claude-sonnet-4-6") {
+			t.Fatalf("kiro expired fallback: hits=%d ids3=%v", hitsAfterFirstFail, ids3)
+		}
+		ids4 := fetchModelsOnRuntime(rtExpired)
+		if hits.Load() != hitsAfterFirstFail || !slices.Contains(ids4, "claude-sonnet-4-6") {
+			t.Fatalf("kiro expired fallback did not honor backoff: hits went %d -> %d, ids4=%v", hitsAfterFirstFail, hits.Load(), ids4)
 		}
 	})
 }
