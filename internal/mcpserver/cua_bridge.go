@@ -27,13 +27,15 @@ func IsComputerUseTool(name string) bool {
 	}
 }
 
-// Close shuts down background helper processes and bridge clients owned by Server.
+// Close shuts down background helper processes, bridge clients, and async logs
+// owned by Server. Safe to call more than once.
 func (s *Server) Close() {
 	if s == nil {
 		return
 	}
 	s.closeCUA()
 	s.closeServeBridge()
+	s.closeLogger()
 }
 
 // InvokeComputerUseTool executes one allowlisted desktop/browser/mobile tool

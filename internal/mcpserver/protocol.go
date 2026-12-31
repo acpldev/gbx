@@ -986,6 +986,60 @@ func (s *Server) refreshRoots(ctx context.Context) {
 }
 
 func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method string, params json.RawMessage) {
+	resp, _ := s.processRequest(ctx, id, method, params, requestOptions{
+		bidirectional: true,
+		emitProgress:  true,
+	})
+	_ = s.writeMessage(resp)
+}
+
+type requestOptions struct {
+	bidirectional   bool
+	emitProgress    bool
+	protocolVersion string
+}
+
+func rpcResultMessage(id json.RawMessage, result any) rpcMessage {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return rpcErrorMessage(id, -32603, err.Error())
+	}
+	return rpcMessage{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  raw,
+	}
+}
+
+func rpcErrorMessage(id json.RawMessage, code int, message string) rpcMessage {
+	return rpcMessage{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &rpcError{
+			Code:    code,
+			Message: message,
+		},
+	}
+}
+
+func protocolSupportsStructuredOutput(protoVer string) bool {
+	switch protoVer {
+	case "2024-11-05", "2025-03-26":
+		return false
+	default:
+		return true
+	}
+}
+
+// processRequest executes one JSON-RPC 2.0 request against Server and returns
+// the response envelope plus the negotiated protocol version when method is
+// "initialize". Shared by stdio Serve and Streamable HTTP HTTPHandler.
+func (s *Server) processRequest(ctx context.Context, id json.RawMessage, method string, params json.RawMessage, opts requestOptions) (rpcMessage, string) {
+	structured := s.supportsStructuredOutput()
+	if opts.protocolVersion != "" {
+		structured = protocolSupportsStructuredOutput(opts.protocolVersion)
+	}
+
 	switch method {
 	case "initialize":
 		var initParams struct {
@@ -995,10 +1049,12 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 			} `json:"capabilities"`
 		}
 		_ = json.Unmarshal(params, &initParams)
-		hasRoots := initParams.Capabilities.Roots != nil && !bytes.Equal(bytes.TrimSpace(*initParams.Capabilities.Roots), []byte("null"))
-		s.rootsMu.Lock()
-		s.clientSupportsRoots = hasRoots
-		s.rootsMu.Unlock()
+		hasRoots := opts.bidirectional && initParams.Capabilities.Roots != nil && !bytes.Equal(bytes.TrimSpace(*initParams.Capabilities.Roots), []byte("null"))
+		if opts.bidirectional {
+			s.rootsMu.Lock()
+			s.clientSupportsRoots = hasRoots
+			s.rootsMu.Unlock()
+		}
 		if !hasRoots || s.workspaces.Locked() {
 			s.markInitialRootsDone()
 		}
@@ -1030,7 +1086,7 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 				}
 			}
 		}
-		s.sendResult(id, map[string]any{
+		return rpcResultMessage(id, map[string]any{
 			"protocolVersion": protoVer,
 			"capabilities": map[string]any{
 				"tools": map[string]any{"listChanged": true},
@@ -1040,13 +1096,12 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 				"version": s.cfg.Version,
 			},
 			"instructions": instructions,
-		})
+		}), protoVer
 
 	case "ping":
-		s.sendResult(id, map[string]any{})
+		return rpcResultMessage(id, map[string]any{}), ""
 
 	case "tools/list":
-		structured := s.supportsStructuredOutput()
 		batchOnly := s.batchOnly.Load()
 		noFile := s.noFileTools.Load()
 		advertised := make([]ToolDef, 0, len(s.tools))
@@ -1069,20 +1124,18 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 			advertised = append(advertised, t)
 		}
 		s.logf("tools/list (%d tools advertised)", len(advertised))
-		s.sendResult(id, map[string]any{
+		return rpcResultMessage(id, map[string]any{
 			"tools": advertised,
-		})
+		}), ""
 
 	case "tools/call":
 		var call callToolParams
 		if err := json.Unmarshal(params, &call); err != nil {
-			s.sendError(id, -32602, "invalid tools/call params: "+err.Error())
-			return
+			return rpcErrorMessage(id, -32602, "invalid tools/call params: "+err.Error()), ""
 		}
 		if s.noFileTools.Load() && isFileWriteTool(call.Name) {
 			s.logf("tools/call %s -> disabled by --no-file-tools", call.Name)
-			s.sendError(id, -32602, fmt.Sprintf("tool %q is disabled by --no-file-tools; use host native file tools instead", call.Name))
-			return
+			return rpcErrorMessage(id, -32602, fmt.Sprintf("tool %q is disabled by --no-file-tools; use host native file tools instead", call.Name)), ""
 		}
 		args := call.Arguments
 		if len(bytes.TrimSpace(args)) == 0 {
@@ -1090,13 +1143,14 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 		}
 		if !s.hasTool(call.Name) {
 			s.logf("tools/call %s -> unknown tool", call.Name)
-			s.sendError(id, -32602, fmt.Sprintf("unknown tool %q", call.Name))
-			return
+			return rpcErrorMessage(id, -32602, fmt.Sprintf("unknown tool %q", call.Name)), ""
 		}
 		progressRequested := false
-		if token := bytes.TrimSpace(call.Meta.ProgressToken); len(token) > 0 && !bytes.Equal(token, []byte("null")) {
-			ctx = withProgress(ctx, &progressReporter{s: s, token: append(json.RawMessage(nil), token...)})
-			progressRequested = true
+		if opts.emitProgress {
+			if token := bytes.TrimSpace(call.Meta.ProgressToken); len(token) > 0 && !bytes.Equal(token, []byte("null")) {
+				ctx = withProgress(ctx, &progressReporter{s: s, token: append(json.RawMessage(nil), token...)})
+				progressRequested = true
+			}
 		}
 		started := time.Now()
 		s.logf("tools/call %s started (client_progress=%v)", call.Name, progressRequested)
@@ -1104,11 +1158,10 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 		elapsed := time.Since(started).Milliseconds()
 		if err != nil {
 			s.logf("tools/call %s failed (%dms): %s", call.Name, elapsed, err.Error())
-			s.sendResult(id, callToolResult{
+			return rpcResultMessage(id, callToolResult{
 				Content: []contentBlock{{Type: "text", Text: "Error: " + err.Error()}},
 				IsError: true,
-			})
-			return
+			}), ""
 		}
 		s.logf("tools/call %s ok (%dms images=%d)", call.Name, elapsed, len(out.Images))
 		blocks := make([]contentBlock, 0, 1+len(out.Images))
@@ -1130,19 +1183,19 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 		result := callToolResult{
 			Content: blocks,
 		}
-		if s.supportsStructuredOutput() {
+		if structured {
 			result.StructuredContent = structuredObject(out.Text)
 		}
-		s.sendResult(id, result)
+		return rpcResultMessage(id, result), ""
 
 	case "resources/list":
-		s.sendResult(id, map[string]any{"resources": []any{}})
+		return rpcResultMessage(id, map[string]any{"resources": []any{}}), ""
 
 	case "prompts/list":
-		s.sendResult(id, map[string]any{"prompts": []any{}})
+		return rpcResultMessage(id, map[string]any{"prompts": []any{}}), ""
 
 	default:
-		s.sendError(id, -32601, fmt.Sprintf("method %q not found", method))
+		return rpcErrorMessage(id, -32601, fmt.Sprintf("method %q not found", method)), ""
 	}
 }
 
