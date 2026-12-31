@@ -894,3 +894,79 @@ func TestQoderOutputTokensAvoidsHardcoded32KCap(t *testing.T) {
 		t.Fatalf("synthesized model Config unexpectedly set max_output_tokens")
 	}
 }
+
+func TestQoderConvertCapsLargeMergedUserTurnInChatContext(t *testing.T) {
+	catalog := []qoderModel{{ID: "efficient", Name: "Efficient"}}
+
+	// 1. Short prompt is preserved verbatim in chat_context and messages.
+	shortPrompt := "Check status and report."
+	shortPayload, err := json.Marshal(map[string]any{
+		"model": "efficient",
+		"input": []map[string]any{
+			{"type": "message", "role": "user", "content": shortPrompt},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortConv, err := convertResponsesToQoder(shortPayload, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortCtx := shortConv.body["chat_context"].(map[string]any)
+	shortExtra := shortCtx["extra"].(map[string]any)
+	if shortCtx["text"] != shortPrompt || shortExtra["originalContent"] != shortPrompt {
+		t.Fatalf("short prompt should stay verbatim: text=%q original=%q", shortCtx["text"], shortExtra["originalContent"])
+	}
+
+	// 2. Large post-compaction merged user turn (~40 KB across consecutive user items,
+	// including multi-byte UTF-8 runes) stays full in messages[] while chat_context
+	// metadata is capped to qoderChatContextMaxRunes without splitting UTF-8 runes.
+	partA := strings.Repeat("compaction-summary-★-", 1000) // 21,000 runes (> 20 KB)
+	partB := strings.Repeat("system-reminder-Ω-", 1200)    // 21,600 runes (> 20 KB)
+	partC := "continue"
+	largePayload, err := json.Marshal(map[string]any{
+		"model": "efficient",
+		"input": []map[string]any{
+			{"type": "message", "role": "user", "content": partA},
+			{"type": "message", "role": "user", "content": partB},
+			{"type": "message", "role": "user", "content": partC},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	largeConv, err := convertResponsesToQoder(largePayload, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expectedFull := partA + "\n" + partB + "\n" + partC
+	msgs := largeConv.body["messages"].([]any)
+	if len(msgs) == 0 {
+		t.Fatalf("expected non-empty messages")
+	}
+	lastMsg := msgs[len(msgs)-1].(map[string]any)
+	if lastMsg["content"] != expectedFull {
+		t.Fatalf("messages[] content was modified or truncated: got len=%d, want len=%d", len(fmt.Sprint(lastMsg["content"])), len(expectedFull))
+	}
+
+	chatCtx := largeConv.body["chat_context"].(map[string]any)
+	extra := chatCtx["extra"].(map[string]any)
+	ctxText := chatCtx["text"].(string)
+	origText := extra["originalContent"].(string)
+	if ctxText != origText {
+		t.Fatalf("chat_context.text and originalContent diverged")
+	}
+	if gotRunes := len([]rune(ctxText)); gotRunes != qoderChatContextMaxRunes {
+		t.Fatalf("chat_context.text rune count = %d, want %d", gotRunes, qoderChatContextMaxRunes)
+	}
+	if !strings.HasPrefix(expectedFull, ctxText) {
+		t.Fatalf("chat_context.text is not a valid prefix of merged user content")
+	}
+
+	biz := largeConv.body["business"].(map[string]any)
+	if gotNameRunes := len([]rune(biz["name"].(string))); gotNameRunes != 30 {
+		t.Fatalf("business.name rune count = %d, want 30", gotNameRunes)
+	}
+}

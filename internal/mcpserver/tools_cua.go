@@ -10,6 +10,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 )
@@ -268,6 +270,324 @@ type uiActArgs struct {
 	FullScreen         bool     `json:"full_screen"`
 }
 
+var cuaFieldAliasHints = map[string][]string{
+	"profiledir":    {"user_data_dir"},
+	"profilepath":   {"user_data_dir"},
+	"profile":       {"user_data_dir"},
+	"userdir":       {"user_data_dir"},
+	"datadir":       {"user_data_dir"},
+	"chromedir":     {"user_data_dir"},
+	"browserdir":    {"user_data_dir"},
+	"js":            {"script"},
+	"code":          {"script"},
+	"expression":    {"script"},
+	"javascript":    {"script"},
+	"eval":          {"script"},
+	"css":           {"selector"},
+	"cssselector":   {"selector"},
+	"element":       {"selector"},
+	"path":          {"output_path", "files"},
+	"filepath":      {"output_path", "files"},
+	"savepath":      {"output_path"},
+	"output":        {"output_path"},
+	"outpath":       {"output_path"},
+	"file":          {"output_path", "files"},
+	"filepaths":     {"files"},
+	"timeout":       {"timeout_ms"},
+	"wait":          {"wait_ms"},
+	"delay":         {"wait_ms"},
+	"delayms":       {"wait_ms"},
+	"sleep":         {"wait_ms"},
+	"sleepms":       {"wait_ms"},
+	"duration":      {"duration_ms"},
+	"hold":          {"hold_ms"},
+	"poll":          {"poll_ms"},
+	"interval":      {"poll_ms"},
+	"intervalms":    {"poll_ms"},
+	"stable":        {"stable_ms"},
+	"endx":          {"to_x"},
+	"targetx":       {"to_x"},
+	"endy":          {"to_y"},
+	"targety":       {"to_y"},
+	"startx":        {"from_x"},
+	"starty":        {"from_y"},
+	"deltax":        {"dx"},
+	"deltay":        {"dy"},
+	"w":             {"width"},
+	"h":             {"height"},
+	"maxwidth":      {"max_dim"},
+	"maxsize":       {"max_dim"},
+	"maxdimension":  {"max_dim"},
+	"scale":         {"max_dim", "device_scale_factor"},
+	"fullpage":      {"full_page", "full_screen"},
+	"fullscreen":    {"full_screen", "full_page"},
+	"cdp":           {"cdp_url"},
+	"wsurl":         {"cdp_url"},
+	"debuggerurl":   {"cdp_url"},
+	"endpoint":      {"cdp_url"},
+	"method":        {"cdp_method"},
+	"params":        {"cdp_params"},
+	"args":          {"cdp_params"},
+	"parameters":    {"cdp_params"},
+	"filter":        {"query", "contains"},
+	"search":        {"query", "contains"},
+	"maxlength":     {"max_chars", "max_text_length"},
+	"maxlen":        {"max_chars", "max_text_length"},
+	"appname":       {"app"},
+	"application":   {"app"},
+	"bundleid":      {"app"},
+	"winid":         {"window_id"},
+	"window":        {"window_id"},
+	"target":        {"target_id"},
+	"pageid":        {"target_id"},
+	"tab":           {"tab_id"},
+	"dpr":           {"device_scale_factor"},
+	"devicescale":   {"device_scale_factor"},
+	"scalefactor":   {"device_scale_factor"},
+	"ua":            {"user_agent"},
+	"enter":         {"press_enter"},
+	"submit":        {"press_enter"},
+	"value":         {"text"},
+	"hotkey":        {"keys"},
+	"shortcut":      {"keys"},
+	"includehidden": {"include_offscreen"},
+	"count":         {"click_count"},
+	"clicks":        {"click_count"},
+	"incognito":     {"ephemeral"},
+	"temp":          {"ephemeral"},
+	"temporary":     {"ephemeral"},
+	"urlfilter":     {"url_contains"},
+	"titlefilter":   {"title_contains"},
+}
+
+func normalizeFieldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if r == '_' || r == '-' || r == ' ' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func derefStructType(t reflect.Type) reflect.Type {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t != nil && t.Kind() == reflect.Struct {
+		return t
+	}
+	return nil
+}
+
+func structJSONFieldMap(t reflect.Type) map[string]reflect.Type {
+	out := make(map[string]reflect.Type)
+	collectStructJSONFields(t, out)
+	return out
+}
+
+func collectStructJSONFields(t reflect.Type, out map[string]reflect.Type) {
+	t = derefStructType(t)
+	if t == nil {
+		return
+	}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			if f.Anonymous && derefStructType(f.Type) != nil {
+				collectStructJSONFields(f.Type, out)
+				continue
+			}
+			name = f.Name
+		}
+		out[name] = f.Type
+	}
+}
+
+func structJSONFieldNames(t reflect.Type) []string {
+	fieldMap := structJSONFieldMap(t)
+	if len(fieldMap) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(fieldMap))
+	for name := range fieldMap {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func resolveUnknownFieldStructType(raw []byte, t reflect.Type, field string, depth int) reflect.Type {
+	t = derefStructType(t)
+	if t == nil || depth > 4 {
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return t
+	}
+	fieldMap := structJSONFieldMap(t)
+	if _, ok := obj[field]; ok {
+		if _, known := fieldMap[field]; !known {
+			return t
+		}
+	}
+	for key, val := range obj {
+		ft, ok := fieldMap[key]
+		if !ok {
+			continue
+		}
+		trimmed := bytes.TrimSpace(val)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if st := derefStructType(ft); st != nil && trimmed[0] == '{' {
+			if found := resolveUnknownFieldStructType(trimmed, st, field, depth+1); found != nil {
+				return found
+			}
+		}
+		if (ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array) && trimmed[0] == '[' {
+			if elemType := derefStructType(ft.Elem()); elemType != nil {
+				var items []json.RawMessage
+				if json.Unmarshal(trimmed, &items) == nil {
+					for _, item := range items {
+						if found := resolveUnknownFieldStructType(item, elemType, field, depth+1); found != nil {
+							return found
+						}
+					}
+				}
+			}
+		}
+	}
+	if _, ok := obj[field]; ok {
+		return t
+	}
+	return nil
+}
+
+func fieldEditDistance(a, b string) int {
+	ra := []rune(a)
+	rb := []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			del := prev[j] + 1
+			ins := curr[j-1] + 1
+			sub := prev[j-1] + cost
+			m := del
+			if ins < m {
+				m = ins
+			}
+			if sub < m {
+				m = sub
+			}
+			curr[j] = m
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
+}
+
+func suggestCUAField(field string, validFields []string) string {
+	if len(validFields) == 0 {
+		return ""
+	}
+	validSet := make(map[string]bool, len(validFields))
+	normToValid := make(map[string]string, len(validFields))
+	for _, f := range validFields {
+		validSet[f] = true
+		normToValid[normalizeFieldKey(f)] = f
+	}
+	norm := normalizeFieldKey(field)
+	if target, ok := normToValid[norm]; ok {
+		return target
+	}
+	if candidates, ok := cuaFieldAliasHints[norm]; ok {
+		for _, cand := range candidates {
+			if validSet[cand] {
+				return cand
+			}
+		}
+	}
+	lowerField := strings.ToLower(strings.TrimSpace(field))
+	lowerLen := len([]rune(lowerField))
+	normLen := len([]rune(norm))
+	bestField := ""
+	bestDist := math.MaxInt
+	for _, cand := range validFields {
+		d := fieldEditDistance(lowerField, cand)
+		maxLen := lowerLen
+		if cl := len([]rune(cand)); cl > maxLen {
+			maxLen = cl
+		}
+		normCand := normalizeFieldKey(cand)
+		if nd := fieldEditDistance(norm, normCand); nd < d {
+			d = nd
+			maxLen = normLen
+			if ncl := len([]rune(normCand)); ncl > maxLen {
+				maxLen = ncl
+			}
+		}
+		limit := 2
+		if maxLen <= 3 {
+			limit = 1
+		} else if maxLen >= 8 {
+			limit = 3
+		}
+		if d > limit || d*2 > maxLen {
+			continue
+		}
+		if d < bestDist {
+			bestDist = d
+			bestField = cand
+		}
+	}
+	return bestField
+}
+
+func formatUnknownCUAFieldError(trimmed []byte, dst any, field string) error {
+	targetType := resolveUnknownFieldStructType(trimmed, reflect.TypeOf(dst), field, 0)
+	validFields := structJSONFieldNames(targetType)
+	if len(validFields) == 0 {
+		return fmt.Errorf("invalid arguments: unknown field %q", field)
+	}
+	if suggestion := suggestCUAField(field, validFields); suggestion != "" {
+		return fmt.Errorf(
+			"invalid arguments: unknown field %q (did you mean %q?; valid fields: %s)",
+			field, suggestion, strings.Join(validFields, ", "),
+		)
+	}
+	return fmt.Errorf(
+		"invalid arguments: unknown field %q (valid fields: %s)",
+		field, strings.Join(validFields, ", "),
+	)
+}
+
 func decodeStrictCUAArgs(raw json.RawMessage, dst any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -276,6 +596,9 @@ func decodeStrictCUAArgs(raw json.RawMessage, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		if m := reJSONUnknownField.FindStringSubmatch(err.Error()); len(m) == 2 {
+			return formatUnknownCUAFieldError(trimmed, dst, m[1])
+		}
 		return fmt.Errorf("invalid arguments: %w", err)
 	}
 	var extra any

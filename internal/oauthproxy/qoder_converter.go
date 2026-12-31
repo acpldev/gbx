@@ -159,6 +159,7 @@ func convertResponsesToQoderWithOptions(raw []byte, catalog []qoderModel, httpSe
 	recordID := qoderStableID("qoder-record", request.Model, string(raw), fmt.Sprintf("mt=%d", maxTokens))
 	sessionSeed := firstNonEmptyString(strings.TrimSpace(request.CacheKey), strings.TrimSpace(httpSessionID), strings.TrimSpace(request.SafetyIdentifier), strings.TrimSpace(request.User), uuid.NewString())
 	sessionID := qoderStableID("qoder-session", model.ID, sessionSeed) + "-" + sessionSeed
+	chatContextText := qoderPrefix(lastUser, qoderChatContextMaxRunes)
 	body := map[string]any{
 		"request_id":       uuid.NewString(),
 		"request_set_id":   recordID,
@@ -187,10 +188,10 @@ func convertResponsesToQoderWithOptions(raw []byte, catalog []qoderModel, httpSe
 			"extra": map[string]any{
 				"context":         []any{},
 				"modelConfig":     map[string]any{"key": model.ID, "is_reasoning": model.Reasoning},
-				"originalContent": lastUser,
+				"originalContent": chatContextText,
 			},
 			"features": []any{},
-			"text":     lastUser,
+			"text":     chatContextText,
 		},
 		"model_config": modelConfig,
 		"business": map[string]any{
@@ -684,10 +685,23 @@ func qoderStableID(prefix string, values ...string) string {
 	return hex.EncodeToString(hash.Sum(nil))[:16]
 }
 
+// qoderChatContextMaxRunes bounds the redundant metadata copies of the latest
+// user turn in chat_context.text and chat_context.extra.originalContent. The
+// full user message always stays untruncated in body["messages"]; bounding
+// chat_context prevents post-compaction merged user turns (~40 KB) from being
+// triplicated on every subsequent agentic loop request.
+const qoderChatContextMaxRunes = 1024
+
 func qoderPrefix(value string, maximum int) string {
-	characters := []rune(value)
-	if maximum > 0 && len(characters) > maximum {
-		characters = characters[:maximum]
+	if maximum <= 0 {
+		return value
 	}
-	return string(characters)
+	count := 0
+	for idx := range value {
+		if count == maximum {
+			return value[:idx]
+		}
+		count++
+	}
+	return value
 }

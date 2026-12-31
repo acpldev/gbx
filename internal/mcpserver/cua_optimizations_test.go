@@ -1123,3 +1123,117 @@ func TestBatch3DesktopWindowCachePercentKeyAndRebind(t *testing.T) {
 		t.Fatalf("expected rebound_window_id=309 and previous_window_id=301, got %+v", rebindMap)
 	}
 }
+
+func TestDecodeStrictCUAArgsUnknownFieldHints(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		newDst    func() any
+		wantSubs  []string
+		avoidSubs []string
+	}{
+		{
+			name:   "browser_cdp profile_dir alias",
+			raw:    `{"action":"launch","profile_dir":"/tmp/p","url":"http://localhost:5180/"}`,
+			newDst: func() any { return new(browserCDPArgs) },
+			wantSubs: []string{
+				`unknown field "profile_dir"`,
+				`did you mean "user_data_dir"?`,
+				`valid fields:`,
+				`user_data_dir`,
+			},
+		},
+		{
+			name:   "browser_cdp camelCase userDataDir",
+			raw:    `{"action":"launch","userDataDir":"/tmp/p"}`,
+			newDst: func() any { return new(browserCDPArgs) },
+			wantSubs: []string{
+				`unknown field "userDataDir"`,
+				`did you mean "user_data_dir"?`,
+			},
+		},
+		{
+			name:   "browser_cdp typo usr_data_dir",
+			raw:    `{"action":"launch","usr_data_dir":"/tmp/p"}`,
+			newDst: func() any { return new(browserCDPArgs) },
+			wantSubs: []string{
+				`unknown field "usr_data_dir"`,
+				`did you mean "user_data_dir"?`,
+			},
+		},
+		{
+			name:   "browser_cdp method alias maps to cdp_method",
+			raw:    `{"action":"send","method":"Page.reload"}`,
+			newDst: func() any { return new(browserCDPArgs) },
+			wantSubs: []string{
+				`unknown field "method"`,
+				`did you mean "cdp_method"?`,
+			},
+		},
+		{
+			name:   "browser_eval js alias maps to script",
+			raw:    `{"js":"document.title"}`,
+			newDst: func() any { return new(browserEvalArgs) },
+			wantSubs: []string{
+				`unknown field "js"`,
+				`did you mean "script"?`,
+				`valid fields:`,
+			},
+		},
+		{
+			name:   "ui_act end_x alias maps to to_x",
+			raw:    `{"action":"drag","end_x":200}`,
+			newDst: func() any { return new(uiActArgs) },
+			wantSubs: []string{
+				`unknown field "end_x"`,
+				`did you mean "to_x"?`,
+			},
+		},
+		{
+			name:   "ui_screenshot nested region unknown field uses nested struct fields",
+			raw:    `{"region":{"x":1,"y":2,"w":10,"height":20}}`,
+			newDst: func() any { return new(uiScreenshotArgs) },
+			wantSubs: []string{
+				`unknown field "w"`,
+				`did you mean "width"?`,
+				`valid fields: height, width, x, y`,
+			},
+			avoidSubs: []string{"output_path"},
+		},
+		{
+			name:   "ui_list_windows completely unrelated field omits bogus suggestion",
+			raw:    `{"zzzzzz":true}`,
+			newDst: func() any { return new(uiListWindowsArgs) },
+			wantSubs: []string{
+				`unknown field "zzzzzz"`,
+				`valid fields: app, include_floating, include_offscreen, include_small`,
+			},
+			avoidSubs: []string{"did you mean"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := decodeStrictCUAArgs(json.RawMessage(tc.raw), tc.newDst())
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.raw)
+			}
+			msg := err.Error()
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(msg, sub) {
+					t.Errorf("error %q missing expected substring %q", msg, sub)
+				}
+			}
+			for _, avoid := range tc.avoidSubs {
+				if strings.Contains(msg, avoid) {
+					t.Errorf("error %q unexpectedly contained %q", msg, avoid)
+				}
+			}
+		})
+	}
+
+	var listArgs uiListWindowsArgs
+	if err := decodeStrictCUAArgs(json.RawMessage(`{"app":"Chrome"} {"extra":1}`), &listArgs); err == nil || !strings.Contains(err.Error(), "trailing") {
+		t.Fatalf("expected trailing JSON error, got %v", err)
+	}
+}
