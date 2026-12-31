@@ -170,58 +170,14 @@ func TestDestructiveCommandsExposeYesOnBothSpellings(t *testing.T) {
 	}
 }
 
-func TestPreviewCommandRootAndSubcommand(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	cfg := &provider.Config{
-		ActiveProvider: "alpha",
-		Providers: map[string]provider.Provider{
-			"alpha": {
-				Name:     "alpha",
-				Type:     "openai_responses",
-				Endpoint: "https://alpha.test/v1",
-				Model:    "gpt-5.4",
-			},
-			"beta": {
-				Name:        "beta",
-				Type:        "openai_responses",
-				Endpoint:    "https://beta.test/v1",
-				Model:       "claude-opus-4-6",
-				EffortLevel: "high",
-			},
-		},
+func TestPreviewCommandRemoved(t *testing.T) {
+	if isGbxCommand("preview") {
+		t.Fatal("preview must no longer be registered as a root gbx command")
 	}
-	if err := config.Save(cfg); err != nil {
-		t.Fatalf("seed config: %v", err)
-	}
-
-	out, err := executeCommand(RootCmd(), "preview")
-	if err != nil {
-		t.Fatalf("gbx preview failed: %v", err)
-	}
-	if !strings.Contains(out, `"gpt-5.4"`) {
-		t.Fatalf("gbx preview = %q, want gpt-5.4", out)
-	}
-
-	for _, args := range [][]string{
-		{"preview", "beta"},
-		{"provider", "preview", "beta"},
-		{"preview", "-p", "beta"},
-	} {
-		out, err := executeCommand(RootCmd(), args...)
-		if err != nil {
-			t.Fatalf("gbx %v failed: %v", args, err)
+	for _, c := range providerCmd.Commands() {
+		if c.Name() == "preview" {
+			t.Fatal("preview must no longer be registered under gbx provider")
 		}
-		if !strings.Contains(out, `"claude-opus-4-6"`) || !strings.Contains(out, `"high"`) {
-			t.Fatalf("gbx %v = %q, want claude-opus-4-6 and high", args, out)
-		}
-	}
-
-	if _, err := executeCommand(RootCmd(), "preview", "alpha", "-p", "beta"); err == nil || !strings.Contains(err.Error(), "not both") {
-		t.Fatalf("conflicting args error = %v, want not both", err)
-	}
-	if f := previewCmd.Flags().Lookup("provider"); f != nil {
-		_ = f.Value.Set("")
-		f.Changed = false
 	}
 }
 

@@ -56,13 +56,13 @@ func TestRootHelpUsesNewCommandNames(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	for _, want := range []string{"  acp", "  mcp-server", "  oauth", "  bypass", "  log", "  ls", "  use", "  preview", "  set", "  provider", "  cloud"} {
+	for _, want := range []string{"  acp", "  mcp-server", "  oauth", "  bypass", "  log", "  ls", "  use", "  set", "  provider", "  cloud"} {
 		if !contains(out, want) {
 			t.Fatalf("expected root help to contain %q, got:\n%s", want, out)
 		}
 	}
 	// Old root shortcuts are gone entirely.
-	for _, unwanted := range []string{"\n  codex", "\n  conf", "\n  list", "\n  run", "\n  settings", "acp-permission",
+	for _, unwanted := range []string{"\n  codex", "\n  preview", "\n  conf", "\n  list", "\n  run", "\n  settings", "acp-permission",
 		"\n  cp ", "\n  mv ", "\n  rm ", "\n  login", "\n  push", "\n  pull", "\n  tag ", "\n  status",
 		"\n  import", "\n  auth", "\n  debug", "\n  map"} {
 		if contains(out, unwanted) {
@@ -77,12 +77,12 @@ func TestProviderHelpUsesShortSubcommands(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	for _, want := range []string{"gbx provider [command]", "  ls", "  cp", "  mv", "  rm", "  preview", "  set", "  use", "  models"} {
+	for _, want := range []string{"gbx provider [command]", "  ls", "  cp", "  mv", "  rm", "  set", "  use", "  models"} {
 		if !contains(out, want) {
 			t.Fatalf("expected provider help to contain %q, got:\n%s", want, out)
 		}
 	}
-	for _, unwanted := range []string{"\n  list", "\n  map", "\n  env", "\n  effort"} {
+	for _, unwanted := range []string{"\n  list", "\n  map", "\n  env", "\n  effort", "\n  preview"} {
 		if contains(out, unwanted) {
 			t.Fatalf("provider help should not contain removed command %q, got:\n%s", unwanted, out)
 		}
@@ -92,8 +92,6 @@ func TestProviderHelpUsesShortSubcommands(t *testing.T) {
 func TestProviderSubcommandAliasesExist(t *testing.T) {
 	for _, args := range [][]string{
 		{"provider", "models", "--help"},
-		{"provider", "preview", "--help"},
-		{"preview", "--help"},
 		{"doctor", "--help"},
 		{"mcp-server", "--help"},
 		{"version", "--help"},
@@ -105,7 +103,7 @@ func TestProviderSubcommandAliasesExist(t *testing.T) {
 	}
 	for _, c := range providerCmd.Commands() {
 		switch c.Name() {
-		case "env", "effort", "map":
+		case "env", "effort", "map", "preview":
 			t.Fatalf("removed provider subcommand %q is still registered", c.Name())
 		}
 	}

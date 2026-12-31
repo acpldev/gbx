@@ -25,7 +25,6 @@ Common commands:
   gbx use [name]              Switch providers; default uses Grok Build's own login
   gbx set [name]              Add or update a provider
   gbx ls                      List providers
-  gbx preview [name]          Preview the Grok Build settings JSON
   gbx oauth <backend>         [Experimental] Log in with a subscription account (may be removed)
   gbx serve -p <name>         Use Grok Build in a local browser
   gbx acp [--id <name>]       Run Grok Build as an ACP stdio proxy (ls/reload/restart/logs)

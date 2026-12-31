@@ -25,9 +25,8 @@ Subcommands:
   use [name]     Switch the active provider
   cp/mv/rm       Copy, rename, delete
   models         Availability check for the model pool
-  preview [name] Show the Grok Build model overlay
 
-Root shortcuts: gbx set / gbx ls / gbx use / gbx preview.
+Root shortcuts: gbx set / gbx ls / gbx use.
 `,
 }
 
@@ -407,7 +406,6 @@ func init() {
 		newProviderCopyCommand("cp <source> <target>"),
 		newProviderMoveCommand("mv <source> <target>"),
 		newProviderRemoveCommand("rm <name>"),
-		newProviderPreviewCommand("preview [provider]"),
 		newModelsCommand("models"),
 	)
 	rootCmd.AddCommand(providerCmd)

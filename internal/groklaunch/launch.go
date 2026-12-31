@@ -202,11 +202,6 @@ func resolveGrokAllowedModels(p provider.Provider, extraModels ...string) []stri
 	return allowed
 }
 
-// ConfigOverlay renders model defaults without starting a runtime.
-func ConfigOverlay(p provider.Provider) string {
-	return buildConfigOverlay(p, resolveGrokDefaultModel(p))
-}
-
 func buildConfigOverlay(p provider.Provider, defaultModel string) string {
 	raw, _ := json.Marshal(modelOverlay(p, defaultModel))
 	return string(raw)

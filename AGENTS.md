@@ -52,6 +52,6 @@ Keep these invariants across changes:
 - Test proxy lifecycle and inference with isolated profiles, local fake upstreams and fake credentials.
 - Grok Build session token accounting lives in `gbx-runtime-gb` (exported via `GBX_EXIT_META_FILE` / ACP `PromptResponse.Usage`); do not intercept Grok Build tokens in `ControlGateway`.
 - User-facing Chinese belongs in `cmd/` through `locale.T`; `internal/` has no Chinese literals except `internal/locale`.
-- Provider management lives under `gbx provider` (with root shortcuts `gbx set`, `gbx ls`, `gbx use`, and `gbx preview`), cloud sync under `gbx cloud`; preserve the existing public command layout. Unknown root arguments launch Grok Build, so use isolated tests rather than ad hoc binary invocations.
+- Provider management lives under `gbx provider` (with root shortcuts `gbx set`, `gbx ls`, and `gbx use`), cloud sync under `gbx cloud`; preserve the existing public command layout. Unknown root arguments launch Grok Build, so use isolated tests rather than ad hoc binary invocations.
 
 When a subsystem contract changes, update the matching reference section. Keep implementation detail in the reference instead of growing these startup instructions.

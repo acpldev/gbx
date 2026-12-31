@@ -17,12 +17,13 @@ import (
 )
 
 func TestConfigOverlayConfinesAllowedModelsAndSubagentInheritance(t *testing.T) {
-	raw := ConfigOverlay(provider.Provider{
+	p := provider.Provider{
 		Name:        "gw",
 		Type:        "openai",
 		Model:       "claude-sonnet-4-6[1m], claude-opus-4-6, claude-sonnet-4-6",
 		EffortLevel: "high",
-	})
+	}
+	raw := buildConfigOverlay(p, resolveGrokDefaultModel(p))
 
 	var overlay map[string]any
 	if err := json.Unmarshal([]byte(raw), &overlay); err != nil {
@@ -550,12 +551,14 @@ func TestNormalizeReasoningEffortAndConfigOverlay(t *testing.T) {
 		}
 	}
 
-	ultraOverlay := ConfigOverlay(provider.Provider{Model: "gpt-5.4", EffortLevel: "ultra"})
+	ultraProv := provider.Provider{Model: "gpt-5.4", EffortLevel: "ultra"}
+	ultraOverlay := buildConfigOverlay(ultraProv, resolveGrokDefaultModel(ultraProv))
 	if !strings.Contains(ultraOverlay, `"default_reasoning_effort":"max"`) || strings.Contains(ultraOverlay, "ultra") {
 		t.Fatalf("expected ultra EffortLevel to clamp to max in GROK_CONFIG: %s", ultraOverlay)
 	}
 
-	invalidOverlay := ConfigOverlay(provider.Provider{Model: "gpt-5.4", EffortLevel: "invalid-tier"})
+	invalidProv := provider.Provider{Model: "gpt-5.4", EffortLevel: "invalid-tier"}
+	invalidOverlay := buildConfigOverlay(invalidProv, resolveGrokDefaultModel(invalidProv))
 	if strings.Contains(invalidOverlay, "default_reasoning_effort") {
 		t.Fatalf("expected invalid EffortLevel to be omitted from GROK_CONFIG: %s", invalidOverlay)
 	}

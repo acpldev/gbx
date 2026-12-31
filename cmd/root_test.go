@@ -35,9 +35,14 @@ func TestShortVerboseFlagStaysWithGrokBuild(t *testing.T) {
 func TestRegisteredCommandsAreNotForwarded(t *testing.T) {
 	// A command that gbx owns but isGbxCommand misses would launch a billed
 	// session on a plain typo-free invocation.
-	for _, name := range []string{"doctor", "set", "ls", "use", "preview", "lang", "version", "provider", "serve", "acp", "oauth", "cloud", "bypass", "log", "update", "skills", "skill"} {
+	for _, name := range []string{"doctor", "set", "ls", "use", "lang", "version", "provider", "serve", "acp", "oauth", "cloud", "bypass", "log", "update", "skills", "skill"} {
 		if !isGbxCommand(name) {
 			t.Fatalf("%q is a gbx command but would be forwarded to Grok Build", name)
+		}
+	}
+	for _, removed := range []string{"codex", "preview"} {
+		if isGbxCommand(removed) {
+			t.Fatalf("removed command %q is still registered as a built-in gbx command", removed)
 		}
 	}
 }

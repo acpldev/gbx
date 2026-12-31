@@ -74,9 +74,9 @@ gbx doctor                         # 只读体检；加 --probe 才会逐个测�
 | 命令 | 作用 |
 |---|---|
 | `gbx set [name]` | 新增 / 修改 provider（TUI）；`-m <model>` 设默认模型，`--helper-model <model>` 设辅助模型 |
-| `gbx ls [-a]` / `gbx use <name>` / `gbx preview [name]` | 列出 / 切换 / 预览 provider 配置；`gbx use default` 切回原生模式 |
+| `gbx ls [-a]` / `gbx use <name>` | 列出 / 切换 provider 配置；`gbx use default` 切回原生模式 |
 | `gbx --provider <name> [参数]` | 本次启动临时指定 provider，不改变默认选择 |
-| `gbx provider cp\|mv\|rm\|models\|preview` | provider 管理与模型池探测 |
+| `gbx provider cp\|mv\|rm\|models` | provider 管理与模型池探测 |
 | `gbx acp [ls\|reload\|restart\|logs]` | ACP v1 IDE 代理（GoLand / Zed 等），原生 4 模式与无重启原地热刷新 |
 | `gbx serve [run\|start\|status\|stop]` | 本地浏览器 WebUI（默认关页面自动退出，`start` 后台常驻） |
 | `gbx mcp-server [-w <dir>]` | 独立 MCP `stdio` 本地编码、桌面/移动 Computer Use 与原生 CDP 服务 |
@@ -192,7 +192,7 @@ gbx serve status / gbx serve stop
 - **Provider 协议与模型配置**：
   - API Key provider 的 `type` 可选 `openai`（Chat Completions）或 `openai_responses`（OAuth provider 由其后端决定）。
   - 默认模型通过 `gbx set -m <model>` 或 TUI 设置；辅助模型通过 `gbx set --helper-model <model>` 或会话内 `/helper-model` 设置，亦可在 YAML 中通过 `helperModels:` 按角色覆写（配置 `helperModel` 或 `helperModels.summary` 后自动开启 `GBX_GROK_PROMPT_SUGGESTIONS=true` 与 `GBX_GROK_TURN_SUMMARY=1`，未配置时默认关闭，均可由环境变量显式覆盖）。
-  - 上下文预设支持 `Default`、`Balanced 500K` 与 `Balanced 800K`；可用 `gbx preview` 查看实际传给运行时的模型与推理强度。
+  - 上下文预设支持 `Default`、`Balanced 500K` 与 `Balanced 800K`（可用 `gbx doctor` 查看上下文窗口与模型池校验结果）。
 
 ```yaml
 providers:
@@ -303,9 +303,9 @@ Extra arguments pass through to the runtime and can start a billed session. Put 
 | Command | Purpose |
 |---|---|
 | `gbx set [name]` | Add / edit a provider (TUI); `-m <model>` sets default model, `--helper-model <model>` helper model |
-| `gbx ls [-a]` / `gbx use <name>` / `gbx preview [name]` | List / switch / preview provider overlay; `gbx use default` for native mode |
+| `gbx ls [-a]` / `gbx use <name>` | List / switch providers; `gbx use default` for native mode |
 | `gbx --provider <name> [args]` | Use a provider for one launch without changing the active selection |
-| `gbx provider cp\|mv\|rm\|models\|preview` | Provider management and model pool probing |
+| `gbx provider cp\|mv\|rm\|models` | Provider management and model pool probing |
 | `gbx acp [ls\|reload\|restart\|logs]` | ACP v1 IDE proxy (GoLand / Zed, etc.) with native 4-mode & in-place hot reload |
 | `gbx serve [run\|start\|status\|stop]` | Local browser WebUI (auto-exit on tab close, or `start` detached in background) |
 | `gbx mcp-server [-w <dir>]` | Standalone MCP `stdio` server for coding tools, desktop/mobile Computer Use & native CDP |
@@ -421,7 +421,7 @@ Provides streaming chat, tool approvals, project file & Git panels, isolated ses
 - **Protocols, models & presets**:
   - API-key provider `type`: `openai` (Chat Completions) or `openai_responses` (OAuth backends choose their own protocol).
   - Pin default model with `gbx set -m <model>` and helper model with `gbx set --helper-model <model>` or in-session `/helper-model`; optional `helperModels:` overrides individual roles (`summary`, `compact`, `classifier`, `subagent`). Configuring `helperModel` or `helperModels.summary` auto-enables `GBX_GROK_PROMPT_SUGGESTIONS=true` and `GBX_GROK_TURN_SUMMARY=1` (off by default when unset; always overridable via env).
-  - Context presets: `Default`, `Balanced 500K`, and `Balanced 800K`. Use `gbx preview` to inspect effective model and effort overlays.
+  - Context presets: `Default`, `Balanced 500K`, and `Balanced 800K` (run `gbx doctor` to inspect context-window diagnostics).
 
 ```yaml
 providers:
