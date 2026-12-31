@@ -3,10 +3,15 @@ package oauthproxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSetLogLevelWritesAndDisables(t *testing.T) {
@@ -159,24 +164,142 @@ func TestDebugHTTPBodyRequiresDebugLevel(t *testing.T) {
 	SetLogLevel(LogLevelOff, "")
 	t.Cleanup(func() { SetLogLevel(LogLevelOff, "") })
 
+	t.Setenv("GBX_LOG_PAYLOADS", "1")
 	SetLogLevel(LogLevelInfo, path)
-	DebugHTTPBody("request", []byte(`{"input":"not logged"}`))
+	DebugHTTPBody("request", []byte(`{"input":"not logged at info"}`))
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read log: %v", err)
 	}
-	if strings.Contains(string(data), "not logged") {
+	if strings.Contains(string(data), "not logged at info") {
 		t.Fatalf("payload was logged at info: %s", data)
 	}
 
+	// Default off at debug level unless GBX_LOG_PAYLOADS is opted in.
+	t.Setenv("GBX_LOG_PAYLOADS", "")
 	SetLogLevel(LogLevelDebug, path)
+	DebugHTTPBody("request", []byte(`{"input":"suppressed by default"}`))
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read debug log: %v", err)
+	}
+	if strings.Contains(string(data), "suppressed by default") {
+		t.Fatalf("payload should be suppressed by default at debug: %s", data)
+	}
+
+	t.Setenv("GBX_LOG_PAYLOADS", "yes")
 	DebugHTTPBody("request", []byte(`{"input":"logged"}`))
 	data, err = os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read debug log: %v", err)
 	}
 	if !strings.Contains(string(data), "level=DEBUG") || !strings.Contains(string(data), "logged") {
-		t.Fatalf("payload missing at debug: %s", data)
+		t.Fatalf("payload missing at debug with GBX_LOG_PAYLOADS=yes: %s", data)
+	}
+}
+
+func TestQoderDebugLogsOmitFullPayloadsByDefault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GBX_CONFIG_DIR", filepath.Join(home, "cfg"))
+	t.Setenv("GBX_LOG_PAYLOADS", "")
+
+	authDir, err := ensureAuthDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credPath := filepath.Join(authDir, "qoder-log-test.json")
+	rawCred, _ := json.Marshal(map[string]any{
+		"type": ProviderQoder, "access_token": "valid-access", "refresh_token": "refresh",
+		"user_id": "user-log", "machine_id": "machine-log", "email": "log@example.test",
+		"expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+	})
+	if err := os.WriteFile(credPath, rawCred, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/algo/api/v2/model/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"chat": []any{
+				map[string]any{
+					"key": "qmodel", "enable": true, "display_name": "CATALOG_MARKER_XYZ",
+					"max_input_tokens": 180000, "max_output_tokens": 32768, "source": "system",
+				},
+			}})
+		case "/algo/api/v2/service/pro/sse/agent_chat_generation":
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeQoderTestSSE(w, map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "ok"}}}})
+			writeQoderTestSSE(w, map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "delta": map[string]any{}}}})
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	origAPI, origCenter := qoderAPIBaseURL, qoderCenterBaseURL
+	qoderAPIBaseURL, qoderCenterBaseURL = server.URL, server.URL
+	t.Cleanup(func() { qoderAPIBaseURL, qoderCenterBaseURL = origAPI, origCenter })
+
+	logPath := filepath.Join(t.TempDir(), "qoder-debug.log")
+	if err := SetLogLevel(LogLevelDebug, logPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = SetLogLevel(LogLevelOff, "") })
+
+	runTurn := func(prompt string) {
+		t.Helper()
+		rt, err := StartOAuth(WithForceModelCatalogRefresh(context.Background()), ProviderQoder, "", filepath.Base(credPath))
+		if err != nil {
+			t.Fatalf("StartOAuth: %v", err)
+		}
+		defer rt.Stop()
+		req, _ := http.NewRequest(http.MethodPost, rt.Endpoint()+"/responses",
+			strings.NewReader(`{"model":"qmodel","stream":false,"input":"`+prompt+`"}`))
+		req.Header.Set("Authorization", "Bearer "+rt.APIKey())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /responses: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	// Default debug mode: compact metadata present, full catalog/request bodies omitted.
+	runTurn("PROMPT_SECRET_DEFAULT_OFF")
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	for _, want := range []string{"model_catalog_fetched", "request_converted", "body_bytes=", "upstream_request", "encoded_bytes=", "upstream_response", "status=200", "request_complete"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("debug log missing compact metadata %q:\n%s", want, text)
+		}
+	}
+	for _, forbidden := range []string{"http payload data", "CATALOG_MARKER_XYZ", "PROMPT_SECRET_DEFAULT_OFF"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("debug log leaked full payload %q without GBX_LOG_PAYLOADS:\n%s", forbidden, text)
+		}
+	}
+
+	// Explicit opt-in: both Qoder /models catalog and agent_chat_generation payloads are logged.
+	t.Setenv("GBX_LOG_PAYLOADS", "1")
+	runTurn("PROMPT_SECRET_OPTED_IN")
+	data, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = string(data)
+	for _, want := range []string{"qoder model catalog", "CATALOG_MARKER_XYZ", "qoder request", "PROMPT_SECRET_OPTED_IN"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("debug log with GBX_LOG_PAYLOADS=1 missing %q:\n%s", want, text)
+		}
 	}
 }
 

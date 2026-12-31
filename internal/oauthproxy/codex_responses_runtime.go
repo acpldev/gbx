@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/acpldev/gbx/internal/codexidentity"
@@ -89,6 +90,7 @@ func (c *codexOAuthCredential) isChatGPTTokenSharing() bool {
 type codexResponsesService struct {
 	apiKey            string
 	endpoint          string
+	catalogMu         sync.RWMutex
 	models            []string
 	modelDetails      map[string]protocol.ModelInfo
 	modelRoute        map[string]string
@@ -196,17 +198,28 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 		authModeLabel = chatgptAuthMode
 	}
 
-	discoveryCtx, cancelDiscovery := context.WithTimeout(parent, 20*time.Second)
-	var modelInfos []protocol.ModelInfo
-	var discoverErr error
-	if tokenSharing {
-		modelInfos, discoverErr = discoverChatGPTModelInfos(discoveryCtx, upstreamBaseURL, authorizer)
-	} else {
-		modelInfos, discoverErr = discoverCodexModelInfos(discoveryCtx, upstreamBaseURL, authorizer)
+	cacheBackend := "codex-" + authModeLabel
+	credIdentity := filepath.Base(path) + "\x00" + firstNonEmptyString(credential.subject, credential.accountID, credential.email)
+	fetchCodexCatalog := func(fetchCtx context.Context) ([]protocol.ModelInfo, error) {
+		discoveryCtx, cancelDiscovery := context.WithTimeout(fetchCtx, 20*time.Second)
+		defer cancelDiscovery()
+		if tokenSharing {
+			return discoverChatGPTModelInfos(discoveryCtx, upstreamBaseURL, authorizer)
+		}
+		return discoverCodexModelInfos(discoveryCtx, upstreamBaseURL, authorizer)
 	}
+	resolvedCatalog, discoverErr := resolveOAuthCachedCatalog(
+		parent,
+		cacheBackend,
+		upstreamBaseURL,
+		credIdentity,
+		func(items []protocol.ModelInfo) bool { return len(items) == 0 },
+		fetchCodexCatalog,
+	)
+	modelInfos := resolvedCatalog.models
 	models := codexModelIDs(modelInfos)
-	cancelDiscovery()
 	catalogFallback := discoverErr != nil
+	catalogStale := resolvedCatalog.staleFallback
 	if catalogFallback {
 		if parent.Err() != nil {
 			return nil, parent.Err()
@@ -220,14 +233,8 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 	// Preserve configured routes, but publish the live account catalog so stale
 	// mappings do not limit the choices shown by gbx map and gbx set.
 	effectiveModelSpec := strings.Join(append([]string{modelSpec}, models...), ",")
-	details := make(map[string]protocol.ModelInfo, len(modelInfos))
-	modelNames := make(map[string]string, len(modelInfos))
-	for _, info := range modelInfos {
-		details[strings.ToLower(info.ID)] = info
-		if name := strings.TrimSpace(info.DisplayName); name != "" {
-			modelNames[info.ID] = name
-		}
-	}
+	details, modelNames := codexCatalogMetadata(modelInfos)
+	var serviceRef *codexResponsesService
 	runtime, err := startCodexResponsesRuntimeWithService(parent, upstreamBaseURL, effectiveModelSpec, authorizer,
 		func(apiKey, endpoint string, routes []runtimeModelRoute, auth codexResponsesAuthorizer, usage *UsageTracker) *codexResponsesService {
 			service := newCodexResponsesService(apiKey, endpoint, routes, auth, usage)
@@ -235,6 +242,7 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 			service.modelDetails = details
 			service.modelsDevProvider = "openai"
 			service.chatgptTokenSharing = tokenSharing
+			serviceRef = service
 			return service
 		})
 	if err != nil {
@@ -246,9 +254,49 @@ func startCodexOAuth(parent context.Context, modelSpec, credentialFile string) (
 	}
 	runtime.modelDetails = details
 	runtime.catalogFallback = catalogFallback
-	LogInfof("runtime start oauth provider=gpt backend=codex auth_mode=%s protocol=codex_responses port=%s credential_file=%s model_count=%d",
-		authModeLabel, strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.models))
+	runtime.catalogStale = catalogStale
+	if resolvedCatalog.needBackgroundRefresh {
+		stopRefresh := startOAuthModelBackgroundRefresh(
+			parent,
+			cacheBackend,
+			upstreamBaseURL,
+			credIdentity,
+			func(items []protocol.ModelInfo) bool { return len(items) == 0 },
+			fetchCodexCatalog,
+			func(fresh []protocol.ModelInfo) {
+				freshIDs := codexModelIDs(fresh)
+				freshDetails, freshNames := codexCatalogMetadata(fresh)
+				freshSpec := strings.Join(append([]string{modelSpec}, freshIDs...), ",")
+				freshRoutes := buildModelRouteMap(runtimeModelRoutes(freshSpec))
+				serviceRef.updateCatalog(freshIDs, freshDetails, freshRoutes)
+				runtime.updateCatalog(freshIDs, freshNames, freshDetails, false, false)
+			},
+		)
+		runtime.cleanup = append([]func(){stopRefresh}, runtime.cleanup...)
+	}
+	LogInfof("runtime start oauth provider=gpt backend=codex auth_mode=%s protocol=codex_responses port=%s credential_file=%s model_count=%d catalog_cached=%t",
+		authModeLabel, strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.models), resolvedCatalog.fromCache)
 	return runtime, nil
+}
+
+func codexCatalogMetadata(modelInfos []protocol.ModelInfo) (map[string]protocol.ModelInfo, map[string]string) {
+	details := make(map[string]protocol.ModelInfo, len(modelInfos))
+	modelNames := make(map[string]string, len(modelInfos))
+	for _, info := range modelInfos {
+		details[strings.ToLower(info.ID)] = info
+		if name := strings.TrimSpace(info.DisplayName); name != "" {
+			modelNames[info.ID] = name
+		}
+	}
+	return details, modelNames
+}
+
+func buildModelRouteMap(routes []runtimeModelRoute) map[string]string {
+	routeMap := make(map[string]string, len(routes))
+	for _, route := range routes {
+		routeMap[strings.ToLower(route.Alias)] = route.Name
+	}
+	return routeMap
 }
 
 func startCodexResponsesRuntime(parent context.Context, endpoint, modelSpec string, authorizer codexResponsesAuthorizer) (*Runtime, error) {
@@ -365,8 +413,26 @@ func (s *codexResponsesService) authorized(request *http.Request) bool {
 	return loopbackAuthorized(request, s.apiKey)
 }
 
+func (s *codexResponsesService) catalogSnapshot() ([]string, map[string]protocol.ModelInfo, map[string]string) {
+	s.catalogMu.RLock()
+	models := s.models
+	details := s.modelDetails
+	routes := s.modelRoute
+	s.catalogMu.RUnlock()
+	return models, details, routes
+}
+
+func (s *codexResponsesService) updateCatalog(models []string, details map[string]protocol.ModelInfo, routes map[string]string) {
+	s.catalogMu.Lock()
+	s.models = append([]string(nil), models...)
+	s.modelDetails = details
+	s.modelRoute = routes
+	s.catalogMu.Unlock()
+}
+
 func (s *codexResponsesService) handleModels(writer http.ResponseWriter, request *http.Request) {
-	serveModelListWithProvider(writer, request, s.apiKey, s.models, s.modelDetails, s.modelRoute, s.modelsDevProvider)
+	models, details, routes := s.catalogSnapshot()
+	serveModelListWithProvider(writer, request, s.apiKey, models, details, routes, s.modelsDevProvider)
 }
 
 // handleResponses serves one Responses request. The upstream speaks Responses
@@ -484,11 +550,12 @@ func (s *codexResponsesService) resolveModelRoute(model string) (string, bool) {
 	if trimmed == "" {
 		return "", false
 	}
-	if route, ok := s.modelRoute[trimmed]; ok && route != "" {
+	_, _, routes := s.catalogSnapshot()
+	if route, ok := routes[trimmed]; ok && route != "" {
 		return route, true
 	}
 	if bare := strings.ToLower(stripContextModelSuffix(trimmed)); bare != "" && bare != trimmed {
-		if route, ok := s.modelRoute[bare]; ok && route != "" {
+		if route, ok := routes[bare]; ok && route != "" {
 			return route, true
 		}
 	}
@@ -669,21 +736,22 @@ func (s *codexResponsesService) callOnce(ctx context.Context, body []byte, sessi
 		request.Header.Set("Chatgpt-Account-Id", auth.accountID)
 	}
 	applyOpenCodeSession(ctx, request)
+	payloadLogged := dumpPayload && LogPayloadsEnabled()
 	if s.chatgptTokenSharing {
 		LogDebugEvent("upstream_request", "component", "codex_responses", "request_id", requestLogID(ctx),
 			"method", http.MethodPost, "endpoint", SafeLogEndpoint(target), "credential", auth.credential,
 			"auth_mode", chatgptAuthMode, "body_bytes", len(body), "wire_bytes", len(wireBody),
-			"content_encoding", contentEncoding, "payload_logged", dumpPayload,
+			"content_encoding", contentEncoding, "payload_logged", payloadLogged,
 			"user_agent", chatgptUserAgent, "session_id", sessionID, "thread_id", sessionID)
 	} else {
 		LogDebugEvent("upstream_request", "component", "codex_responses", "request_id", requestLogID(ctx),
 			"method", http.MethodPost, "endpoint", SafeLogEndpoint(target), "credential", auth.credential,
-			"body_bytes", len(body), "payload_logged", dumpPayload,
+			"body_bytes", len(body), "payload_logged", payloadLogged,
 			"codex_version", codexidentity.ClientVersion, "originator", codexidentity.Originator,
 			"user_agent", codexidentity.UserAgent(), "session_id", sessionID, "thread_id", sessionID,
 			"window_id", s.windowID)
 	}
-	if dumpPayload {
+	if payloadLogged {
 		DebugHTTPBody(fmt.Sprintf("codex responses request request_id=%s", requestLogID(ctx)), body)
 	}
 	started := time.Now()
@@ -821,7 +889,8 @@ func (s *codexResponsesService) normalizeXaiReasoning(model string, payload map[
 	}
 	var levels []protocol.ReasoningLevel
 	known := false
-	if info, hasInfo := lookupModelDetail(s.modelDetails, model); hasInfo && info.ReasoningKnown {
+	_, details, _ := s.catalogSnapshot()
+	if info, hasInfo := lookupModelDetail(details, model); hasInfo && info.ReasoningKnown {
 		levels = info.ReasoningLevels
 		known = true
 	} else if index, _ := modelsdev.CachedIndex(); index != nil {
@@ -1163,7 +1232,7 @@ func (s *codexResponsesService) addClientMetadata(body []byte, sessionID string)
 func codexDrainError(ctx context.Context, response *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(response.Body, codexResponsesMaxErrorBytes))
 	_ = response.Body.Close()
-	DebugHTTPBody(fmt.Sprintf("codex responses response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
+	DebugHTTPErrorBody(fmt.Sprintf("codex responses response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
 	return &codexResponsesUpstreamError{
 		status:     response.StatusCode,
 		body:       strings.TrimSpace(string(body)),

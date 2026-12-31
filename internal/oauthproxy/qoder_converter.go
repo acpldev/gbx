@@ -13,18 +13,18 @@ import (
 )
 
 type qoderModel struct {
-	ID                 string
-	Name               string
-	ContextWindow      int
-	MaxTokens          int
-	PriceFactor        *float64
-	Reasoning          bool
-	Vision             bool
-	VisionKnown        bool
-	IsNew              bool
-	PromotionAvailable bool
-	Source             string
-	Config             map[string]any
+	ID                 string         `json:"id"`
+	Name               string         `json:"name,omitempty"`
+	ContextWindow      int            `json:"context_window,omitempty"`
+	MaxTokens          int            `json:"max_tokens,omitempty"`
+	PriceFactor        *float64       `json:"price_factor,omitempty"`
+	Reasoning          bool           `json:"reasoning,omitempty"`
+	Vision             bool           `json:"vision,omitempty"`
+	VisionKnown        bool           `json:"vision_known,omitempty"`
+	IsNew              bool           `json:"is_new,omitempty"`
+	PromotionAvailable bool           `json:"promotion_available,omitempty"`
+	Source             string         `json:"source,omitempty"`
+	Config             map[string]any `json:"config,omitempty"`
 }
 
 type qoderConvertedRequest struct {

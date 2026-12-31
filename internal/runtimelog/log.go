@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/acpldev/gbx/internal/paths"
 )
@@ -24,6 +25,10 @@ import (
 // base path can be overridden with GBX_LOG_FILE (GBX_DEBUG_LOG remains a
 // compatibility fallback for existing scripts).
 const DefaultLogName = "gbx-debug.log"
+
+// DefaultErrorBodyDebugMaxBytes caps error-path response body diagnostics when
+// debug logging is enabled without full payload dumping (GBX_LOG_PAYLOADS=1).
+const DefaultErrorBodyDebugMaxBytes = 16 << 10
 
 // LogLevel is gbx's persisted representation of the standard slog levels.
 // "off" disables file logging entirely.
@@ -321,11 +326,26 @@ func SafeLogEndpoint(raw string) string {
 	return parsed.String()
 }
 
-// LogDebugEnabled reports whether DEBUG entries are collected. HTTP payloads
-// are deliberately DEBUG only because they can contain full prompts, tools, and
-// user-provided secrets.
+// LogDebugEnabled reports whether DEBUG entries are collected.
 func LogDebugEnabled() bool {
 	return CurrentLogLevel() == LogLevelDebug
+}
+
+// LogPayloadsEnabled reports whether full HTTP request/response payload bodies
+// should be written to the debug log. Full payload dumps are deliberately off
+// by default—even when GBX_LOG=debug—to avoid multi-megabyte logs and accidental
+// prompt/secret capture, and require explicit opt-in via GBX_LOG_PAYLOADS=1
+// (accepting 1/true/yes, case-insensitive).
+func LogPayloadsEnabled() bool {
+	if !LogDebugEnabled() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GBX_LOG_PAYLOADS"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 // WithRequestLogID gives every request handled by a gbx-owned data plane a
@@ -402,13 +422,48 @@ func LogUpstreamEvent(status int, event string, attrs ...any) {
 	}
 }
 
-// DebugHTTPBody writes an explicitly debug-level HTTP payload. Callers must
-// never pass headers because they can contain credentials.
+// DebugHTTPBody writes a full HTTP payload body when both DEBUG logging and
+// GBX_LOG_PAYLOADS=1 (1/true/yes) are explicitly enabled. Callers must never
+// pass headers because they can contain credentials.
 func DebugHTTPBody(label string, body []byte) {
-	if !LogDebugEnabled() {
+	if !LogPayloadsEnabled() {
 		return
 	}
 	LogDebugf("http payload begin label=%q bytes=%d", label, len(body))
 	LogDebugf("http payload data label=%q data=%s", label, body)
 	LogDebugf("http payload end label=%q", label)
+}
+
+// DebugHTTPErrorBody writes an error-path HTTP body diagnostic when DEBUG
+// logging is enabled. Unless GBX_LOG_PAYLOADS is explicitly enabled, large
+// bodies are truncated to DefaultErrorBodyDebugMaxBytes on a UTF-8 boundary so
+// non-2xx and conversion-failure diagnostics stay bounded without bloating logs.
+func DebugHTTPErrorBody(label string, body []byte) {
+	if !LogDebugEnabled() || len(body) == 0 {
+		return
+	}
+	if !LogPayloadsEnabled() && len(body) > DefaultErrorBodyDebugMaxBytes {
+		clipped := truncateUTF8Bytes(body, DefaultErrorBodyDebugMaxBytes)
+		LogDebugf("http payload begin label=%q bytes=%d total_bytes=%d truncated=true", label, len(clipped), len(body))
+		LogDebugf("http payload data label=%q data=%s", label, clipped)
+		LogDebugf("http payload end label=%q", label)
+		return
+	}
+	LogDebugf("http payload begin label=%q bytes=%d", label, len(body))
+	LogDebugf("http payload data label=%q data=%s", label, body)
+	LogDebugf("http payload end label=%q", label)
+}
+
+func truncateUTF8Bytes(data []byte, limit int) []byte {
+	if limit <= 0 || len(data) <= limit {
+		return data
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(data[cut]) {
+		cut--
+	}
+	if cut == 0 {
+		return data[:limit]
+	}
+	return data[:cut]
 }

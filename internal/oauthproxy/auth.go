@@ -70,23 +70,40 @@ func Login(ctx context.Context, providerName string, opts LoginOptions) (LoginRe
 	if err != nil {
 		return LoginResult{}, err
 	}
+	var result LoginResult
 	switch target {
 	case ProviderKiro:
-		return loginKiro(ctx, authDir, opts)
+		result, err = loginKiro(ctx, authDir, opts)
 	case ProviderQoder:
-		return loginQoder(ctx, authDir, opts)
+		result, err = loginQoder(ctx, authDir, opts)
 	case ProviderChatGPT:
-		return loginChatGPT(ctx, authDir, opts)
+		result, err = loginChatGPT(ctx, authDir, opts)
 	case ProviderGrok:
-		return loginXai(ctx, authDir, opts)
+		result, err = loginXai(ctx, authDir, opts)
 	case ProviderKimi:
-		return loginKimi(ctx, authDir, opts)
+		result, err = loginKimi(ctx, authDir, opts)
 	case ProviderAutoClaw:
-		return loginAutoClaw(ctx, authDir, opts)
+		result, err = loginAutoClaw(ctx, authDir, opts)
 	case ProviderCursor:
-		return loginCursor(ctx, authDir, opts)
+		result, err = loginCursor(ctx, authDir, opts)
 	default:
 		return LoginResult{}, fmt.Errorf("unsupported OAuth provider %q", target)
+	}
+	if err != nil {
+		return LoginResult{}, err
+	}
+	invalidateLoginModelCache(result.Backend)
+	return result, nil
+}
+
+func invalidateLoginModelCache(backend string) {
+	if strings.TrimSpace(backend) == "" {
+		return
+	}
+	_ = ClearOAuthModelCache(backend)
+	if strings.EqualFold(backend, ProviderCodex) {
+		_ = ClearOAuthModelCache("codex-" + chatgptAuthMode)
+		_ = ClearOAuthModelCache("codex-legacy_codex")
 	}
 }
 

@@ -358,7 +358,7 @@ func (s *chatCompletionsService) handleResponses(writer http.ResponseWriter, req
 				return
 			}
 			if len(diag.debugSample) > 0 {
-				DebugHTTPBody(fmt.Sprintf("openai chat stream failure request_id=%s status=%d", requestID, response.StatusCode), diag.debugSample)
+				DebugHTTPErrorBody(fmt.Sprintf("openai chat stream failure request_id=%s status=%d", requestID, response.StatusCode), diag.debugSample)
 			}
 			LogErrorEvent("stream_conversion_failed", "component", "openai_chat", "request_id", requestID,
 				"model", converted.model, "content_type", response.Header.Get("Content-Type"),
@@ -388,7 +388,7 @@ func (s *chatCompletionsService) handleResponses(writer http.ResponseWriter, req
 					return
 				}
 				if len(diag.debugSample) > 0 {
-					DebugHTTPBody(fmt.Sprintf("openai chat stream failure request_id=%s status=%d", requestID, response.StatusCode), diag.debugSample)
+					DebugHTTPErrorBody(fmt.Sprintf("openai chat stream failure request_id=%s status=%d", requestID, response.StatusCode), diag.debugSample)
 				}
 				LogErrorEvent("stream_conversion_failed", "component", "openai_chat", "request_id", requestID,
 					"model", converted.model, "content_type", response.Header.Get("Content-Type"),
@@ -423,7 +423,7 @@ func (s *chatCompletionsService) handleResponses(writer http.ResponseWriter, req
 			if parseErr != nil {
 				if LogDebugEnabled() {
 					if sample := boundedCopy(body, chatStreamDebugSampleBytes); len(sample) > 0 {
-						DebugHTTPBody(fmt.Sprintf("openai chat response failure request_id=%s status=%d", requestID, response.StatusCode), sample)
+						DebugHTTPErrorBody(fmt.Sprintf("openai chat response failure request_id=%s status=%d", requestID, response.StatusCode), sample)
 					}
 				}
 				LogErrorEvent("stream_conversion_failed", "component", "openai_chat", "request_id", requestID,
@@ -524,7 +524,7 @@ func (s *chatCompletionsService) callOnce(ctx context.Context, converted *chatCo
 func chatDrainError(ctx context.Context, response *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(response.Body, chatMaxErrorBytes))
 	_ = response.Body.Close()
-	DebugHTTPBody(fmt.Sprintf("openai chat response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
+	DebugHTTPErrorBody(fmt.Sprintf("openai chat response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
 	return &chatCompletionsUpstreamError{
 		status:     response.StatusCode,
 		body:       strings.TrimSpace(string(body)),

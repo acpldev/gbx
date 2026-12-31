@@ -96,6 +96,52 @@ type kiroModelCatalog struct {
 	endpoint             func(string) string
 	portalHomeEndpoint   string
 	portalModelsEndpoint string
+	diskCacheEnabled     bool
+	bgCtx                context.Context
+	bgWG                 sync.WaitGroup
+}
+
+func (c *kiroModelCatalog) diskCacheEndpoint(candidate *kiroCredential) string {
+	region := ""
+	if candidate != nil {
+		region = candidate.effectiveAPIRegion()
+	}
+	ep := ""
+	if c.endpoint != nil {
+		ep = c.endpoint(region)
+	}
+	return ep + "|" + c.portalModelsEndpoint
+}
+
+func kiroCredCacheIdentity(candidate *kiroCredential) string {
+	if candidate == nil {
+		return ""
+	}
+	return candidate.fileName + "\x00" + firstNonEmptyString(candidate.userID, candidate.profileARN, candidate.effectiveAPIRegion())
+}
+
+func (c *kiroModelCatalog) startBackgroundRefresh(service *kiroService, candidate *kiroCredential, diskEndpoint, credIdentity string) {
+	if c.bgCtx == nil || c.bgCtx.Err() != nil {
+		return
+	}
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		models, err := c.fetchOnce(c.bgCtx, service, candidate)
+		if err != nil || len(models) == 0 {
+			if c.bgCtx.Err() == nil {
+				LogDebugEvent("oauth_model_cache_refresh_failed", "backend", ProviderKiro, "error", err)
+			}
+			return
+		}
+		copied := cloneKiroAvailableModels(models)
+		c.store(candidate.path, copied, oauthModelCacheNow())
+		if saveErr := saveOAuthModelCache(ProviderKiro, diskEndpoint, credIdentity, copied); saveErr != nil {
+			LogDebugEvent("oauth_model_cache_save_failed", "backend", ProviderKiro, "error", saveErr)
+		} else {
+			LogDebugEvent("oauth_model_cache_refreshed", "backend", ProviderKiro)
+		}
+	}()
 }
 
 func newKiroModelCatalog(endpoint func(string) string) *kiroModelCatalog {
@@ -209,7 +255,8 @@ func (s *kiroService) availableModels(ctx context.Context) ([]kiroAvailableModel
 		return nil, fmt.Errorf("no usable Kiro credentials")
 	}
 
-	now := time.Now()
+	now := oauthModelCacheNow()
+	force := forceModelCatalogRefresh(ctx)
 	merged := make(map[string]kiroAvailableModel)
 	var discoveryErrors []error
 	successes := 0
@@ -223,10 +270,35 @@ func (s *kiroService) availableModels(ctx context.Context) ([]kiroAvailableModel
 	for _, candidate := range credentials {
 		live[candidate.path] = struct{}{}
 		cached, hasCache := catalog.cached(candidate.path)
-		if hasCache && (now.Sub(cached.fetchedAt) < catalog.ttl || now.Before(cached.retryAfter)) {
+		if !force && hasCache && (now.Sub(cached.fetchedAt) < catalog.ttl || now.Before(cached.retryAfter)) {
 			mergeKiroAvailableModels(merged, cached.models)
 			successes++
 			continue
+		}
+		if !force && !hasCache && catalog.diskCacheEnabled {
+			diskEndpoint := catalog.diskCacheEndpoint(candidate)
+			credID := kiroCredCacheIdentity(candidate)
+			diskModels, fetchedAt, state := loadOAuthModelCache[[]kiroAvailableModel](ProviderKiro, diskEndpoint, credID)
+			if len(diskModels) > 0 {
+				switch state {
+				case oauthModelCacheFresh:
+					LogDebugEvent("oauth_model_cache_hit", "backend", ProviderKiro, "state", "fresh", "age", now.Sub(fetchedAt).Round(time.Second))
+					catalog.store(candidate.path, cloneKiroAvailableModels(diskModels), fetchedAt)
+					mergeKiroAvailableModels(merged, diskModels)
+					successes++
+					continue
+				case oauthModelCacheStale:
+					LogDebugEvent("oauth_model_cache_hit", "backend", ProviderKiro, "state", "stale", "age", now.Sub(fetchedAt).Round(time.Second))
+					catalog.store(candidate.path, cloneKiroAvailableModels(diskModels), fetchedAt)
+					mergeKiroAvailableModels(merged, diskModels)
+					successes++
+					catalog.startBackgroundRefresh(s, candidate, diskEndpoint, credID)
+					continue
+				case oauthModelCacheExpired:
+					cached = kiroModelCacheEntry{models: cloneKiroAvailableModels(diskModels), fetchedAt: fetchedAt}
+					hasCache = true
+				}
+			}
 		}
 		pending = append(pending, pendingCredential{
 			credential: candidate,
@@ -261,7 +333,7 @@ func (s *kiroService) availableModels(ctx context.Context) ([]kiroAvailableModel
 		result := <-results
 		if result.err != nil {
 			if result.pending.hasCache {
-				catalog.markStaleFailure(result.pending.credential.path, time.Now().Add(kiroModelsStaleFailureBackoff))
+				catalog.markStaleFailure(result.pending.credential.path, oauthModelCacheNow().Add(kiroModelsStaleFailureBackoff))
 				mergeKiroAvailableModels(merged, result.pending.cached.models)
 				successes++
 				LogWarnf("kiro model discovery uses stale cache credential=%q error=%v", result.pending.credential.fileName, result.err)
@@ -273,6 +345,9 @@ func (s *kiroService) availableModels(ctx context.Context) ([]kiroAvailableModel
 
 		copied := cloneKiroAvailableModels(result.models)
 		catalog.store(result.pending.credential.path, copied, now)
+		if catalog.diskCacheEnabled {
+			_ = saveOAuthModelCache(ProviderKiro, catalog.diskCacheEndpoint(result.pending.credential), kiroCredCacheIdentity(result.pending.credential), copied)
+		}
 		mergeKiroAvailableModels(merged, copied)
 		successes++
 	}

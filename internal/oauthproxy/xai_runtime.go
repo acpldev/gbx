@@ -25,6 +25,10 @@ const (
 	xaiMaxErrorBytes    = int64(1 << 20)
 )
 
+// xaiOAuthBaseURL is the cli-chat-proxy Responses base URL. A var so tests can
+// point it at a local stub server.
+var xaiOAuthBaseURL = xaiChatProxyBaseURL
+
 // applyXaiClientHeaders attaches the process and account identity expected by
 // cli-chat-proxy. The field names mirror the public Grok Build implementation.
 func applyXaiClientHeaders(header http.Header, auth codexResponsesAuthorization) {
@@ -270,10 +274,24 @@ func startXaiOAuth(parent context.Context, modelSpec, credentialFile string) (*R
 	if credential.accessToken == "" && credential.refreshToken == "" {
 		return nil, fmt.Errorf("xAI credential %s has no access or refresh token", filepath.Base(path))
 	}
-	discoveryCtx, cancelDiscovery := context.WithTimeout(parent, 20*time.Second)
-	models, discoverErr := discoverXaiModels(discoveryCtx, xaiChatProxyBaseURL, authorizer)
-	cancelDiscovery()
+	endpoint := xaiOAuthBaseURL
+	credIdentity := filepath.Base(path) + "\x00" + firstNonEmptyString(credential.userID, credential.email)
+	fetchXaiCatalog := func(fetchCtx context.Context) ([]xaiModel, error) {
+		discoveryCtx, cancelDiscovery := context.WithTimeout(fetchCtx, 20*time.Second)
+		defer cancelDiscovery()
+		return discoverXaiModels(discoveryCtx, endpoint, authorizer)
+	}
+	resolvedCatalog, discoverErr := resolveOAuthCachedCatalog(
+		parent,
+		backendXAI,
+		endpoint,
+		credIdentity,
+		func(items []xaiModel) bool { return len(items) == 0 },
+		fetchXaiCatalog,
+	)
+	models := resolvedCatalog.models
 	catalogFallback := false
+	catalogStale := resolvedCatalog.staleFallback
 	if discoverErr != nil || len(models) == 0 {
 		if parent.Err() != nil {
 			return nil, parent.Err()
@@ -287,12 +305,14 @@ func startXaiOAuth(parent context.Context, modelSpec, credentialFile string) (*R
 	}
 	details := xaiModelDetails(modelSpec, models)
 	effectiveModelSpec := xaiModelSpec(modelSpec, models)
-	runtime, err := startCodexResponsesRuntimeWithService(parent, xaiChatProxyBaseURL, effectiveModelSpec, authorizer, func(apiKey, endpoint string, routes []runtimeModelRoute, auth codexResponsesAuthorizer, usage *UsageTracker) *codexResponsesService {
+	var serviceRef *codexResponsesService
+	runtime, err := startCodexResponsesRuntimeWithService(parent, endpoint, effectiveModelSpec, authorizer, func(apiKey, endpoint string, routes []runtimeModelRoute, auth codexResponsesAuthorizer, usage *UsageTracker) *codexResponsesService {
 		service := newXaiResponsesService(apiKey, endpoint, routes, auth, usage)
 		service.models = xaiModelIDs(models)
 		service.modelDetails = details
 		service.modelsDevProvider = "xai"
 		addXaiDisplayAliases(service, models)
+		serviceRef = service
 		return service
 	})
 	if err != nil {
@@ -302,7 +322,36 @@ func startXaiOAuth(parent context.Context, modelSpec, credentialFile string) (*R
 	runtime.modelNames = xaiModelDisplayNames(models)
 	runtime.modelDetails = details
 	runtime.catalogFallback = catalogFallback
-	LogInfof("runtime start oauth provider=grok backend=xai protocol=openai_responses port=%s credential_file=%s model_count=%d",
-		strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.models))
+	runtime.catalogStale = catalogStale
+	if resolvedCatalog.needBackgroundRefresh {
+		stopRefresh := startOAuthModelBackgroundRefresh(
+			parent,
+			backendXAI,
+			endpoint,
+			credIdentity,
+			func(items []xaiModel) bool { return len(items) == 0 },
+			fetchXaiCatalog,
+			func(fresh []xaiModel) {
+				freshIDs := xaiModelIDs(fresh)
+				freshNames := xaiModelDisplayNames(fresh)
+				freshDetails := xaiModelDetails(modelSpec, fresh)
+				freshRoutes := buildModelRouteMap(runtimeModelRoutes(xaiModelSpec(modelSpec, fresh)))
+				for _, m := range fresh {
+					id, name := strings.TrimSpace(m.ID), strings.TrimSpace(m.Name)
+					if id != "" && name != "" {
+						key := strings.ToLower(name)
+						if _, exists := freshRoutes[key]; !exists {
+							freshRoutes[key] = id
+						}
+					}
+				}
+				serviceRef.updateCatalog(freshIDs, freshDetails, freshRoutes)
+				runtime.updateCatalog(freshIDs, freshNames, freshDetails, false, false)
+			},
+		)
+		runtime.cleanup = append([]func(){stopRefresh}, runtime.cleanup...)
+	}
+	LogInfof("runtime start oauth provider=grok backend=xai protocol=openai_responses port=%s credential_file=%s model_count=%d catalog_cached=%t",
+		strings.TrimPrefix(strings.TrimSuffix(runtime.endpoint, "/v1"), "http://"), filepath.Base(path), len(runtime.models), resolvedCatalog.fromCache)
 	return runtime, nil
 }

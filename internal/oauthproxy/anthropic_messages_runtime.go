@@ -255,7 +255,7 @@ func (s *anthropicMessagesService) callOnce(ctx context.Context, converted *anth
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, chatMaxErrorBytes))
 		_ = response.Body.Close()
-		DebugHTTPBody(fmt.Sprintf("anthropic messages response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
+		DebugHTTPErrorBody(fmt.Sprintf("anthropic messages response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
 		return nil, &anthropicMessagesUpstreamError{
 			status:     response.StatusCode,
 			body:       strings.TrimSpace(string(body)),

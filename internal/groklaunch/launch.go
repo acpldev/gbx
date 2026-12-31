@@ -19,8 +19,10 @@ import (
 	"github.com/acpldev/gbx/internal/grokbundle"
 	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/modelrouting"
+	"github.com/acpldev/gbx/internal/modelsdev"
 	"github.com/acpldev/gbx/internal/oauthproxy"
 	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/protocol"
 	"github.com/acpldev/gbx/internal/provider"
 	"github.com/acpldev/gbx/internal/providersession"
 )
@@ -244,7 +246,122 @@ func resolveGrokHelperModel(p provider.Provider, defaultModel string, runtimeMod
 	return helper
 }
 
+func lookupModelDetailCI(details map[string]protocol.ModelInfo, modelID string) (protocol.ModelInfo, bool) {
+	if len(details) == 0 {
+		return protocol.ModelInfo{}, false
+	}
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return protocol.ModelInfo{}, false
+	}
+	bare := strings.TrimSpace(provider.StripContextSuffix(trimmed))
+	for _, key := range []string{trimmed, strings.ToLower(trimmed), bare, strings.ToLower(bare)} {
+		if key == "" {
+			continue
+		}
+		if info, ok := details[key]; ok {
+			return info, true
+		}
+	}
+	for k, info := range details {
+		kTrim := strings.TrimSpace(k)
+		if strings.EqualFold(kTrim, trimmed) || (bare != "" && strings.EqualFold(kTrim, bare)) {
+			return info, true
+		}
+	}
+	return protocol.ModelInfo{}, false
+}
+
+// defaultModelSupportsReasoningEffort reports whether modelID supports
+// reasoning_effort controls according to runtime catalog metadata, static
+// provider catalog metadata, and models.dev. Returning false avoids emitting a
+// spurious models.default_reasoning_effort overlay on models whose /v1/models
+// entry advertises supports_reasoning_effort=false (such as Qoder efficient/auto).
+func defaultModelSupportsReasoningEffort(
+	p provider.Provider,
+	modelID string,
+	runtimeModels []string,
+	runtimeNames map[string]string,
+	runtimeDetails map[string]protocol.ModelInfo,
+	catalogAuthoritative bool,
+) bool {
+	trimmed := strings.TrimSpace(provider.StripContextSuffix(modelID))
+	if trimmed == "" {
+		return true
+	}
+	detail, hasDetail := lookupModelDetailCI(runtimeDetails, modelID)
+	displayName := lookupModelLabelCaseInsensitive(runtimeNames, modelID)
+	if displayName == "" && trimmed != strings.TrimSpace(modelID) {
+		displayName = lookupModelLabelCaseInsensitive(runtimeNames, trimmed)
+	}
+	if displayName == "" && hasDetail {
+		displayName = strings.TrimSpace(detail.DisplayName)
+	}
+	if !hasDetail {
+		_, staticLabels, staticDetails, _ := oauthproxy.StaticProviderModelDetails(p)
+		if staticDetail, ok := lookupModelDetailCI(staticDetails, modelID); ok {
+			detail = staticDetail
+			hasDetail = true
+		}
+		if displayName == "" {
+			displayName = lookupModelLabelCaseInsensitive(staticLabels, modelID)
+		}
+	}
+	if displayName == "" {
+		displayName = lookupModelLabelCaseInsensitive(p.ModelLabels, modelID)
+	}
+	if !hasDetail && catalogAuthoritative && strings.EqualFold(strings.TrimSpace(p.OAuthProvider), oauthproxy.ProviderQoder) {
+		for _, rm := range runtimeModels {
+			if strings.EqualFold(provider.StripContextSuffix(rm), trimmed) {
+				return false
+			}
+		}
+	}
+	index, _ := modelsdev.CachedIndex()
+	mdProviderID := oauthproxy.ModelsDevProviderID(p)
+	supports, _, _ := oauthproxy.ResolveGrokModelEffort(index, mdProviderID, trimmed, displayName, detail, hasDetail)
+	return supports
+}
+
+func cliModelAndEffortOverrides(args []string) (modelOverride string, hasEffortOverride bool) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--model" || arg == "-m":
+			if i+1 < len(args) {
+				modelOverride = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case strings.HasPrefix(arg, "--model="):
+			modelOverride = strings.TrimSpace(strings.TrimPrefix(arg, "--model="))
+		case strings.HasPrefix(arg, "-m") && len(arg) > 2:
+			modelOverride = strings.TrimSpace(strings.TrimPrefix(arg, "-m"))
+		case arg == "--effort" || arg == "--reasoning-effort":
+			hasEffortOverride = true
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(arg, "--effort=") || strings.HasPrefix(arg, "--reasoning-effort="):
+			hasEffortOverride = true
+		case arg == "-p" || arg == "--prompt" || arg == "--prompt-file" || arg == "--prompt-json" ||
+			arg == "--system-prompt" || arg == "--system-prompt-override" || arg == "--append-system-prompt":
+			if i+1 < len(args) {
+				i++
+			}
+		}
+	}
+	return modelOverride, hasEffortOverride
+}
+
 func modelOverlay(p provider.Provider, defaultModel string, runtimeModels ...string) map[string]any {
+	emitEffort := defaultModelSupportsReasoningEffort(p, defaultModel, runtimeModels, nil, nil, false)
+	return modelOverlayWithEffort(p, defaultModel, emitEffort, runtimeModels...)
+}
+
+func modelOverlayWithEffort(p provider.Provider, defaultModel string, emitEffort bool, runtimeModels ...string) map[string]any {
 	modelsCfg := make(map[string]any)
 	if defaultModel != "" {
 		modelsCfg["default"] = defaultModel
@@ -276,8 +393,10 @@ func modelOverlay(p provider.Provider, defaultModel string, runtimeModels ...str
 	if len(allowed) > 0 {
 		modelsCfg["allowed_models"] = allowed
 	}
-	if effort := NormalizeReasoningEffort(p.EffortLevel); effort != "" {
-		modelsCfg["default_reasoning_effort"] = effort
+	if emitEffort {
+		if effort := NormalizeReasoningEffort(p.EffortLevel); effort != "" {
+			modelsCfg["default_reasoning_effort"] = effort
+		}
 	}
 	out := make(map[string]any)
 	if len(modelsCfg) > 0 {
@@ -705,6 +824,7 @@ type PrepareOptions struct {
 	MCPHandler     http.Handler
 	BuiltinMCPName string
 	Browser        bool
+	CLIArgs        []string
 }
 
 // Prepare resolves the provider runtime and creates an isolated Grok launch.
@@ -803,10 +923,12 @@ func buildLaunchFromSessionWithOptions(grokPath string, configured provider.Prov
 	}
 	var runtimeModels []string
 	var runtimeNames map[string]string
+	var runtimeDetails map[string]protocol.ModelInfo
 	catalogAuthoritative := true
 	if session.Runtime != nil {
 		runtimeModels = session.Runtime.Models()
 		runtimeNames = session.Runtime.ModelDisplayNames()
+		runtimeDetails = session.Runtime.ModelDetails()
 		catalogAuthoritative = !session.Runtime.ModelCatalogIsFallback()
 	}
 	if provider.IsModelsDevType(resolved.Type) && len(runtimeModels) > 0 {
@@ -822,7 +944,17 @@ func buildLaunchFromSessionWithOptions(grokPath string, configured provider.Prov
 			defaultModel = resolveGrokDefaultModelWithRuntime(resolved, runtimeModels, runtimeNames)
 		}
 	}
-	overlay := modelOverlay(resolved, defaultModel, runtimeModels...)
+	cliModel, _ := cliModelAndEffortOverrides(opts.CLIArgs)
+	effortTargetModel := defaultModel
+	if cliModel != "" {
+		if resolvedCLI := resolveRequestedModel(cliModel, runtimeModels, runtimeNames); resolvedCLI != "" {
+			effortTargetModel = resolvedCLI
+		} else {
+			effortTargetModel = provider.StripContextSuffix(cliModel)
+		}
+	}
+	emitEffort := defaultModelSupportsReasoningEffort(resolved, effortTargetModel, runtimeModels, runtimeNames, runtimeDetails, catalogAuthoritative)
+	overlay := modelOverlayWithEffort(resolved, defaultModel, emitEffort, runtimeModels...)
 	env := os.Environ()
 	if opts.Browser {
 		env, resolved.Env = browserEnvironment(env, resolved.Env, opts.Profile)
@@ -1092,6 +1224,9 @@ func RunWithOptions(grokPath string, p provider.Provider, opts PrepareOptions, a
 	opts.EnableControl = true
 	if strings.TrimSpace(opts.ResumeCmd) == "" {
 		opts.ResumeCmd = "gbx"
+	}
+	if len(opts.CLIArgs) == 0 && len(args) > 0 {
+		opts.CLIArgs = args
 	}
 	resumeCmd := opts.ResumeCmd
 

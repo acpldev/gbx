@@ -14,14 +14,14 @@ import (
 )
 
 type xaiModel struct {
-	ID                    string
-	Name                  string
-	ContextWindow         int
-	MaxOutputTokens       int
-	InputModalities       []string
-	ReasoningLevels       []protocol.ReasoningLevel
-	DefaultReasoningLevel string
-	ReasoningKnown        bool
+	ID                    string                    `json:"id"`
+	Name                  string                    `json:"name,omitempty"`
+	ContextWindow         int                       `json:"context_window,omitempty"`
+	MaxOutputTokens       int                       `json:"max_output_tokens,omitempty"`
+	InputModalities       []string                  `json:"input_modalities,omitempty"`
+	ReasoningLevels       []protocol.ReasoningLevel `json:"reasoning_levels,omitempty"`
+	DefaultReasoningLevel string                    `json:"default_reasoning_level,omitempty"`
+	ReasoningKnown        bool                      `json:"reasoning_known,omitempty"`
 }
 
 func xaiFallbackModels() []xaiModel {

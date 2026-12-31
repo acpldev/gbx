@@ -82,10 +82,14 @@ func startKiroOAuth(parent context.Context, modelSpec, credentialFile string) (*
 	}
 	models := kiroRuntimeModels(modelSpec)
 	usageTracker := NewUsageTracker()
+	bgCtx, bgCancel := context.WithCancel(parent)
+	modelCatalog := newKiroModelCatalog(kiroAvailableModelsEndpoint)
+	modelCatalog.diskCacheEnabled = true
+	modelCatalog.bgCtx = bgCtx
 	service := &kiroService{
 		apiKey:       apiKey,
 		models:       models,
-		modelCatalog: newKiroModelCatalog(kiroAvailableModelsEndpoint),
+		modelCatalog: modelCatalog,
 		pool:         pool,
 		usage:        usageTracker,
 		client:       newCredentialHTTPClient(60 * time.Second),
@@ -95,6 +99,7 @@ func startKiroOAuth(parent context.Context, modelSpec, credentialFile string) (*
 	}
 	proxyRuntime, err := startLoopbackServer(parent, "Kiro runtime", service.handlerForContext(parent), apiKey, usageTracker)
 	if err != nil {
+		bgCancel()
 		return nil, err
 	}
 	proxyRuntime.listAuths = pool.listAuths
@@ -107,7 +112,13 @@ func startKiroOAuth(parent context.Context, modelSpec, credentialFile string) (*
 	proxyRuntime.liveModelDetails = func() map[string]protocol.ModelInfo {
 		return service.cachedModelDetails(initialDetails)
 	}
-	proxyRuntime.cleanup = append(proxyRuntime.cleanup, closeIdleClients(service.client, pool.client))
+	proxyRuntime.cleanup = append(proxyRuntime.cleanup,
+		func() {
+			bgCancel()
+			modelCatalog.bgWG.Wait()
+		},
+		closeIdleClients(service.client, pool.client),
+	)
 	LogInfof("runtime start oauth provider=kiro backend=kiro protocol=responses port=%s credential_file=%s model_count=%d",
 		strings.TrimPrefix(strings.TrimSuffix(proxyRuntime.endpoint, "/v1"), "http://"), filepath.Base(credentialFile), len(models))
 	return proxyRuntime, nil
@@ -571,7 +582,7 @@ func drainKiroErrorBody(ctx context.Context, response *http.Response) string {
 	}
 	body, _ := io.ReadAll(io.LimitReader(response.Body, kiroMaxUpstreamErrorBytes))
 	_ = response.Body.Close()
-	DebugHTTPBody(fmt.Sprintf("kiro response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
+	DebugHTTPErrorBody(fmt.Sprintf("kiro response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
 	return strings.TrimSpace(string(body))
 }
 

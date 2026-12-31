@@ -36,6 +36,7 @@ type Runtime struct {
 	cleanup          []func()
 	cancel           context.CancelFunc
 	done             chan struct{}
+	catalogMu        sync.RWMutex
 	models           []string
 	modelNames       map[string]string
 	// modelDetails carries catalog metadata a backend can expose for UI rows
@@ -106,14 +107,22 @@ func (r *Runtime) Models() []string {
 	if r == nil {
 		return nil
 	}
-	return append([]string(nil), r.models...)
+	r.catalogMu.RLock()
+	models := append([]string(nil), r.models...)
+	r.catalogMu.RUnlock()
+	return models
 }
 
 // ModelDisplayNames returns the provider catalog's human-facing labels keyed
 // by technical model ID. Direct adapters may expose these labels as UI aliases
 // when they also resolve each alias back to the ID before the upstream request.
 func (r *Runtime) ModelDisplayNames() map[string]string {
-	if r == nil || len(r.modelNames) == 0 {
+	if r == nil {
+		return nil
+	}
+	r.catalogMu.RLock()
+	defer r.catalogMu.RUnlock()
+	if len(r.modelNames) == 0 {
 		return nil
 	}
 	names := make(map[string]string, len(r.modelNames))
@@ -127,11 +136,17 @@ func (r *Runtime) ModelDetails() map[string]protocol.ModelInfo {
 	if r == nil {
 		return nil
 	}
-	source := r.modelDetails
+	var source map[string]protocol.ModelInfo
 	if r.liveModelDetails != nil {
-		if live := r.liveModelDetails(); len(live) > 0 {
-			source = live
+		source = r.liveModelDetails()
+	}
+	if len(source) == 0 {
+		r.catalogMu.RLock()
+		if len(r.modelDetails) > 0 {
+			source = make(map[string]protocol.ModelInfo, len(r.modelDetails))
+			maps.Copy(source, r.modelDetails)
 		}
+		r.catalogMu.RUnlock()
 	}
 	if len(source) == 0 {
 		return nil
@@ -148,6 +163,31 @@ func (r *Runtime) ModelDetails() map[string]protocol.ModelInfo {
 		details[id] = info
 	}
 	return details
+}
+
+func (r *Runtime) updateCatalog(models []string, names map[string]string, details map[string]protocol.ModelInfo, fallback, stale bool) {
+	if r == nil {
+		return
+	}
+	r.catalogMu.Lock()
+	defer r.catalogMu.Unlock()
+	r.models = append([]string(nil), models...)
+	if len(names) > 0 {
+		copiedNames := make(map[string]string, len(names))
+		maps.Copy(copiedNames, names)
+		r.modelNames = copiedNames
+	} else {
+		r.modelNames = nil
+	}
+	if len(details) > 0 {
+		copiedDetails := make(map[string]protocol.ModelInfo, len(details))
+		maps.Copy(copiedDetails, details)
+		r.modelDetails = copiedDetails
+	} else {
+		r.modelDetails = nil
+	}
+	r.catalogFallback = fallback
+	r.catalogStale = stale
 }
 
 // QuotaSnapshot queries the active OAuth runtime's live read-only quota API
@@ -171,10 +211,21 @@ func (r *Runtime) ModelCatalogIsFallback() bool {
 	if r == nil {
 		return false
 	}
-	return r.catalogFallback
+	r.catalogMu.RLock()
+	v := r.catalogFallback
+	r.catalogMu.RUnlock()
+	return v
 }
 
-func (r *Runtime) ModelCatalogIsStale() bool { return r != nil && r.catalogStale }
+func (r *Runtime) ModelCatalogIsStale() bool {
+	if r == nil {
+		return false
+	}
+	r.catalogMu.RLock()
+	v := r.catalogStale
+	r.catalogMu.RUnlock()
+	return v
+}
 
 type UpstreamProtocol string
 
@@ -211,6 +262,9 @@ type StartOptions struct {
 	// DisableHistoryCache bypasses the loopback previous_response_id history
 	// cache when a caller owns conversation history externally.
 	DisableHistoryCache bool
+	// ForceModelRefresh bypasses the local OAuth /models disk cache so callers
+	// performing explicit setup/discovery always query the upstream catalog.
+	ForceModelRefresh bool
 }
 
 type runtimeModelRoute struct {
@@ -227,6 +281,9 @@ func StartProvider(parent context.Context, options StartOptions) (*Runtime, erro
 	}
 	if options.DisableHistoryCache {
 		parent = withDisableHistoryCache(parent)
+	}
+	if options.ForceModelRefresh {
+		parent = WithForceModelCatalogRefresh(parent)
 	}
 	if len(options.ModelLabels) > 0 {
 		parent = withFallbackModelLabels(parent, options.ModelLabels)
@@ -251,6 +308,8 @@ func mergeRuntimeFallbackModelLabels(rt *Runtime, fallback map[string]string) {
 	if rt == nil || len(fallback) == 0 {
 		return
 	}
+	rt.catalogMu.Lock()
+	defer rt.catalogMu.Unlock()
 	hasLiveName := func(id string) bool {
 		if len(rt.modelNames) > 0 {
 			if name := lookupFallbackModelLabel(rt.modelNames, id); name != "" && name != id {

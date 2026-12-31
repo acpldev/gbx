@@ -1,7 +1,10 @@
 package groklaunch
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,7 +15,9 @@ import (
 
 	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/oauthproxy"
+	"github.com/acpldev/gbx/internal/protocol"
 	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/providersession"
 	"github.com/acpldev/gbx/internal/runtimelog"
 )
 
@@ -664,5 +669,182 @@ func TestBuildLaunchEnvDisablesXAIMediaToolsByDefault(t *testing.T) {
 	if gotOverride["GBX_GROK_IMAGE_GEN"] != "1" || gotOverride["GBX_GROK_VIDEO_GEN"] != "1" || gotOverride["GBX_GROK_IMAGE_EDIT"] != "0" {
 		t.Fatalf("override env mismatch: image_gen=%q video_gen=%q image_edit=%q",
 			gotOverride["GBX_GROK_IMAGE_GEN"], gotOverride["GBX_GROK_VIDEO_GEN"], gotOverride["GBX_GROK_IMAGE_EDIT"])
+	}
+}
+
+func TestLaunchOmitsDefaultReasoningEffortForNonEffortModels(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GBX_CONFIG_DIR", filepath.Join(home, "cfg"))
+
+	// Seed a local models.dev cache containing one non-effort model and one effort-capable model.
+	cacheDir := filepath.Join(home, ".gbx", "cache")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	modelsDevSnapshot := `{
+		"mygw": {
+			"id": "mygw",
+			"name": "MyGW",
+			"models": {
+				"plain-fast": {"id": "plain-fast", "name": "Plain Fast", "reasoning": false},
+				"smart-pro": {
+					"id": "smart-pro",
+					"name": "Smart Pro",
+					"reasoning": true,
+					"reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}]
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(cacheDir, "modelsdev.json"), []byte(modelsDevSnapshot), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	parseGrokConfig := func(t *testing.T, env []string) map[string]any {
+		t.Helper()
+		for _, entry := range env {
+			if k, v, ok := strings.Cut(entry, "="); ok && k == "GBX_GROK_CONFIG" {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(v), &parsed); err != nil {
+					t.Fatalf("unmarshal GBX_GROK_CONFIG %q: %v", v, err)
+				}
+				return parsed
+			}
+		}
+		t.Fatal("missing GBX_GROK_CONFIG in launch env")
+		return nil
+	}
+
+	// 1. Static Qoder fallback models (efficient / auto) omit default_reasoning_effort.
+	for _, modelID := range []string{"efficient", "auto"} {
+		qProv := provider.Provider{
+			Name:          "qoder-acct",
+			OAuthProvider: oauthproxy.ProviderQoder,
+			DefaultModel:  modelID,
+			Model:         "efficient,auto,kmodel_latest",
+			EffortLevel:   "high",
+		}
+		overlay := modelOverlay(qProv, modelID, "efficient", "auto", "kmodel_latest")
+		modelsCfg := overlay["models"].(map[string]any)
+		if _, exists := modelsCfg["default_reasoning_effort"]; exists {
+			t.Fatalf("Qoder %q must omit default_reasoning_effort, got %v", modelID, modelsCfg)
+		}
+	}
+
+	// 2. Runtime catalog details drive buildLaunchFromSessionWithOptions:
+	//    - non-effort default model (efficient) omits default_reasoning_effort
+	//    - effort-capable default model (smart-pro) preserves default_reasoning_effort
+	//    - CLI -m override selecting an effort-capable model preserves default_reasoning_effort
+	//    - explicit CLI --effort flag is preserved on launch.Command(...)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+
+	makeProvider := func(defaultModel string) provider.Provider {
+		return provider.Provider{
+			Name:              "gw",
+			Type:              "openai",
+			Endpoint:          upstream.URL + "/v1",
+			APIKey:            "sk-test",
+			ModelsDevProvider: "mygw",
+			DefaultModel:      defaultModel,
+			Model:             "plain-fast,smart-pro,custom-unknown",
+			EffortLevel:       "high",
+		}
+	}
+
+	// 2a. Non-effort default model omits default_reasoning_effort.
+	launchPlain, err := PrepareWithOptions(context.Background(), "/usr/bin/true", makeProvider("plain-fast"), PrepareOptions{EnableControl: false})
+	if err != nil {
+		t.Fatalf("PrepareWithOptions(plain-fast): %v", err)
+	}
+	defer launchPlain.Close()
+	plainCfg := parseGrokConfig(t, launchPlain.Env)
+	plainModels := plainCfg["models"].(map[string]any)
+	if plainModels["default"] != "plain-fast" {
+		t.Fatalf("models.default = %v, want plain-fast", plainModels["default"])
+	}
+	if _, exists := plainModels["default_reasoning_effort"]; exists {
+		t.Fatalf("plain-fast must omit default_reasoning_effort, got %v", plainModels)
+	}
+	// Explicit user CLI flag --effort high stays untouched on the launched command.
+	cmdWithEffort := launchPlain.Command("--effort", "high")
+	if !slices.Equal(cmdWithEffort.Args[1:], []string{"--effort", "high"}) {
+		t.Fatalf("explicit CLI --effort flag was altered: %v", cmdWithEffort.Args)
+	}
+
+	// 2b. Effort-capable default model preserves default_reasoning_effort.
+	launchSmart, err := PrepareWithOptions(context.Background(), "/usr/bin/true", makeProvider("smart-pro"), PrepareOptions{EnableControl: false})
+	if err != nil {
+		t.Fatalf("PrepareWithOptions(smart-pro): %v", err)
+	}
+	defer launchSmart.Close()
+	smartModels := parseGrokConfig(t, launchSmart.Env)["models"].(map[string]any)
+	if smartModels["default_reasoning_effort"] != "high" {
+		t.Fatalf("smart-pro default_reasoning_effort = %v, want high", smartModels["default_reasoning_effort"])
+	}
+
+	// 2c. CLI -m override selecting an effort-capable model preserves default_reasoning_effort
+	//     even when the provider's configured default model does not support effort.
+	launchOverride, err := PrepareWithOptions(context.Background(), "/usr/bin/true", makeProvider("plain-fast"), PrepareOptions{
+		EnableControl: false,
+		CLIArgs:       []string{"-m", "smart-pro"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareWithOptions(cli -m smart-pro): %v", err)
+	}
+	defer launchOverride.Close()
+	overrideModels := parseGrokConfig(t, launchOverride.Env)["models"].(map[string]any)
+	if overrideModels["default_reasoning_effort"] != "high" {
+		t.Fatalf("CLI -m smart-pro override default_reasoning_effort = %v, want high", overrideModels["default_reasoning_effort"])
+	}
+
+	// 2d. Unknown model (absent from runtime details and models.dev) preserves effort fallback.
+	launchUnknown, err := PrepareWithOptions(context.Background(), "/usr/bin/true", makeProvider("custom-unknown"), PrepareOptions{EnableControl: false})
+	if err != nil {
+		t.Fatalf("PrepareWithOptions(custom-unknown): %v", err)
+	}
+	defer launchUnknown.Close()
+	unknownModels := parseGrokConfig(t, launchUnknown.Env)["models"].(map[string]any)
+	if unknownModels["default_reasoning_effort"] != "high" {
+		t.Fatalf("unknown model default_reasoning_effort = %v, want high", unknownModels["default_reasoning_effort"])
+	}
+
+	// 3. Authoritative runtime details with ReasoningKnown=true and empty ReasoningLevels
+	//    (such as Qoder efficient/auto or xAI non-effort models) suppress default_reasoning_effort,
+	//    while authoritative effort rungs preserve it.
+	noEffortDetails := map[string]protocol.ModelInfo{
+		"efficient": {ID: "efficient", DisplayName: "Efficient", ReasoningKnown: true},
+		"kmodel": {
+			ID: "kmodel", DisplayName: "Kimi Pro", ReasoningKnown: true,
+			ReasoningLevels: []protocol.ReasoningLevel{{Effort: "low"}, {Effort: "high"}},
+		},
+	}
+	prov := provider.Provider{Name: "sub", OAuthProvider: oauthproxy.ProviderQoder, EffortLevel: "high"}
+	if defaultModelSupportsReasoningEffort(prov, "efficient", []string{"efficient", "kmodel"}, nil, noEffortDetails, true) {
+		t.Fatal("expected efficient with ReasoningKnown=true and empty levels to return false")
+	}
+	if !defaultModelSupportsReasoningEffort(prov, "kmodel", []string{"efficient", "kmodel"}, nil, noEffortDetails, true) {
+		t.Fatal("expected kmodel with advertised effort rungs to return true")
+	}
+	// Verify buildLaunchFromSessionWithOptions with a nil runtime still respects static non-effort metadata.
+	nilRuntimeLaunch, err := buildLaunchFromSessionWithOptions("/usr/bin/true", prov, &providersession.Session{
+		Provider: provider.Provider{
+			Name:          "sub",
+			OAuthProvider: oauthproxy.ProviderQoder,
+			DefaultModel:  "efficient",
+			Model:         "efficient,auto",
+			EffortLevel:   "high",
+		},
+	}, PrepareOptions{SessionName: "test-no-effort"}, true)
+	if err != nil {
+		t.Fatalf("buildLaunchFromSessionWithOptions: %v", err)
+	}
+	defer nilRuntimeLaunch.Close()
+	if _, exists := parseGrokConfig(t, nilRuntimeLaunch.Env)["models"].(map[string]any)["default_reasoning_effort"]; exists {
+		t.Fatal("expected Qoder efficient launch without runtime to omit default_reasoning_effort")
 	}
 }

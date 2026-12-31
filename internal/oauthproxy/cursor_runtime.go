@@ -443,6 +443,7 @@ const (
 
 type cursorService struct {
 	apiKey       string
+	catalogMu    sync.RWMutex
 	models       []string
 	modelDetails map[string]protocol.ModelInfo
 	modelRoute   map[string]string
@@ -458,6 +459,23 @@ type cursorService struct {
 	blobBytes int
 }
 
+func (s *cursorService) catalogSnapshot() ([]string, map[string]protocol.ModelInfo, map[string]string) {
+	s.catalogMu.RLock()
+	models := s.models
+	details := s.modelDetails
+	routes := s.modelRoute
+	s.catalogMu.RUnlock()
+	return models, details, routes
+}
+
+func (s *cursorService) updateCatalog(models []string, details map[string]protocol.ModelInfo, routes map[string]string) {
+	s.catalogMu.Lock()
+	s.models = append([]string(nil), models...)
+	s.modelDetails = details
+	s.modelRoute = routes
+	s.catalogMu.Unlock()
+}
+
 func (s *cursorService) handler() http.Handler {
 	return loopbackFrontMuxForContext(s.ctx, s.apiKey, s.handleModels, s.handleResponses)
 }
@@ -467,7 +485,8 @@ func (s *cursorService) authorized(request *http.Request) bool {
 }
 
 func (s *cursorService) handleModels(writer http.ResponseWriter, request *http.Request) {
-	serveModelListWithRoutes(writer, request, s.apiKey, s.models, s.modelDetails, s.modelRoute)
+	models, details, routes := s.catalogSnapshot()
+	serveModelListWithRoutes(writer, request, s.apiKey, models, details, routes)
 }
 
 func (s *cursorService) handleResponses(writer http.ResponseWriter, request *http.Request) {
@@ -919,7 +938,8 @@ func (s *cursorService) startRun(ctx context.Context, converted *cursorConverted
 // upstreamModel resolves a configured alias to the technical model id Cursor
 // accepts, falling back to the requested model itself.
 func (s *cursorService) upstreamModel(converted *cursorConvertedRequest) string {
-	if route := s.modelRoute[strings.ToLower(strings.TrimSpace(converted.clientModel))]; route != "" {
+	_, _, routes := s.catalogSnapshot()
+	if route := routes[strings.ToLower(strings.TrimSpace(converted.clientModel))]; route != "" {
 		return route
 	}
 	return converted.model
@@ -1519,10 +1539,24 @@ func startCursorOAuth(parent context.Context, modelSpec, credentialFile string) 
 		return nil, fmt.Errorf("Cursor credential %s has no access or refresh token; run `gbx oauth cursor` again", filepath.Base(path))
 	}
 	discoveryClient := newCredentialHTTPClient(20 * time.Second)
-	discoveryCtx, cancelDiscovery := context.WithTimeout(parent, 20*time.Second)
-	discovered, discoverErr := discoverCursorModels(discoveryCtx, authorizer, discoveryClient)
-	cancelDiscovery()
+	cacheEndpoint := cursorConnectBaseURL
+	credIdentity := filepath.Base(path) + "\x00" + strings.TrimSpace(credential.email)
+	fetchCursorCatalog := func(fetchCtx context.Context) ([]string, error) {
+		discoveryCtx, cancelDiscovery := context.WithTimeout(fetchCtx, 20*time.Second)
+		defer cancelDiscovery()
+		return discoverCursorModels(discoveryCtx, authorizer, discoveryClient)
+	}
+	resolvedCatalog, discoverErr := resolveOAuthCachedCatalog(
+		parent,
+		ProviderCursor,
+		cacheEndpoint,
+		credIdentity,
+		func(items []string) bool { return len(items) == 0 },
+		fetchCursorCatalog,
+	)
+	discovered := resolvedCatalog.models
 	catalogFallback := discoverErr != nil
+	catalogStale := resolvedCatalog.staleFallback
 	if catalogFallback {
 		if parent.Err() != nil {
 			return nil, parent.Err()
@@ -1561,13 +1595,32 @@ func startCursorOAuth(parent context.Context, modelSpec, credentialFile string) 
 	proxyRuntime.models = models
 	proxyRuntime.modelDetails = details
 	proxyRuntime.catalogFallback = catalogFallback
+	proxyRuntime.catalogStale = catalogStale
+	if resolvedCatalog.needBackgroundRefresh {
+		stopRefresh := startOAuthModelBackgroundRefresh(
+			serviceCtx,
+			ProviderCursor,
+			cacheEndpoint,
+			credIdentity,
+			func(items []string) bool { return len(items) == 0 },
+			fetchCursorCatalog,
+			func(fresh []string) {
+				freshModels, freshFallback := cursorEffectiveModels(modelSpec, fresh)
+				freshRoutes := cursorModelRoutes(modelSpec, freshModels)
+				freshDetails := cursorModelDetails(freshModels, freshRoutes)
+				service.updateCatalog(freshModels, freshDetails, freshRoutes)
+				proxyRuntime.updateCatalog(freshModels, nil, freshDetails, freshFallback, false)
+			},
+		)
+		proxyRuntime.cleanup = append(proxyRuntime.cleanup, stopRefresh)
+	}
 	proxyRuntime.cleanup = append(proxyRuntime.cleanup,
 		serviceCancel,
 		closeIdleClients(service.client, authorizer.client, discoveryClient),
 		service.closeParked,
 	)
-	LogInfof("runtime start oauth provider=cursor backend=cursor protocol=responses port=%s credential_file=%s model_count=%d fallback_catalog=%t",
-		strings.TrimPrefix(strings.TrimSuffix(proxyRuntime.endpoint, "/v1"), "http://"), filepath.Base(path), len(models), catalogFallback)
+	LogInfof("runtime start oauth provider=cursor backend=cursor protocol=responses port=%s credential_file=%s model_count=%d fallback_catalog=%t catalog_cached=%t",
+		strings.TrimPrefix(strings.TrimSuffix(proxyRuntime.endpoint, "/v1"), "http://"), filepath.Base(path), len(models), catalogFallback, resolvedCatalog.fromCache)
 	return proxyRuntime, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/acpldev/gbx/internal/protocol"
@@ -20,11 +21,45 @@ import (
 
 type qoderService struct {
 	apiKey          string
+	modelsMu        sync.RWMutex
 	models          []qoderModel
 	catalogFallback bool
 	pool            *qoderCredentialPool
 	client          *http.Client
 	usage           *UsageTracker
+}
+
+func (service *qoderService) catalogSnapshot() ([]qoderModel, bool) {
+	service.modelsMu.RLock()
+	models := service.models
+	fallback := service.catalogFallback
+	service.modelsMu.RUnlock()
+	return models, fallback
+}
+
+func (service *qoderService) setCatalog(models []qoderModel, fallback bool) {
+	service.modelsMu.Lock()
+	service.models = models
+	service.catalogFallback = fallback
+	service.modelsMu.Unlock()
+}
+
+func qoderCatalogMetadata(models []qoderModel) ([]string, map[string]string, map[string]protocol.ModelInfo) {
+	modelIDs := make([]string, 0, len(models))
+	modelNames := make(map[string]string, len(models))
+	modelDetails := make(map[string]protocol.ModelInfo, len(models))
+	for _, model := range models {
+		modelIDs = append(modelIDs, model.ID)
+		if name := strings.TrimSpace(model.Name); name != "" {
+			modelNames[model.ID] = name
+		}
+		info, ok := qoderModelDetail(model)
+		if !ok {
+			continue
+		}
+		modelDetails[strings.ToLower(model.ID)] = info
+	}
+	return modelIDs, modelNames, modelDetails
 }
 
 type qoderUpstreamError struct {
@@ -111,8 +146,19 @@ func startQoderOAuth(parent context.Context, modelSpec string, credentialFile st
 	}
 	usageTracker := NewUsageTracker()
 	service := &qoderService{apiKey: apiKey, pool: pool, client: pool.client, usage: usageTracker}
-	models, discoverErr := service.discoverModels(parent)
+	cacheEndpoint := qoderModelListURL()
+	credIdentity := filepath.Base(credentialFile) + "\x00" + strings.TrimSpace(credentials[0].userID)
+	resolvedCatalog, discoverErr := resolveOAuthCachedCatalog(
+		parent,
+		ProviderQoder,
+		cacheEndpoint,
+		credIdentity,
+		func(items []qoderModel) bool { return len(items) == 0 },
+		service.discoverModels,
+	)
+	models := resolvedCatalog.models
 	catalogFallback := false
+	catalogStale := resolvedCatalog.staleFallback
 	if discoverErr != nil {
 		LogWarnf("Qoder model discovery failed; using compatibility catalog error=%v", discoverErr)
 		models = qoderAppendConfiguredFallbackModels(qoderFallbackModels(), modelSpec)
@@ -121,23 +167,9 @@ func startQoderOAuth(parent context.Context, modelSpec string, credentialFile st
 	// The live catalog is authoritative. Context suffixes such as [1m] are
 	// accepted by qoderSelectModel without being published as phantom upstream
 	// models.
-	service.models = models
-	service.catalogFallback = catalogFallback
+	service.setCatalog(models, catalogFallback)
 
-	modelIDs := make([]string, 0, len(service.models))
-	modelNames := make(map[string]string, len(service.models))
-	modelDetails := make(map[string]protocol.ModelInfo, len(service.models))
-	for _, model := range service.models {
-		modelIDs = append(modelIDs, model.ID)
-		if name := strings.TrimSpace(model.Name); name != "" {
-			modelNames[model.ID] = name
-		}
-		info, ok := qoderModelDetail(model)
-		if !ok {
-			continue
-		}
-		modelDetails[strings.ToLower(model.ID)] = info
-	}
+	modelIDs, modelNames, modelDetails := qoderCatalogMetadata(models)
 	proxyRuntime, err := startLoopbackServer(parent, "Qoder runtime", service.handlerForContext(parent), apiKey, usageTracker)
 	if err != nil {
 		return nil, err
@@ -153,9 +185,26 @@ func startQoderOAuth(parent context.Context, modelSpec string, credentialFile st
 	// compatibility list as if it were the account's. Recording it lets the
 	// caller keep what it had and say so.
 	proxyRuntime.catalogFallback = catalogFallback
+	proxyRuntime.catalogStale = catalogStale
+	if resolvedCatalog.needBackgroundRefresh {
+		stopRefresh := startOAuthModelBackgroundRefresh(
+			parent,
+			ProviderQoder,
+			cacheEndpoint,
+			credIdentity,
+			func(items []qoderModel) bool { return len(items) == 0 },
+			service.discoverModels,
+			func(fresh []qoderModel) {
+				service.setCatalog(fresh, false)
+				ids, names, details := qoderCatalogMetadata(fresh)
+				proxyRuntime.updateCatalog(ids, names, details, false, false)
+			},
+		)
+		proxyRuntime.cleanup = append(proxyRuntime.cleanup, stopRefresh)
+	}
 	proxyRuntime.cleanup = append(proxyRuntime.cleanup, closeIdleClients(service.client))
-	LogInfof("runtime start oauth provider=qoder backend=qoder protocol=responses port=%s credential_file=%s model_count=%d",
-		strings.TrimPrefix(strings.TrimSuffix(proxyRuntime.endpoint, "/v1"), "http://"), filepath.Base(credentialFile), len(modelIDs))
+	LogInfof("runtime start oauth provider=qoder backend=qoder protocol=responses port=%s credential_file=%s model_count=%d catalog_cached=%t",
+		strings.TrimPrefix(strings.TrimSuffix(proxyRuntime.endpoint, "/v1"), "http://"), filepath.Base(credentialFile), len(modelIDs), resolvedCatalog.fromCache)
 	return proxyRuntime, nil
 }
 
@@ -175,8 +224,9 @@ func (service *qoderService) handleModels(writer http.ResponseWriter, request *h
 	if !modelsRequestAllowed(writer, request, service.apiKey) {
 		return
 	}
-	data := make([]map[string]any, 0, len(service.models))
-	for _, model := range service.models {
+	models, _ := service.catalogSnapshot()
+	data := make([]map[string]any, 0, len(models))
+	for _, model := range models {
 		item := modelListEntry(model.ID)
 		if name := strings.TrimSpace(model.Name); name != "" {
 			item["name"] = name
@@ -233,7 +283,8 @@ func (service *qoderService) handleResponses(writer http.ResponseWriter, request
 		writeInboundBodyError(writer, err)
 		return
 	}
-	converted, err := convertResponsesToQoderWithOptions(raw, service.models, extractClientSessionID(request), service.catalogFallback)
+	models, catalogFallback := service.catalogSnapshot()
+	converted, err := convertResponsesToQoderWithOptions(raw, models, extractClientSessionID(request), catalogFallback)
 	if err != nil {
 		var notFoundErr *qoderModelNotFoundError
 		if errors.As(err, &notFoundErr) {
@@ -550,6 +601,7 @@ func (service *qoderService) discoverModelsWithCredential(ctx context.Context, c
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", "gbx")
 	request.Header.Set("Cosy-Scene", "assistant")
+	started := time.Now()
 	response, err := doCredentialRequest(service.client, request)
 	if err != nil {
 		return nil, 0, fmt.Errorf("discover Qoder models: %w", err)
@@ -560,6 +612,7 @@ func (service *qoderService) discoverModelsWithCredential(ctx context.Context, c
 		return nil, response.StatusCode, fmt.Errorf("discover Qoder models: read response: %w", err)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		DebugHTTPErrorBody(fmt.Sprintf("qoder model catalog error status=%d", response.StatusCode), body)
 		return nil, response.StatusCode, fmt.Errorf("discover Qoder models: HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
 	}
 	DebugHTTPBody("qoder model catalog", body)
@@ -571,6 +624,8 @@ func (service *qoderService) discoverModelsWithCredential(ctx context.Context, c
 		return nil, response.StatusCode, fmt.Errorf("decode Qoder models: %w", err)
 	}
 	models := qoderModelsFromCatalog(qoderDialogueCatalogEntries(catalog.Chat, catalog.App))
+	LogDebugEvent("model_catalog_fetched", "component", "qoder", "status", response.StatusCode,
+		"body_bytes", len(body), "model_count", len(models), "duration", logDuration(started))
 	if len(models) == 0 {
 		return nil, response.StatusCode, fmt.Errorf("Qoder returned no enabled chat models")
 	}
@@ -1422,6 +1477,6 @@ func drainQoderResponse(ctx context.Context, response *http.Response) string {
 	}
 	body, _ := io.ReadAll(io.LimitReader(response.Body, qoderMaxErrorBytes))
 	_ = response.Body.Close()
-	DebugHTTPBody(fmt.Sprintf("qoder response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
+	DebugHTTPErrorBody(fmt.Sprintf("qoder response request_id=%s status=%d", requestLogID(ctx), response.StatusCode), body)
 	return strings.TrimSpace(string(body))
 }

@@ -36,6 +36,7 @@ func EnsureSessionLog(prefix string) (string, bool, error) {
 }
 func SafeLogEndpoint(raw string) string { return runtimelog.SafeLogEndpoint(raw) }
 func LogDebugEnabled() bool             { return runtimelog.LogDebugEnabled() }
+func LogPayloadsEnabled() bool          { return runtimelog.LogPayloadsEnabled() }
 func withRequestLogID(ctx context.Context) (context.Context, string) {
 	return runtimelog.WithRequestLogID(ctx)
 }
@@ -52,4 +53,5 @@ func LogErrorEvent(event string, attrs ...any)  { runtimelog.LogErrorEvent(event
 func LogUpstreamEvent(status int, event string, attrs ...any) {
 	runtimelog.LogUpstreamEvent(status, event, attrs...)
 }
-func DebugHTTPBody(label string, body []byte) { runtimelog.DebugHTTPBody(label, body) }
+func DebugHTTPBody(label string, body []byte)      { runtimelog.DebugHTTPBody(label, body) }
+func DebugHTTPErrorBody(label string, body []byte) { runtimelog.DebugHTTPErrorBody(label, body) }
