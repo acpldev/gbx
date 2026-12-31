@@ -34,6 +34,26 @@ type QuotaState struct {
 	BackoffLevel int
 }
 
+// QuotaWindowSnapshot is one live, read-only quota or credit bucket returned
+// by Runtime.QuotaSnapshot. Raw OAuth credentials are never exposed.
+type QuotaWindowSnapshot struct {
+	Label     string
+	Used      *float64
+	Total     *float64
+	Remaining *float64
+	UsedPct   float64
+	ResetAt   string
+	Unit      string
+}
+
+// RuntimeQuotaSnapshot holds live, read-only subscription plan and credit
+// quota information fetched inside an OAuth runtime via its bound credential.
+type RuntimeQuotaSnapshot struct {
+	Plan     string
+	Quotas   []QuotaWindowSnapshot
+	Exceeded bool
+}
+
 // AuthInfo is gbx's self-owned view of a loaded OAuth credential used by
 // Runtime.ListAuths. It carries only the fields needed by doctor diagnostics
 // and the per-backend listAuths implementations, while retaining the existing

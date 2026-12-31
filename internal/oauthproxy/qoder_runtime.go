@@ -143,6 +143,7 @@ func startQoderOAuth(parent context.Context, modelSpec string, credentialFile st
 		return nil, err
 	}
 	proxyRuntime.listAuths = pool.listAuths
+	proxyRuntime.quotaSnapshot = service.fetchQuotaSnapshot
 	proxyRuntime.models = modelIDs
 	proxyRuntime.modelNames = modelNames
 	// The account catalog's PriceFactor is the credit rate the picker shows.

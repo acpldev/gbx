@@ -427,6 +427,12 @@ func serveModelListWithProvider(writer http.ResponseWriter, request *http.Reques
 			if info.SupportsReasoningSummaries != nil {
 				entry["supports_reasoning_summaries"] = *info.SupportsReasoningSummaries
 			}
+			if info.RateMultiplier != nil {
+				entry["rate_multiplier"] = *info.RateMultiplier
+				if unit := strings.TrimSpace(info.RateUnit); unit != "" {
+					entry["rate_unit"] = unit
+				}
+			}
 		}
 		if index != nil {
 			if _, ok := entry["input_modalities"]; !ok {

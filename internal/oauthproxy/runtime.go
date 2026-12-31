@@ -26,16 +26,18 @@ const (
 )
 
 type Runtime struct {
-	endpoint   string
-	apiKey     string
-	handler    http.Handler
-	httpServer *http.Server
-	listAuths  func() []*AuthInfo
-	cleanup    []func()
-	cancel     context.CancelFunc
-	done       chan struct{}
-	models     []string
-	modelNames map[string]string
+	endpoint         string
+	apiKey           string
+	handler          http.Handler
+	httpServer       *http.Server
+	listAuths        func() []*AuthInfo
+	liveModelDetails func() map[string]protocol.ModelInfo
+	quotaSnapshot    func(context.Context) (*RuntimeQuotaSnapshot, error)
+	cleanup          []func()
+	cancel           context.CancelFunc
+	done             chan struct{}
+	models           []string
+	modelNames       map[string]string
 	// modelDetails carries catalog metadata a backend can expose for UI rows
 	// (currently the per-model rate multiplier), keyed by lower-case model ID.
 	modelDetails map[string]protocol.ModelInfo
@@ -96,17 +98,43 @@ func (r *Runtime) ModelDisplayNames() map[string]string {
 // ModelDetails returns catalog metadata the backend captured for its models,
 // keyed by model ID. It is a copy. A runtime that has none returns nil.
 func (r *Runtime) ModelDetails() map[string]protocol.ModelInfo {
-	if r == nil || len(r.modelDetails) == 0 {
+	if r == nil {
 		return nil
 	}
-	details := make(map[string]protocol.ModelInfo, len(r.modelDetails))
-	maps.Copy(details, r.modelDetails)
+	source := r.modelDetails
+	if r.liveModelDetails != nil {
+		if live := r.liveModelDetails(); len(live) > 0 {
+			source = live
+		}
+	}
+	if len(source) == 0 {
+		return nil
+	}
+	details := make(map[string]protocol.ModelInfo, len(source))
+	maps.Copy(details, source)
 	for id, info := range details {
 		info.ReasoningLevels = slices.Clone(info.ReasoningLevels)
 		info.InputModalities = slices.Clone(info.InputModalities)
+		if info.RateMultiplier != nil {
+			rate := *info.RateMultiplier
+			info.RateMultiplier = &rate
+		}
 		details[id] = info
 	}
 	return details
+}
+
+// QuotaSnapshot queries the active OAuth runtime's live read-only quota API
+// using its bound credential. It returns (nil, nil) when the runtime does not
+// expose a live quota fetcher. Raw tokens never leave oauthproxy.
+func (r *Runtime) QuotaSnapshot(ctx context.Context) (*RuntimeQuotaSnapshot, error) {
+	if r == nil || r.quotaSnapshot == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return r.quotaSnapshot(ctx)
 }
 
 // ModelCatalogIsFallback reports whether Models is a built-in compatibility list

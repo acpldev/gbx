@@ -102,7 +102,11 @@ func startKiroOAuth(parent context.Context, modelSpec, credentialFile string) (*
 	// must carry the configured models too: providersession.Prepare and the
 	// launcher read Runtime.Models() without asking the runtime to start.
 	proxyRuntime.models = models
-	proxyRuntime.modelDetails = kiroInitialModelDetails(modelSpec, models)
+	initialDetails := kiroInitialModelDetails(modelSpec, models)
+	proxyRuntime.modelDetails = initialDetails
+	proxyRuntime.liveModelDetails = func() map[string]protocol.ModelInfo {
+		return service.cachedModelDetails(initialDetails)
+	}
 	proxyRuntime.cleanup = append(proxyRuntime.cleanup, closeIdleClients(service.client, pool.client))
 	LogInfof("runtime start oauth provider=kiro backend=kiro protocol=responses port=%s credential_file=%s model_count=%d",
 		strings.TrimPrefix(strings.TrimSuffix(proxyRuntime.endpoint, "/v1"), "http://"), filepath.Base(credentialFile), len(models))
@@ -294,6 +298,72 @@ func (s *kiroService) cachedContextWindow(model string) int {
 		}
 	}
 	return 0
+}
+
+func (s *kiroService) cachedModelDetails(initial map[string]protocol.ModelInfo) map[string]protocol.ModelInfo {
+	if s.modelCatalog == nil {
+		return initial
+	}
+	s.modelCatalog.mu.Lock()
+	if len(s.modelCatalog.cache) == 0 {
+		s.modelCatalog.mu.Unlock()
+		return initial
+	}
+	merged := make(map[string]kiroAvailableModel)
+	for _, entry := range s.modelCatalog.cache {
+		mergeKiroAvailableModels(merged, entry.models)
+	}
+	s.modelCatalog.mu.Unlock()
+	if len(merged) == 0 {
+		return initial
+	}
+
+	details := make(map[string]protocol.ModelInfo, len(initial)+len(merged))
+	for k, v := range initial {
+		details[k] = v
+	}
+	applyKiroItem := func(id string, item kiroAvailableModel) {
+		key := strings.ToLower(strings.TrimSpace(id))
+		if key == "" {
+			return
+		}
+		info := details[key]
+		if info.ID == "" {
+			info.ID = id
+		}
+		if name := strings.TrimSpace(item.ModelName); name != "" {
+			info.DisplayName = name
+		}
+		if item.TokenLimits != nil {
+			if item.TokenLimits.MaxInputTokens > 0 {
+				info.ContextWindow = int(item.TokenLimits.MaxInputTokens)
+			}
+			if item.TokenLimits.MaxOutputTokens > 0 {
+				info.MaxOutputTokens = int(item.TokenLimits.MaxOutputTokens)
+			}
+		}
+		if len(item.SupportedInputTypes) > 0 {
+			if modalities := normalizeModelModalities(item.SupportedInputTypes); len(modalities) > 0 {
+				info.InputModalities = modalities
+			}
+		}
+		if item.RateMultiplier != nil {
+			rate := *item.RateMultiplier
+			info.RateMultiplier = &rate
+			info.RateUnit = strings.TrimSpace(item.RateUnit)
+		}
+		details[key] = info
+	}
+	for _, item := range merged {
+		applyKiroItem(item.ModelID, item)
+	}
+	for _, alias := range s.models {
+		backendID := mapKiroModel(alias)
+		if item, ok := merged[strings.ToLower(backendID)]; ok {
+			applyKiroItem(alias, item)
+		}
+	}
+	return details
 }
 
 func (s *kiroService) handleResponses(writer http.ResponseWriter, request *http.Request) {

@@ -25,12 +25,13 @@ const (
 )
 
 var (
-	qoderLoginBaseURL   = "https://qoder.com/device/selectAccounts"
-	qoderOpenAPIBaseURL = "https://openapi.qoder.sh"
-	qoderCenterBaseURL  = "https://center.qoder.sh"
-	qoderAPIBaseURL     = "https://api3.qoder.sh"
-	qoderPollInterval   = 2 * time.Second
-	qoderBrowserOpener  = openBrowser
+	qoderLoginBaseURL           = "https://qoder.com/device/selectAccounts"
+	qoderOpenAPIBaseURL         = "https://openapi.qoder.sh"
+	qoderOpenAPIFallbackBaseURL = "https://openapi.qoder.com"
+	qoderCenterBaseURL          = "https://center.qoder.sh"
+	qoderAPIBaseURL             = "https://api3.qoder.sh"
+	qoderPollInterval           = 2 * time.Second
+	qoderBrowserOpener          = openBrowser
 )
 
 type qoderDeviceToken struct {
