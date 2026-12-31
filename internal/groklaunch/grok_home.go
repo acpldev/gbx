@@ -31,10 +31,10 @@ var sharedUserGrokEntries = []string{
 
 // ResolveGBXGrokHome prepares ~/.gbx/grok with its `sessions` entry linked to
 // ~/.gbx/sessions and shared user config/skills linked from ~/.grok. When the
-// caller already set GROK_HOME in the environment, it returns "" so the
+// caller already set GBX_GROK_HOME in the environment, it returns "" so the
 // explicit override is respected untouched.
 func ResolveGBXGrokHome(shareAuth bool) (string, error) {
-	if strings.TrimSpace(os.Getenv("GROK_HOME")) != "" {
+	if strings.TrimSpace(os.Getenv("GBX_GROK_HOME")) != "" {
 		return "", nil
 	}
 	home, err := os.UserHomeDir()
@@ -80,7 +80,8 @@ func PrepareGBXGrokHome(grokHomeDir, sessionsDir, userGrokDir string, shareAuth 
 	return nil
 }
 
-// WithGrokHome returns env with GROK_HOME replaced by grokHome (no-op if empty).
+// WithGrokHome returns env with GBX_GROK_HOME set to grokHome (and strips any
+// legacy GROK_HOME so official grok never interferes). No-op if empty.
 func WithGrokHome(env []string, grokHome string) []string {
 	grokHome = strings.TrimSpace(grokHome)
 	if grokHome == "" {
@@ -88,12 +89,13 @@ func WithGrokHome(env []string, grokHome string) []string {
 	}
 	out := make([]string, 0, len(env)+1)
 	for _, entry := range env {
-		if k, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(k, "GROK_HOME") {
+		if k, _, ok := strings.Cut(entry, "="); ok &&
+			(strings.EqualFold(k, "GBX_GROK_HOME") || strings.EqualFold(k, "GROK_HOME")) {
 			continue
 		}
 		out = append(out, entry)
 	}
-	return append(out, "GROK_HOME="+grokHome)
+	return append(out, "GBX_GROK_HOME="+grokHome)
 }
 
 func ensureSessionsLink(grokHomeDir, sessionsDir string) error {

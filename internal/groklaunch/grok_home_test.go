@@ -11,6 +11,7 @@ func TestPrepareGBXGrokHomeLinksSessionsAndSharedConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("GBX_GROK_HOME", "")
 	t.Setenv("GROK_HOME", "")
 
 	userGrok := filepath.Join(home, ".grok")
@@ -97,17 +98,19 @@ func TestPrepareGBXGrokHomeLinksSessionsAndSharedConfig(t *testing.T) {
 		t.Fatalf("regular user file overwritten: %q, %v", string(gotSandbox), err)
 	}
 
-	// 4. Explicit GROK_HOME environment variable is respected without override.
-	t.Setenv("GROK_HOME", filepath.Join(home, "custom-grok"))
+	// 4. Explicit GBX_GROK_HOME environment variable is respected without override.
+	t.Setenv("GBX_GROK_HOME", filepath.Join(home, "custom-grok"))
 	if got, err := ResolveGBXGrokHome(false); err != nil || got != "" {
-		t.Fatalf("expected empty grokHome when GROK_HOME is set, got (%q, %v)", got, err)
+		t.Fatalf("expected empty grokHome when GBX_GROK_HOME is set, got (%q, %v)", got, err)
 	}
 }
 
 func TestWithGrokHomeReplacesExistingEntry(t *testing.T) {
-	in := []string{"PATH=/usr/bin", "GROK_HOME=/old/home", "TERM=xterm"}
+	in := []string{"PATH=/usr/bin", "GROK_HOME=/old/home", "GBX_GROK_HOME=/older/home", "TERM=xterm"}
 	out := WithGrokHome(in, "/new/home")
-	if !slices.Contains(out, "GROK_HOME=/new/home") || slices.Contains(out, "GROK_HOME=/old/home") {
+	if !slices.Contains(out, "GBX_GROK_HOME=/new/home") ||
+		slices.Contains(out, "GBX_GROK_HOME=/older/home") ||
+		slices.Contains(out, "GROK_HOME=/old/home") {
 		t.Fatalf("unexpected WithGrokHome result: %v", out)
 	}
 	if same := WithGrokHome(in, ""); !slices.Equal(same, in) {

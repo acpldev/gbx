@@ -62,9 +62,9 @@ func TestLookPathFallsBackToPathWithoutBundle(t *testing.T) {
 }
 
 func TestWithNoUpdateEnvDisablesUpdaterAndChangelog(t *testing.T) {
-	env := []string{"A=1", "GROK_DISABLE_AUTOUPDATER=0", "GROK_CHANGELOG_OFFLINE=0"}
+	env := []string{"A=1", "GROK_DISABLE_AUTOUPDATER=0", "GROK_CHANGELOG_OFFLINE=0", "GBX_GROK_DISABLE_AUTOUPDATER=0"}
 	got := WithNoUpdateEnv(env)
-	if len(got) != 3 || got[0] != "A=1" || got[1] != "GROK_DISABLE_AUTOUPDATER=1" || got[2] != "GROK_CHANGELOG_OFFLINE=1" {
+	if len(got) != 3 || got[0] != "A=1" || got[1] != "GBX_GROK_DISABLE_AUTOUPDATER=1" || got[2] != "GBX_GROK_CHANGELOG_OFFLINE=1" {
 		t.Fatalf("WithNoUpdateEnv = %v", got)
 	}
 }

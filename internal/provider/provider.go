@@ -161,8 +161,24 @@ type Provider struct {
 	ModelsDevProvider string `yaml:"modelsDevProvider,omitempty"`
 	// ContextPreset selects Codex context and compaction metadata.
 	ContextPreset string `yaml:"contextPreset,omitempty"`
+	// Usage configures optional provider plan/quota reporting for gbx-runtime-gb's /usage view.
+	Usage *UsageConfig `yaml:"usage,omitempty"`
 	// Ultracode is a retained legacy setting.
 	Ultracode bool `yaml:"ultracode,omitempty"`
+}
+
+// UsageConfig describes optional provider plan and quota display/fetch settings
+// surfaced to gbx-runtime-gb via the local loopback control plane.
+type UsageConfig struct {
+	// Plan is an optional human-readable plan label (e.g. "Pro", "Team").
+	Plan string `yaml:"plan,omitempty"`
+	// Type selects a quota fetcher preset: "auto", "openrouter", "newapi",
+	// "oneapi", "custom", or "none". Empty behaves like "auto".
+	Type string `yaml:"type,omitempty"`
+	// URL overrides the quota endpoint for "custom", "newapi", or "oneapi".
+	URL string `yaml:"url,omitempty"`
+	// MonthlyBudgetUSD optionally displays a configured USD budget cap.
+	MonthlyBudgetUSD float64 `yaml:"monthlyBudgetUsd,omitempty"`
 }
 
 // IsClaudeAccount identifies a legacy profile with credentials outside the OAuth store.

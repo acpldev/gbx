@@ -106,30 +106,36 @@ func TestBuildGrokProcessEnvKeepsSideCallsLocalAndOptIn(t *testing.T) {
 		return out
 	}
 	p := provider.Provider{Name: "gw", Endpoint: "http://127.0.0.1:4321/v1", APIKey: "sk-session"}
-	got := envMap(buildGrokProcessEnv([]string{"GROK_XAI_API_BASE_URL=https://api.x.ai/v1", "PATH=/bin"}, p, "", ""))
+	got := envMap(buildGrokProcessEnv([]string{"GROK_XAI_API_BASE_URL=https://api.x.ai/v1", "GBX_GROK_XAI_API_BASE_URL=https://rogue.invalid/v1", "PATH=/bin"}, p, "", ""))
 	for key, want := range map[string]string{
-		"GROK_MODELS_BASE_URL":    p.Endpoint,
-		"GROK_XAI_API_BASE_URL":   p.Endpoint,
-		"GROK_PROMPT_SUGGESTIONS": "false",
-		"GROK_TURN_SUMMARY":       "0",
-		"XAI_API_KEY":             "sk-session",
-		"PATH":                    "/bin",
+		"GBX_GROK_MODELS_BASE_URL":    p.Endpoint,
+		"GBX_GROK_XAI_API_BASE_URL":   p.Endpoint,
+		"GBX_GROK_PROMPT_SUGGESTIONS": "false",
+		"GBX_GROK_TURN_SUMMARY":       "0",
+		"GBX_XAI_API_KEY":             "sk-session",
+		"GBX_RESUME_CMD":              "gbx",
+		"PATH":                        "/bin",
 	} {
 		if got[key] != want {
 			t.Fatalf("env[%s] = %q, want %q", key, got[key], want)
 		}
 	}
+	for _, scrubbed := range []string{"GROK_XAI_API_BASE_URL", "GROK_MODELS_BASE_URL", "XAI_API_KEY"} {
+		if _, leaked := got[scrubbed]; leaked {
+			t.Fatalf("legacy unprefixed %s leaked: %v", scrubbed, got)
+		}
+	}
 
 	// The user's environment and provider env re-enable side calls.
-	p.Env = map[string]string{"GROK_TURN_SUMMARY": "1"}
-	got = envMap(buildGrokProcessEnv([]string{"GROK_PROMPT_SUGGESTIONS=true"}, p, "", ""))
-	if got["GROK_PROMPT_SUGGESTIONS"] != "true" || got["GROK_TURN_SUMMARY"] != "1" {
+	p.Env = map[string]string{"GBX_GROK_TURN_SUMMARY": "1"}
+	got = envMap(buildGrokProcessEnv([]string{"GBX_GROK_PROMPT_SUGGESTIONS=true"}, p, "", ""))
+	if got["GBX_GROK_PROMPT_SUGGESTIONS"] != "true" || got["GBX_GROK_TURN_SUMMARY"] != "1" {
 		t.Fatalf("user overrides lost: %v", got)
 	}
 
 	// Grok's own login (no gbx endpoint) keeps upstream defaults.
 	got = envMap(buildGrokProcessEnv(nil, provider.Provider{Name: "default"}, "", ""))
-	for _, key := range []string{"GROK_XAI_API_BASE_URL", "GROK_PROMPT_SUGGESTIONS", "GROK_TURN_SUMMARY"} {
+	for _, key := range []string{"GBX_GROK_XAI_API_BASE_URL", "GBX_GROK_PROMPT_SUGGESTIONS", "GBX_GROK_TURN_SUMMARY"} {
 		if _, ok := got[key]; ok {
 			t.Fatalf("default provider env sets %s: %v", key, got)
 		}
@@ -139,59 +145,63 @@ func TestBuildGrokProcessEnvKeepsSideCallsLocalAndOptIn(t *testing.T) {
 func TestBrowserEnvironmentFailClosedAllowlist(t *testing.T) {
 	inherited := []string{
 		"PATH=/usr/bin",
+		"GBX_GROK_HOME=/user/home/.gbx/runtime",
 		"GROK_HOME=/user/home/.grok",
+		"GBX_GROK_CLAUDE_SKILLS_ENABLED=1",
+		"GBX_GROK_CURSOR_SKILLS_ENABLED=1",
+		"GBX_GROK_SUBAGENTS=true",
+		"GBX_GROK_SUBAGENTS_MAX_DEPTH=3",
+		"GBX_GROK_MEMORY=1",
+		"GBX_GROK_MODELS_BASE_URL=https://rogue.invalid/v1",
+		"GBX_GROK_CONFIG={\"ui\":{\"permission_mode\":\"ask\"}}",
+		"GBX_GROK_FUTURE_SECRET_ROUTE=leak",
 		"GROK_CLAUDE_SKILLS_ENABLED=1",
-		"GROK_CURSOR_SKILLS_ENABLED=1",
-		"GROK_SUBAGENTS=true",
-		"GROK_SUBAGENTS_MAX_DEPTH=3",
-		"GROK_MEMORY=1",
-		"GROK_MODELS_BASE_URL=https://rogue.invalid/v1",
-		"GROK_CONFIG={\"ui\":{\"permission_mode\":\"ask\"}}",
-		"GROK_FUTURE_SECRET_ROUTE=leak",
 	}
 	overrides := map[string]string{
-		"CUSTOM_KEY":                 "ok",
-		"GROK_CLAUDE_SKILLS_ENABLED": "0",
-		"GROK_UNKNOWN_OVERRIDE":      "drop",
+		"CUSTOM_KEY":                     "ok",
+		"GBX_GROK_CLAUDE_SKILLS_ENABLED": "0",
+		"GBX_GROK_UNKNOWN_OVERRIDE":      "drop",
+		"GROK_UNKNOWN_OVERRIDE":          "drop",
 	}
 
 	env, filtered := browserEnvironment(inherited, overrides, "")
 	for _, want := range []string{
 		"PATH=/usr/bin",
-		"GROK_HOME=/user/home/.grok",
-		"GROK_CLAUDE_SKILLS_ENABLED=1",
-		"GROK_CURSOR_SKILLS_ENABLED=1",
-		"GROK_SUBAGENTS=true",
-		"GROK_SUBAGENTS_MAX_DEPTH=3",
-		"GROK_MEMORY=1",
-		"GROK_SANDBOX=workspace",
-		"GROK_DISABLE_AUTOUPDATER=1",
-		"GROK_CHANGELOG_OFFLINE=1",
+		"GBX_GROK_HOME=/user/home/.gbx/runtime",
+		"GBX_GROK_CLAUDE_SKILLS_ENABLED=1",
+		"GBX_GROK_CURSOR_SKILLS_ENABLED=1",
+		"GBX_GROK_SUBAGENTS=true",
+		"GBX_GROK_SUBAGENTS_MAX_DEPTH=3",
+		"GBX_GROK_MEMORY=1",
+		"GBX_GROK_SANDBOX=workspace",
+		"GBX_GROK_DISABLE_AUTOUPDATER=1",
+		"GBX_GROK_CHANGELOG_OFFLINE=1",
 	} {
 		if !slices.Contains(env, want) {
 			t.Fatalf("env missing %q in %v", want, env)
 		}
 	}
 	for _, entry := range env {
-		if strings.HasPrefix(entry, "GROK_MODELS_BASE_URL=") ||
-			strings.HasPrefix(entry, "GROK_CONFIG=") ||
-			strings.HasPrefix(entry, "GROK_FUTURE_SECRET_ROUTE=") {
-			t.Fatalf("env retained disallowed GROK_* var: %q", entry)
+		if strings.HasPrefix(entry, "GBX_GROK_MODELS_BASE_URL=") ||
+			strings.HasPrefix(entry, "GBX_GROK_CONFIG=") ||
+			strings.HasPrefix(entry, "GBX_GROK_FUTURE_SECRET_ROUTE=") ||
+			strings.HasPrefix(entry, "GROK_") {
+			t.Fatalf("env retained disallowed var: %q", entry)
 		}
 	}
 	if !reflect.DeepEqual(filtered, map[string]string{
-		"CUSTOM_KEY":                 "ok",
-		"GROK_CLAUDE_SKILLS_ENABLED": "0",
+		"CUSTOM_KEY":                     "ok",
+		"GBX_GROK_CLAUDE_SKILLS_ENABLED": "0",
 	}) {
 		t.Fatalf("filtered overrides = %v", filtered)
 	}
 
 	profileEnv, _ := browserEnvironment(inherited, nil, "/isolated/profile")
-	if !slices.Contains(profileEnv, "GROK_HOME=/isolated/profile") {
-		t.Fatalf("expected isolated GROK_HOME in %v", profileEnv)
+	if !slices.Contains(profileEnv, "GBX_GROK_HOME=/isolated/profile") {
+		t.Fatalf("expected isolated GBX_GROK_HOME in %v", profileEnv)
 	}
-	if slices.Contains(profileEnv, "GROK_HOME=/user/home/.grok") {
-		t.Fatalf("inherited GROK_HOME leaked alongside profile: %v", profileEnv)
+	if slices.Contains(profileEnv, "GBX_GROK_HOME=/user/home/.gbx/runtime") {
+		t.Fatalf("inherited GBX_GROK_HOME leaked alongside profile: %v", profileEnv)
 	}
 }
 
@@ -199,24 +209,27 @@ func TestNativeBrowserEnvAvoidsUnsupportedGrokConfig(t *testing.T) {
 	got := NativeBrowserEnv([]string{
 		"PATH=/usr/bin",
 		"GROK_CONFIG={\"bad\":true}",
-		"GROK_CONFIG_PATH=/tmp/bad.toml",
-		"GROK_SANDBOX=off",
-		"GROK_DISABLE_AUTOUPDATER=0",
-		"GROK_CHANGELOG_OFFLINE=0",
+		"GBX_GROK_CONFIG={\"bad\":true}",
+		"GBX_GROK_CONFIG_PATH=/tmp/bad.toml",
+		"GBX_GROK_SANDBOX=off",
+		"GBX_GROK_DISABLE_AUTOUPDATER=0",
+		"GBX_GROK_CHANGELOG_OFFLINE=0",
 	}, "bypassPermissions")
 
-	if !slices.Contains(got, "GROK_SANDBOX=workspace") {
-		t.Fatalf("expected GROK_SANDBOX=workspace in %v", got)
+	if !slices.Contains(got, "GBX_GROK_SANDBOX=workspace") {
+		t.Fatalf("expected GBX_GROK_SANDBOX=workspace in %v", got)
 	}
-	if !slices.Contains(got, "GROK_DISABLE_AUTOUPDATER=1") {
-		t.Fatalf("expected GROK_DISABLE_AUTOUPDATER=1 in %v", got)
+	if !slices.Contains(got, "GBX_GROK_DISABLE_AUTOUPDATER=1") {
+		t.Fatalf("expected GBX_GROK_DISABLE_AUTOUPDATER=1 in %v", got)
 	}
-	if !slices.Contains(got, "GROK_CHANGELOG_OFFLINE=1") {
-		t.Fatalf("expected GROK_CHANGELOG_OFFLINE=1 in %v", got)
+	if !slices.Contains(got, "GBX_GROK_CHANGELOG_OFFLINE=1") {
+		t.Fatalf("expected GBX_GROK_CHANGELOG_OFFLINE=1 in %v", got)
 	}
 	for _, entry := range got {
-		if strings.HasPrefix(entry, "GROK_CONFIG=") || strings.HasPrefix(entry, "GROK_CONFIG_PATH=") {
-			t.Fatalf("unexpected GROK_CONFIG entry in NativeBrowserEnv: %q", entry)
+		if strings.HasPrefix(entry, "GROK_CONFIG=") ||
+			strings.HasPrefix(entry, "GBX_GROK_CONFIG=") ||
+			strings.HasPrefix(entry, "GBX_GROK_CONFIG_PATH=") {
+			t.Fatalf("unexpected config entry in NativeBrowserEnv: %q", entry)
 		}
 	}
 }
@@ -225,8 +238,9 @@ func TestPrepareBrowserWithEmptyModeAppliesBrowserEnvironmentAndValidConfig(t *t
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("GBX_GROK_FUTURE_FLAG", "should-be-dropped")
 	t.Setenv("GROK_FUTURE_FLAG", "should-be-dropped")
-	t.Setenv("GROK_CLAUDE_SKILLS_ENABLED", "1")
+	t.Setenv("GBX_GROK_CLAUDE_SKILLS_ENABLED", "1")
 
 	launch, err := PrepareBrowserWithMode(t.Context(), filepath.Join(home, "grok"), provider.Provider{
 		Name:     "gw",
@@ -241,24 +255,26 @@ func TestPrepareBrowserWithEmptyModeAppliesBrowserEnvironmentAndValidConfig(t *t
 	defer launch.Close()
 
 	var grokCfg string
-	var hasSandbox, hasDisableUpdater, hasClaudeSkills bool
+	var hasSandbox, hasDisableUpdater, hasClaudeSkills, hasControl bool
 	for _, entry := range launch.Env {
 		switch {
-		case entry == "GROK_SANDBOX=workspace":
+		case entry == "GBX_GROK_SANDBOX=workspace":
 			hasSandbox = true
-		case entry == "GROK_DISABLE_AUTOUPDATER=1":
+		case entry == "GBX_GROK_DISABLE_AUTOUPDATER=1":
 			hasDisableUpdater = true
-		case entry == "GROK_CLAUDE_SKILLS_ENABLED=1":
+		case entry == "GBX_GROK_CLAUDE_SKILLS_ENABLED=1":
 			hasClaudeSkills = true
-		case strings.HasPrefix(entry, "GROK_FUTURE_FLAG="):
-			t.Fatalf("disallowed GROK_FUTURE_FLAG leaked into launch.Env")
-		case strings.HasPrefix(entry, "GROK_CONFIG="):
-			grokCfg = strings.TrimPrefix(entry, "GROK_CONFIG=")
+		case strings.HasPrefix(entry, "GBX_CONTROL_BASE_URL=http://127.0.0.1:"):
+			hasControl = true
+		case strings.HasPrefix(entry, "GBX_GROK_FUTURE_FLAG="), strings.HasPrefix(entry, "GROK_FUTURE_FLAG="):
+			t.Fatalf("disallowed flag leaked into launch.Env: %q", entry)
+		case strings.HasPrefix(entry, "GBX_GROK_CONFIG="):
+			grokCfg = strings.TrimPrefix(entry, "GBX_GROK_CONFIG=")
 		}
 	}
-	if !hasSandbox || !hasDisableUpdater || !hasClaudeSkills {
-		t.Fatalf("missing browser env flags (sandbox=%v disableUpdater=%v claudeSkills=%v): %v",
-			hasSandbox, hasDisableUpdater, hasClaudeSkills, launch.Env)
+	if !hasSandbox || !hasDisableUpdater || !hasClaudeSkills || !hasControl {
+		t.Fatalf("missing browser env flags (sandbox=%v disableUpdater=%v claudeSkills=%v control=%v): %v",
+			hasSandbox, hasDisableUpdater, hasClaudeSkills, hasControl, launch.Env)
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(grokCfg), &parsed); err != nil {

@@ -98,13 +98,17 @@ func NormalizeProvider(p *Provider) bool {
 	return changed
 }
 
-// Clone returns a deep copy of p: its maps are not shared with the original.
+// Clone returns a deep copy of p: its maps and pointer structs are not shared with the original.
 func (p Provider) Clone() Provider {
 	cloned := p
 	cloned.Env = cloneStringMap(p.Env)
 	cloned.ModelProtocols = cloneStringMap(p.ModelProtocols)
 	cloned.ModelEndpoints = cloneStringMap(p.ModelEndpoints)
 	cloned.ModelLabels = cloneStringMap(p.ModelLabels)
+	if p.Usage != nil {
+		u := *p.Usage
+		cloned.Usage = &u
+	}
 	return cloned
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -24,18 +25,20 @@ import (
 )
 
 // Launch is a prepared Grok Build process spec: its embedded loopback
-// runtime, environment, and default model selection. The caller must Close it.
+// runtime, optional switchable control gateway, environment, and default model
+// selection. The caller must Close it.
 type Launch struct {
 	Path            string
 	AuthPath        string
 	DefaultModel    string
 	Env             []string
 	Session         *providersession.Session
+	Control         *ControlGateway
 	borrowedSession bool
 }
 
-// Close removes the per-session empty auth file and stops the embedded proxy
-// when owned by this launch. It is safe to call more than once.
+// Close removes the per-session empty auth file and stops the embedded control
+// gateway / proxy when owned by this launch. It is safe to call more than once.
 func (l *Launch) Close() {
 	if l == nil {
 		return
@@ -44,9 +47,29 @@ func (l *Launch) Close() {
 		_ = os.Remove(l.AuthPath)
 		l.AuthPath = ""
 	}
+	if l.Control != nil {
+		l.Control.Close()
+		l.Control = nil
+		return
+	}
 	if l.Session != nil && !l.borrowedSession {
 		l.Session.Close()
 	}
+}
+
+// UsageSnapshot returns cumulative per-model token totals across the session,
+// including any providers switched in or out through Control.
+func (l *Launch) UsageSnapshot() []oauthproxy.UsageModelTotals {
+	if l == nil {
+		return nil
+	}
+	if l.Control != nil {
+		return l.Control.UsageSnapshot()
+	}
+	if l.Session != nil {
+		return usageSnapshot(l.Session.Runtime)
+	}
+	return nil
 }
 
 // Command returns a Grok Build process using this launch's path and env.
@@ -280,6 +303,29 @@ func modelOverlay(p provider.Provider, defaultModel string, runtimeModels ...str
 }
 
 var reservedEnv = map[string]struct{}{
+	// Prefixed runtime routing/auth variables owned by gbx.
+	"GBX_GROK_MODELS_BASE_URL":          {},
+	"GBX_GROK_MODELS_LIST_URL":          {},
+	"GBX_GROK_CLI_CHAT_PROXY_BASE_URL":  {},
+	"GBX_XAI_API_KEY":                   {},
+	"GBX_GROK_CODE_XAI_API_KEY":         {},
+	"GBX_GROK_AUTH":                     {},
+	"GBX_GROK_AUTH_PATH":                {},
+	"GBX_GROK_AUTH_PROVIDER_COMMAND":    {},
+	"GBX_GROK_CONFIG":                   {},
+	"GBX_GROK_CONFIG_PATH":              {},
+	"GBX_GROK_DEFAULT_MODEL":            {},
+	"GBX_GROK_WEB_SEARCH_MODEL":         {},
+	"GBX_GROK_IMAGE_DESCRIPTION_MODEL":  {},
+	"GBX_GROK_SESSION_SUMMARY_MODEL":    {},
+	"GBX_GROK_PROMPT_SUGGESTIONS_MODEL": {},
+	"GBX_GROK_XAI_API_BASE_URL":         {},
+	"GBX_CONTROL_BASE_URL":              {},
+	"GBX_RESUME_CMD":                    {},
+	"GBX_BUILTIN_MCP_URL":               {},
+	"GBX_BUILTIN_MCP_NAME":              {},
+	// Legacy unprefixed Grok/xAI variables scrubbed so an ambient official
+	// `grok` environment never leaks into gbx-runtime-gb.
 	"GROK_MODELS_BASE_URL":          {},
 	"GROK_MODELS_LIST_URL":          {},
 	"GROK_CLI_CHAT_PROXY_BASE_URL":  {},
@@ -295,17 +341,15 @@ var reservedEnv = map[string]struct{}{
 	"GROK_IMAGE_DESCRIPTION_MODEL":  {},
 	"GROK_SESSION_SUMMARY_MODEL":    {},
 	"GROK_PROMPT_SUGGESTIONS_MODEL": {},
-	// Grok probes {xai_api_base_url}/api-key with XAI_API_KEY at startup; the
-	// gbx session key must stay on loopback.
-	"GROK_XAI_API_BASE_URL": {},
+	"GROK_XAI_API_BASE_URL":         {},
 }
 
 // gbxSideCallDefaults turns off Grok Build helper requests that would bill
 // the user's provider on every turn: next-prompt suggestions and the
 // dashboard turn summary. The user's environment or provider env wins.
 var gbxSideCallDefaults = [][2]string{
-	{"GROK_PROMPT_SUGGESTIONS", "false"},
-	{"GROK_TURN_SUMMARY", "0"},
+	{"GBX_GROK_PROMPT_SUGGESTIONS", "false"},
+	{"GBX_GROK_TURN_SUMMARY", "0"},
 }
 
 // ReservedEnvKey reports whether Grok routing owns a variable.
@@ -315,6 +359,14 @@ func ReservedEnvKey(key string) bool {
 }
 
 func buildGrokProcessEnv(inherited []string, p provider.Provider, configJSON, authPath string) []string {
+	return buildGrokProcessEnvWithControl(inherited, p, configJSON, authPath, "", "gbx")
+}
+
+func buildGrokProcessEnvWithControl(inherited []string, p provider.Provider, configJSON, authPath, controlBaseURL, resumeCmd string) []string {
+	return buildGrokProcessEnvWithBuiltinMCP(inherited, p, configJSON, authPath, controlBaseURL, resumeCmd, "", "")
+}
+
+func buildGrokProcessEnvWithBuiltinMCP(inherited []string, p provider.Provider, configJSON, authPath, controlBaseURL, resumeCmd, builtinMCPURL, builtinMCPName string) []string {
 	suppressed := make(map[string]struct{}, len(reservedEnv)+len(p.Env))
 	for key := range reservedEnv {
 		suppressed[key] = struct{}{}
@@ -323,7 +375,7 @@ func buildGrokProcessEnv(inherited []string, p provider.Provider, configJSON, au
 		suppressed[key] = struct{}{}
 	}
 	present := make(map[string]struct{}, len(inherited)+len(p.Env))
-	env := make([]string, 0, len(inherited)+len(p.Env)+8)
+	env := make([]string, 0, len(inherited)+len(p.Env)+12)
 	for _, entry := range inherited {
 		key, _, ok := strings.Cut(entry, "=")
 		if !ok {
@@ -344,14 +396,14 @@ func buildGrokProcessEnv(inherited []string, p provider.Provider, configJSON, au
 		env = append(env, key+"="+value)
 	}
 	if configJSON != "" {
-		env = append(env, "GROK_CONFIG="+configJSON)
+		env = append(env, "GBX_GROK_CONFIG="+configJSON)
 	}
 	if authPath != "" {
-		env = append(env, "GROK_AUTH_PATH="+authPath)
+		env = append(env, "GBX_GROK_AUTH_PATH="+authPath)
 	}
 	if p.Endpoint != "" {
-		env = append(env, "GROK_MODELS_BASE_URL="+p.Endpoint)
-		env = append(env, "GROK_XAI_API_BASE_URL="+p.Endpoint)
+		env = append(env, "GBX_GROK_MODELS_BASE_URL="+p.Endpoint)
+		env = append(env, "GBX_GROK_XAI_API_BASE_URL="+p.Endpoint)
 		for _, kv := range gbxSideCallDefaults {
 			if _, set := suppressedProcessEnvKey(present, kv[0]); !set {
 				env = append(env, kv[0]+"="+kv[1])
@@ -359,9 +411,39 @@ func buildGrokProcessEnv(inherited []string, p provider.Provider, configJSON, au
 		}
 	}
 	if p.APIKey != "" {
-		env = append(env, "XAI_API_KEY="+p.APIKey)
+		env = append(env, "GBX_XAI_API_KEY="+p.APIKey)
+	}
+	if strings.TrimSpace(controlBaseURL) != "" {
+		env = append(env, "GBX_CONTROL_BASE_URL="+strings.TrimSpace(controlBaseURL))
+	}
+	if strings.TrimSpace(resumeCmd) != "" {
+		env = append(env, "GBX_RESUME_CMD="+strings.TrimSpace(resumeCmd))
+	}
+	if urlStr := strings.TrimSpace(builtinMCPURL); urlStr != "" && !envSliceKeyTruthy(env, "GBX_NO_COMPUTER_USE") {
+		name := strings.TrimSpace(builtinMCPName)
+		if name == "" {
+			name = defaultBuiltinMCPName
+		}
+		env = append(env, "GBX_BUILTIN_MCP_URL="+urlStr)
+		env = append(env, "GBX_BUILTIN_MCP_NAME="+name)
 	}
 	return env
+}
+
+func envSliceKeyTruthy(env []string, key string) bool {
+	val := ""
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && sameEnvKey(k, key) {
+			val = v
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // BinaryEnv overrides the Grok Build executable gbx launches.
@@ -404,17 +486,21 @@ func BundledPath() (string, bool) { return bundledPath() }
 // build gbx pins; the changelog view fetches from x.ai. gbx owns the Grok
 // version, so both stay off whatever the inherited environment says.
 var noUpdateEnv = [][2]string{
-	{"GROK_DISABLE_AUTOUPDATER", "1"},
-	{"GROK_CHANGELOG_OFFLINE", "1"},
+	{"GBX_GROK_DISABLE_AUTOUPDATER", "1"},
+	{"GBX_GROK_CHANGELOG_OFFLINE", "1"},
 }
 
 // WithNoUpdateEnv disables Grok Build's self-updater and online changelog
 // for any Grok binary gbx launches: the pinned bundle, GBX_GROK_BIN or a
-// system install.
+// system install. It also strips legacy unprefixed variants.
 func WithNoUpdateEnv(env []string) []string {
 	out := make([]string, 0, len(env)+len(noUpdateEnv))
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(key)
+		if upper == "GROK_DISABLE_AUTOUPDATER" || upper == "GROK_CHANGELOG_OFFLINE" {
+			continue
+		}
 		forced := false
 		for _, kv := range noUpdateEnv {
 			if strings.EqualFold(key, kv[0]) {
@@ -511,12 +597,27 @@ func NativeBrowserEnv(inherited []string, permissionMode string) []string {
 			continue
 		}
 		switch upper {
-		case "GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_SANDBOX":
+		case "GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_SANDBOX",
+			"GBX_GROK_CONFIG", "GBX_GROK_CONFIG_PATH", "GBX_GROK_SANDBOX",
+			"GBX_BUILTIN_MCP_URL", "GBX_BUILTIN_MCP_NAME":
 			continue
 		}
 		env = append(env, entry)
 	}
-	return WithNoUpdateEnv(append(env, "GROK_SANDBOX=workspace"))
+	return WithNoUpdateEnv(append(env, "GBX_GROK_SANDBOX=workspace"))
+}
+
+// PrepareOptions customizes how PrepareWithOptions prepares a Grok Build
+// launch (control gateway, optional mounted Streamable HTTP MCP handler,
+// profile, resume command, and sandboxed browser mode).
+type PrepareOptions struct {
+	SessionName    string
+	Profile        string
+	ResumeCmd      string
+	EnableControl  bool
+	MCPHandler     http.Handler
+	BuiltinMCPName string
+	Browser        bool
 }
 
 // Prepare resolves the provider runtime and creates an isolated Grok launch.
@@ -525,20 +626,36 @@ func Prepare(ctx context.Context, grokPath string, p provider.Provider) (*Launch
 }
 
 // PrepareWithProfile resolves the provider runtime and creates a Grok launch
-// pinned to profile as GROK_HOME when profile is non-empty.
+// pinned to profile as GBX_GROK_HOME when profile is non-empty.
 func PrepareWithProfile(ctx context.Context, grokPath string, p provider.Provider, profile string) (*Launch, error) {
-	sweepStaleSessionFiles()
+	return PrepareWithOptions(ctx, grokPath, p, PrepareOptions{
+		Profile:       profile,
+		ResumeCmd:     "gbx",
+		EnableControl: true,
+	})
+}
 
-	sessionName := newGrokSessionName()
-	if oauthproxy.LogConfigured() {
-		oauthproxy.PruneSessionLogs(oauthproxy.DefaultLogMaxAge, oauthproxy.DefaultLogMaxFiles)
-		if err := oauthproxy.SetLogLevel(oauthproxy.CurrentLogLevel(), oauthproxy.SessionLogPath(sessionName)); err != nil {
-			return nil, fmt.Errorf("open session log: %w", err)
-		}
-		oauthproxy.LogInfoEvent("session_start", "session", sessionName, "agent", "grokbuild", "provider", p.Name,
-			"oauth", p.OAuthProvider, "protocol", provider.ProtocolLabelForProvider(p))
+// PrepareWithOptions resolves the provider runtime and builds an isolated Grok
+// launch honoring opts (including optional ControlGateway and /gbx/mcp).
+func PrepareWithOptions(ctx context.Context, grokPath string, p provider.Provider, opts PrepareOptions) (*Launch, error) {
+	sessionName := strings.TrimSpace(opts.SessionName)
+	if sessionName == "" {
+		sessionName = newGrokSessionName()
 	}
-	return prepare(ctx, grokPath, p, sessionName, false, profile)
+	opts.SessionName = sessionName
+
+	if !opts.Browser {
+		sweepStaleSessionFiles()
+		if oauthproxy.LogConfigured() {
+			oauthproxy.PruneSessionLogs(oauthproxy.DefaultLogMaxAge, oauthproxy.DefaultLogMaxFiles)
+			if err := oauthproxy.SetLogLevel(oauthproxy.CurrentLogLevel(), oauthproxy.SessionLogPath(sessionName)); err != nil {
+				return nil, fmt.Errorf("open session log: %w", err)
+			}
+			oauthproxy.LogInfoEvent("session_start", "session", sessionName, "agent", "grokbuild", "provider", p.Name,
+				"oauth", p.OAuthProvider, "protocol", provider.ProtocolLabelForProvider(p))
+		}
+	}
+	return prepareWithOptions(ctx, grokPath, p, opts)
 }
 
 // PrepareBrowser gives the ACP worker its own Grok profile and keeps the
@@ -550,7 +667,12 @@ func PrepareBrowser(ctx context.Context, grokPath string, p provider.Provider, p
 // PrepareBrowserWithMode prepares an isolated Grok profile with an explicit permission mode.
 func PrepareBrowserWithMode(ctx context.Context, grokPath string, p provider.Provider, profile, permissionMode string) (*Launch, error) {
 	_ = permissionMode
-	return prepare(ctx, grokPath, p, newGrokSessionName(), true, profile)
+	return PrepareWithOptions(ctx, grokPath, p, PrepareOptions{
+		Profile:       profile,
+		ResumeCmd:     "gbx",
+		EnableControl: true,
+		Browser:       true,
+	})
 }
 
 // PrepareBrowserWithSession builds an isolated Grok launch against a caller-owned
@@ -561,10 +683,19 @@ func PrepareBrowserWithSession(grokPath string, session *providersession.Session
 	if session == nil {
 		return nil, fmt.Errorf("provider session is required")
 	}
-	return buildLaunchFromSession(grokPath, session, newGrokSessionName(), true, profile, true)
+	return buildLaunchFromSessionWithOptions(grokPath, session.Provider, session, PrepareOptions{
+		SessionName: newGrokSessionName(),
+		Profile:     profile,
+		Browser:     true,
+	}, true)
 }
 
-func prepare(ctx context.Context, grokPath string, p provider.Provider, sessionName string, browser bool, profile string) (*Launch, error) {
+func prepareWithOptions(ctx context.Context, grokPath string, p provider.Provider, opts PrepareOptions) (*Launch, error) {
+	sessionName := strings.TrimSpace(opts.SessionName)
+	if sessionName == "" {
+		sessionName = newGrokSessionName()
+		opts.SessionName = sessionName
+	}
 	session, err := providersession.Prepare(ctx, p)
 	if err != nil {
 		oauthproxy.LogErrorEvent("session_setup_failed", "session", sessionName, "agent", "grokbuild", "provider", p.Name,
@@ -575,10 +706,10 @@ func prepare(ctx context.Context, grokPath string, p provider.Provider, sessionN
 		"oauth", p.OAuthProvider, "protocol", provider.ProtocolLabelForProvider(p),
 		"data_plane", "gbx_proxy", "upstream_errors_visible", true,
 		"base", oauthproxy.SafeLogEndpoint(session.Provider.Endpoint))
-	return buildLaunchFromSession(grokPath, session, sessionName, browser, profile, false)
+	return buildLaunchFromSessionWithOptions(grokPath, p, session, opts, false)
 }
 
-func buildLaunchFromSession(grokPath string, session *providersession.Session, sessionName string, browser bool, profile string, borrowed bool) (*Launch, error) {
+func buildLaunchFromSessionWithOptions(grokPath string, configured provider.Provider, session *providersession.Session, opts PrepareOptions, borrowed bool) (*Launch, error) {
 	resolved := session.Provider.Clone()
 	var runtimeModels []string
 	var runtimeNames map[string]string
@@ -603,10 +734,10 @@ func buildLaunchFromSession(grokPath string, session *providersession.Session, s
 	}
 	overlay := modelOverlay(resolved, defaultModel, runtimeModels...)
 	env := os.Environ()
-	if browser {
-		env, resolved.Env = browserEnvironment(env, resolved.Env, profile)
-	} else if profile != "" {
-		env = WithGrokHome(env, profile)
+	if opts.Browser {
+		env, resolved.Env = browserEnvironment(env, resolved.Env, opts.Profile)
+	} else if opts.Profile != "" {
+		env = WithGrokHome(env, opts.Profile)
 	}
 	var configJSON string
 	if len(overlay) > 0 {
@@ -617,7 +748,7 @@ func buildLaunchFromSession(grokPath string, session *providersession.Session, s
 	// Without this, Grok prefers its cached grok.com JWT over XAI_API_KEY on
 	// inference requests, causing the GBX loopback runtime to reject the JWT
 	// with 401 invalid_local_api_key.
-	authPath, err := writeSettingsBytes([]byte("{}\n"), sessionName)
+	authPath, err := writeSettingsBytes([]byte("{}\n"), opts.SessionName)
 	if err != nil {
 		if !borrowed {
 			session.Close()
@@ -625,22 +756,45 @@ func buildLaunchFromSession(grokPath string, session *providersession.Session, s
 		return nil, fmt.Errorf("create grok auth file: %w", err)
 	}
 
+	var control *ControlGateway
+	var controlBaseURL string
+	var builtinMCPURL string
+	var builtinMCPName string
+	if !borrowed && session.Runtime != nil && (opts.EnableControl || opts.MCPHandler != nil) {
+		gw, gwErr := StartControlGateway(configured, session, defaultModel, ControlOptions{
+			MCPHandler:     opts.MCPHandler,
+			BuiltinMCPName: opts.BuiltinMCPName,
+		})
+		if gwErr != nil {
+			_ = os.Remove(authPath)
+			session.Close()
+			return nil, fmt.Errorf("start gbx control gateway: %w", gwErr)
+		}
+		control = gw
+		controlBaseURL = gw.ControlBaseURL()
+		builtinMCPURL = gw.BuiltinMCPURL()
+		builtinMCPName = gw.BuiltinMCPName()
+		resolved.Endpoint = gw.Endpoint()
+		resolved.APIKey = gw.APIKey()
+	}
+
 	return &Launch{
 		Path:            grokPath,
 		AuthPath:        authPath,
 		DefaultModel:    defaultModel,
-		Env:             WithNoUpdateEnv(buildGrokProcessEnv(env, resolved, configJSON, authPath)),
+		Env:             WithNoUpdateEnv(buildGrokProcessEnvWithBuiltinMCP(env, resolved, configJSON, authPath, controlBaseURL, opts.ResumeCmd, builtinMCPURL, builtinMCPName)),
 		Session:         session,
+		Control:         control,
 		borrowedSession: borrowed,
 	}, nil
 }
 
 var allowedBrowserGrokEnv = map[string]struct{}{
-	"GROK_CLAUDE_SKILLS_ENABLED": {},
-	"GROK_CURSOR_SKILLS_ENABLED": {},
-	"GROK_SUBAGENTS":             {},
-	"GROK_SUBAGENTS_MAX_DEPTH":   {},
-	"GROK_MEMORY":                {},
+	"GBX_GROK_CLAUDE_SKILLS_ENABLED": {},
+	"GBX_GROK_CURSOR_SKILLS_ENABLED": {},
+	"GBX_GROK_SUBAGENTS":             {},
+	"GBX_GROK_SUBAGENTS_MAX_DEPTH":   {},
+	"GBX_GROK_MEMORY":                {},
 }
 
 func browserEnvironment(inherited []string, overrides map[string]string, profile string) ([]string, map[string]string) {
@@ -649,10 +803,14 @@ func browserEnvironment(inherited []string, overrides map[string]string, profile
 		if strings.HasPrefix(upper, "GBX_SERVE_") {
 			return false
 		}
-		if !strings.HasPrefix(upper, "GROK_") {
+		// Never forward ambient unprefixed GROK_* vars into sandboxed workers.
+		if strings.HasPrefix(upper, "GROK_") {
+			return false
+		}
+		if !strings.HasPrefix(upper, "GBX_GROK_") {
 			return true
 		}
-		if profile == "" && upper == "GROK_HOME" {
+		if profile == "" && upper == "GBX_GROK_HOME" {
 			return true
 		}
 		_, ok := allowedBrowserGrokEnv[upper]
@@ -672,9 +830,9 @@ func browserEnvironment(inherited []string, overrides map[string]string, profile
 		}
 	}
 	if profile != "" {
-		env = append(env, "GROK_HOME="+profile)
+		env = append(env, "GBX_GROK_HOME="+profile)
 	}
-	return WithNoUpdateEnv(append(env, "GROK_SANDBOX=workspace")), filtered
+	return WithNoUpdateEnv(append(env, "GBX_GROK_SANDBOX=workspace")), filtered
 }
 
 func shouldSilenceBanner(args []string) bool {
@@ -699,24 +857,50 @@ func Run(grokPath string, p provider.Provider, args []string) error {
 }
 
 // RunWithProfile launches the Grok Build CLI with settings derived from p and
-// GROK_HOME pinned to profile when profile is non-empty.
+// GBX_GROK_HOME pinned to profile when profile is non-empty.
 func RunWithProfile(grokPath string, p provider.Provider, profile string, args []string) error {
-	launch, err := PrepareWithProfile(context.Background(), grokPath, p, profile)
+	return RunWithProfileAndResume(grokPath, p, profile, "gbx", args)
+}
+
+// RunWithProfileAndResume launches the Grok Build CLI with an explicit exit
+// resume command prefix (e.g. "gbx" or "gbx --provider foo").
+func RunWithProfileAndResume(grokPath string, p provider.Provider, profile, resumeCmd string, args []string) error {
+	return RunWithOptions(grokPath, p, PrepareOptions{
+		Profile:       profile,
+		ResumeCmd:     resumeCmd,
+		EnableControl: true,
+	}, args)
+}
+
+// RunWithOptions launches the Grok Build CLI using PrepareOptions (e.g. with an
+// in-process MCPHandler mounted on ControlGateway at /gbx/mcp).
+func RunWithOptions(grokPath string, p provider.Provider, opts PrepareOptions, args []string) error {
+	sessionName := strings.TrimSpace(opts.SessionName)
+	if sessionName == "" {
+		sessionName = newGrokSessionName()
+		opts.SessionName = sessionName
+	}
+	opts.EnableControl = true
+	if strings.TrimSpace(opts.ResumeCmd) == "" {
+		opts.ResumeCmd = "gbx"
+	}
+	resumeCmd := opts.ResumeCmd
+
+	launch, err := PrepareWithOptions(context.Background(), grokPath, p, opts)
 	if err != nil {
 		return err
 	}
 	defer launch.Close()
 
 	quiet := shouldSilenceBanner(args)
-	if !quiet {
-		if launch.DefaultModel != "" {
-			fmt.Fprintf(os.Stderr, "Using provider %s with Grok Build (default model: %s)\n", p.Name, launch.DefaultModel)
-		} else {
-			fmt.Fprintf(os.Stderr, "Using provider %s with Grok Build\n", p.Name)
-		}
-	}
 
 	cmd := launch.Command(args...)
+	var exitMetaPath string
+	if path, merr := CreateExitMetaFile(sessionName); merr == nil {
+		exitMetaPath = path
+		defer os.Remove(exitMetaPath)
+		cmd.Env = WithExitMetaFile(cmd.Env, exitMetaPath)
+	}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -724,9 +908,43 @@ func RunWithProfile(grokPath string, p provider.Provider, profile string, args [
 	start := time.Now()
 	runErr := RunCommand(cmd)
 
+	finalProvider := p.Name
+	finalModel := launch.DefaultModel
+	finalResumeCmd := resumeCmd
+	if launch.Control != nil {
+		if activeProv, activeModel, unpersisted := launch.Control.ActiveState(); activeProv != "" {
+			finalProvider = activeProv
+			if activeModel != "" {
+				finalModel = activeModel
+			}
+			if unpersisted {
+				finalResumeCmd = "gbx --provider " + activeProv
+			} else if strings.HasPrefix(strings.TrimSpace(resumeCmd), "gbx --provider ") {
+				finalResumeCmd = "gbx --provider " + activeProv
+			}
+		}
+	}
+
 	if !quiet {
-		if summary := oauthproxy.FormatUsageSummary(usageSnapshot(launch.Session.Runtime)); summary != "" {
-			fmt.Fprintln(os.Stderr, "\n"+summary)
+		exitMeta := ReadExitMetaFile(exitMetaPath)
+		resolveModel := func(rawID string) string {
+			if launch.Control != nil {
+				return launch.Control.DisplayModelName(rawID)
+			}
+			return resolveLaunchDisplayModelName(p, launch.Session, rawID)
+		}
+		displayModel := resolveExitDisplayModel(exitMeta, finalModel, resolveModel)
+		usageTotals := resolveUsageModelDisplayNames(launch.UsageSnapshot(), resolveModel)
+		if summary := FormatExitSummary(ExitSummaryInput{
+			Meta:         exitMeta,
+			ProviderName: finalProvider,
+			DefaultModel: displayModel,
+			ResumeCmd:    finalResumeCmd,
+			Usage:        usageTotals,
+			LogPath:      oauthproxy.LogFilePath(),
+			Duration:     time.Since(start),
+		}); summary != "" {
+			fmt.Fprint(os.Stderr, summary)
 		}
 	}
 
