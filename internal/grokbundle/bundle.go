@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/acpldev/gbx/internal/fsutil"
+	"github.com/acpldev/gbx/internal/termutil"
 )
 
 // Set with -ldflags -X by scripts/build-release.sh.
@@ -54,11 +56,19 @@ const maxArchiveTrailingBytes int64 = 4 << 20
 
 // Replaceable in tests.
 var (
-	homeDir              = os.UserHomeDir
-	httpClient           = &http.Client{Timeout: 15 * time.Minute}
-	progressTo io.Writer = os.Stderr
-	goos                 = runtime.GOOS
-	goarch               = runtime.GOARCH
+	homeDir                 = os.UserHomeDir
+	httpClient              = &http.Client{Timeout: 15 * time.Minute}
+	progressTo    io.Writer = os.Stderr
+	progressIsTTY           = isTerminalWriter
+	nowFn                   = time.Now
+	goos                    = runtime.GOOS
+	goarch                  = runtime.GOARCH
+)
+
+const (
+	progressDrawInterval     = 100 * time.Millisecond
+	progressBarWidth         = 20
+	progressUnknownChunkStep = 16 << 20
 )
 
 var resolved struct {
@@ -212,13 +222,50 @@ func Path(ctx context.Context) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	fmt.Fprintf(progressTo, "gbx: downloading open-source runtime %s (haiboyuwen/gbx-runtime-gb@%s), once per runtime release...\n", Version, ShortRevision())
-	if err := download(ctx, DownloadURL(), path); err != nil {
-		return "", fmt.Errorf("download Grok Build %s: %w", ReleaseTag(), err)
+	url := DownloadURL()
+	out := progressWriter()
+	fmt.Fprintf(out, "gbx: downloading open-source runtime %s (haiboyuwen/gbx-runtime-gb@%s) — once per runtime release\n", runtimeVersionLabel(), ShortRevision())
+	fmt.Fprintf(out, "  from: %s\n", url)
+	if err := download(ctx, url, path); err != nil {
+		return "", formatDownloadError(ReleaseTag(), url, err)
 	}
 	pruneOld(root, filepath.Base(dir))
 	resolved.path = path
 	return path, nil
+}
+
+func runtimeVersionLabel() string {
+	if v := strings.TrimSpace(Version); v != "" {
+		return v
+	}
+	if v := strings.TrimPrefix(ReleaseTag(), "v"); v != "" {
+		return v
+	}
+	return "unknown"
+}
+
+func progressWriter() io.Writer {
+	if progressTo == nil {
+		return io.Discard
+	}
+	return progressTo
+}
+
+func isTerminalWriter(w io.Writer) bool {
+	if w == nil {
+		return false
+	}
+	if f, ok := w.(*os.File); ok {
+		return termutil.IsTerminal(f.Fd())
+	}
+	return false
+}
+
+func formatDownloadError(tag, url string, err error) error {
+	return fmt.Errorf(
+		"download Grok Build %s: %w\n  url: %s\n  hint: you can download the runtime manually from GitHub Releases (%s/releases/tag/%s) and set GBX_GROK_BIN=/path/to/grok, or set a mirror via %s",
+		tag, err, url, SourceRepository, tag, DownloadEnv,
+	)
 }
 
 func download(ctx context.Context, url, dest string) error {
@@ -242,8 +289,12 @@ func download(ctx context.Context, url, dest string) error {
 	defer os.Remove(tmp)
 	defer staging.Close()
 
+	out := progressWriter()
+	progress := newDownloadProgress(resp.Body, resp.ContentLength, out, progressIsTTY(out), nowFn)
+	defer progress.Abort()
+
 	digest := sha256.New()
-	archive, err := gzip.NewReader(io.TeeReader(resp.Body, digest))
+	archive, err := gzip.NewReader(io.TeeReader(progress, digest))
 	if err != nil {
 		return fmt.Errorf("not a gzip archive: %w", err)
 	}
@@ -259,13 +310,14 @@ func download(ctx context.Context, url, dest string) error {
 	}
 	// Hash any bounded trailing bytes after the gzip stream so the digest covers
 	// the complete archive without allowing an unbounded slowloris drain.
-	trailing, err := io.Copy(io.Discard, io.LimitReader(io.TeeReader(resp.Body, digest), maxArchiveTrailingBytes+1))
+	trailing, err := io.Copy(io.Discard, io.LimitReader(io.TeeReader(progress, digest), maxArchiveTrailingBytes+1))
 	if err != nil {
 		return err
 	}
 	if trailing > maxArchiveTrailingBytes {
 		return fmt.Errorf("archive contains unexpected trailing data beyond %d bytes", maxArchiveTrailingBytes)
 	}
+	progress.Finish()
 	if got := hex.EncodeToString(digest.Sum(nil)); !strings.EqualFold(got, SHA256) {
 		return fmt.Errorf("checksum mismatch: got %s, want %s", got, SHA256)
 	}
@@ -278,7 +330,300 @@ func download(ctx context.Context, url, dest string) error {
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dest)
+	if err := os.Rename(tmp, dest); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "  verified SHA-256 -> %s\n", dest)
+	return nil
+}
+
+type downloadProgress struct {
+	reader        io.Reader
+	total         int64
+	done          int64
+	w             io.Writer
+	isTTY         bool
+	now           func() time.Time
+	startedAt     time.Time
+	lastDraw      time.Time
+	lastLineLen   int
+	drewTTYLine   bool
+	finished      bool
+	nextMilestone int // index into nonTTYMilestones (25, 50, 75)
+	nextUnknownAt int64
+}
+
+var nonTTYMilestones = [...]int{25, 50, 75}
+
+func newDownloadProgress(r io.Reader, total int64, w io.Writer, isTTY bool, clock func() time.Time) *downloadProgress {
+	if clock == nil {
+		clock = time.Now
+	}
+	if w == nil {
+		w = io.Discard
+	}
+	return &downloadProgress{
+		reader:        r,
+		total:         total,
+		w:             w,
+		isTTY:         isTTY,
+		now:           clock,
+		startedAt:     clock(),
+		nextUnknownAt: progressUnknownChunkStep,
+	}
+}
+
+func (p *downloadProgress) Read(buf []byte) (int, error) {
+	n, err := p.reader.Read(buf)
+	if n > 0 {
+		p.done += int64(n)
+		p.onProgress()
+	}
+	return n, err
+}
+
+func (p *downloadProgress) onProgress() {
+	if p.w == nil || p.w == io.Discard {
+		return
+	}
+	now := p.now()
+	if p.isTTY {
+		if !p.lastDraw.IsZero() && now.Sub(p.lastDraw) < progressDrawInterval {
+			return
+		}
+		p.drawTTYLine(now, false)
+		p.lastDraw = now
+		return
+	}
+	if p.total > 0 {
+		pct := int((p.done * 100) / p.total)
+		if pct >= 100 {
+			// Skip intermediate milestones when a single read completes the archive;
+			// Finish() prints the final 100% summary line.
+			p.nextMilestone = len(nonTTYMilestones)
+			return
+		}
+		crossed := -1
+		for p.nextMilestone < len(nonTTYMilestones) && pct >= nonTTYMilestones[p.nextMilestone] {
+			crossed = nonTTYMilestones[p.nextMilestone]
+			p.nextMilestone++
+		}
+		if crossed > 0 {
+			p.writeNonTTYMilestone(crossed, now, false)
+		}
+		return
+	}
+	if p.done >= p.nextUnknownAt {
+		p.writeNonTTYUnknown(now, false)
+		for p.nextUnknownAt <= p.done {
+			p.nextUnknownAt += progressUnknownChunkStep
+		}
+	}
+}
+
+func (p *downloadProgress) Finish() {
+	if p.finished {
+		return
+	}
+	p.finished = true
+	if p.w == nil || p.w == io.Discard {
+		return
+	}
+	now := p.now()
+	if p.isTTY {
+		p.drawTTYLine(now, true)
+		fmt.Fprint(p.w, "\n")
+		p.drewTTYLine = false
+		return
+	}
+	if p.total > 0 {
+		p.writeNonTTYMilestone(100, now, true)
+	} else {
+		p.writeNonTTYUnknown(now, true)
+	}
+}
+
+func (p *downloadProgress) Abort() {
+	if p.finished || !p.drewTTYLine || p.w == nil || p.w == io.Discard {
+		return
+	}
+	p.finished = true
+	p.drewTTYLine = false
+	fmt.Fprint(p.w, "\n")
+}
+
+func (p *downloadProgress) drawTTYLine(now time.Time, final bool) {
+	elapsed := now.Sub(p.startedAt)
+	speed := computeBytesPerSec(p.done, elapsed)
+
+	var line string
+	if p.total > 0 {
+		done := p.done
+		if final && done < p.total {
+			done = p.total
+		}
+		frac := float64(done) / float64(p.total)
+		if frac < 0 {
+			frac = 0
+		}
+		if frac > 1 {
+			frac = 1
+		}
+		pct := int(math.Round(frac * 100))
+		if final {
+			pct = 100
+			frac = 1
+		}
+		filled := int(math.Round(frac * progressBarWidth))
+		if filled < 0 {
+			filled = 0
+		}
+		if filled > progressBarWidth {
+			filled = progressBarWidth
+		}
+		bar := strings.Repeat("█", filled) + strings.Repeat("░", progressBarWidth-filled)
+		sizePair := formatBytePair(done, p.total)
+		var b strings.Builder
+		fmt.Fprintf(&b, "  [%s] %3d%%  %s", bar, pct, sizePair)
+		if speed > 0 {
+			fmt.Fprintf(&b, "  %s/s", formatByteRate(speed))
+		}
+		if !final && speed > 0 && done < p.total {
+			etaSec := float64(p.total-done) / speed
+			if etaSec > 0 && etaSec < float64(24*365*time.Hour/time.Second) {
+				eta := time.Duration(etaSec * float64(time.Second))
+				fmt.Fprintf(&b, "  ETA %s", formatETA(eta))
+			}
+		}
+		line = b.String()
+	} else {
+		label := "downloading..."
+		if final {
+			label = "downloaded"
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "  %s  %s", label, formatByteSize(p.done))
+		if speed > 0 {
+			fmt.Fprintf(&b, "  %s/s", formatByteRate(speed))
+		}
+		line = b.String()
+	}
+
+	visLen := len([]rune(line))
+	pad := ""
+	if p.lastLineLen > visLen {
+		pad = strings.Repeat(" ", p.lastLineLen-visLen)
+	}
+	p.lastLineLen = visLen
+	p.drewTTYLine = true
+	fmt.Fprintf(p.w, "\r%s%s", line, pad)
+}
+
+func (p *downloadProgress) writeNonTTYMilestone(pct int, now time.Time, final bool) {
+	label := "downloading"
+	if final {
+		label = "downloaded"
+	}
+	elapsed := now.Sub(p.startedAt)
+	speed := computeBytesPerSec(p.done, elapsed)
+	sizePair := formatBytePair(p.done, p.total)
+	if speed > 0 {
+		fmt.Fprintf(p.w, "  %s: %d%% (%s, %s/s)\n", label, pct, sizePair, formatByteRate(speed))
+	} else {
+		fmt.Fprintf(p.w, "  %s: %d%% (%s)\n", label, pct, sizePair)
+	}
+}
+
+func (p *downloadProgress) writeNonTTYUnknown(now time.Time, final bool) {
+	label := "downloading"
+	if final {
+		label = "downloaded"
+	}
+	elapsed := now.Sub(p.startedAt)
+	speed := computeBytesPerSec(p.done, elapsed)
+	if speed > 0 {
+		fmt.Fprintf(p.w, "  %s: %s (%s/s)\n", label, formatByteSize(p.done), formatByteRate(speed))
+	} else {
+		fmt.Fprintf(p.w, "  %s: %s\n", label, formatByteSize(p.done))
+	}
+}
+
+func computeBytesPerSec(done int64, elapsed time.Duration) float64 {
+	if done <= 0 || elapsed <= 0 {
+		return 0
+	}
+	sec := elapsed.Seconds()
+	if sec <= 0 {
+		return 0
+	}
+	rate := float64(done) / sec
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
+		return 0
+	}
+	return rate
+}
+
+func formatBytePair(done, total int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * 1024
+	)
+	switch {
+	case total >= mib:
+		return fmt.Sprintf("%.1f / %.1f MiB", float64(done)/mib, float64(total)/mib)
+	case total >= kib:
+		return fmt.Sprintf("%.1f / %.1f KiB", float64(done)/kib, float64(total)/kib)
+	default:
+		return fmt.Sprintf("%d / %d B", done, total)
+	}
+}
+
+func formatByteSize(n int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * 1024
+	)
+	switch {
+	case n >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(n)/mib)
+	case n >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(n)/kib)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func formatByteRate(bytesPerSec float64) string {
+	const (
+		kib = 1024.0
+		mib = 1024.0 * 1024.0
+	)
+	switch {
+	case bytesPerSec >= mib:
+		return fmt.Sprintf("%.1f MiB", bytesPerSec/mib)
+	case bytesPerSec >= kib:
+		return fmt.Sprintf("%.1f KiB", bytesPerSec/kib)
+	default:
+		return fmt.Sprintf("%.0f B", bytesPerSec)
+	}
+}
+
+func formatETA(d time.Duration) string {
+	if d < time.Second {
+		return "<1s"
+	}
+	totalSec := int(math.Ceil(d.Seconds()))
+	if totalSec < 60 {
+		return fmt.Sprintf("%ds", totalSec)
+	}
+	mins := totalSec / 60
+	secs := totalSec % 60
+	if mins < 60 {
+		return fmt.Sprintf("%dm%02ds", mins, secs)
+	}
+	hours := mins / 60
+	mins = mins % 60
+	return fmt.Sprintf("%dh%02dm", hours, mins)
 }
 
 // pruneOld removes binaries for runtime releases or legacy rev-* commits this
