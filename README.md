@@ -28,16 +28,16 @@
 
 gbx 的做法：
 
-- **从源码编译**：每个固定版本均在 [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) 的公开 GitHub Actions 中从源码编译（macOS / Linux）并发布为独立 Release（附带 `manifest.json`、`SHA256SUMS`、`LICENSE` 与 `THIRD-PARTY-NOTICES`），任何人都可以复现。
-- **钉死并校验**：每个 gbx 版本都写死了它使用的运行时 Release 标签、提交与压缩包 SHA-256。首次启动时下载到 `~/.gbx/grok/<标签>-<提交>/`，校验不通过就拒绝使用。
+- **从源码编译**：每个固定版本均在 [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) 的公开 GitHub Actions 中从源码编译（macOS / Linux）并发布为独立 Release（如 `v1.0.45`，附带 `manifest.json`、`SHA256SUMS`、`LICENSE` 与 `THIRD-PARTY-NOTICES`），任何人都可以复现。
+- **钉死并校验**：[`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) 钉死目标运行时 Release 标签；`gbx` 发布构建会拉取该 Release 的 `manifest.json`、校验提交 SHA 与四平台归档 SHA-256 并写入二进制。首次启动时下载到 `~/.gbx/grok/<标签>-<提交>/`，校验不通过就拒绝使用。
 - **没变就不更新**：升级 gbx 时，只要固定的运行时版本没变，就不会重新下载或替换；只有版本变化时才下载新版本。
 - **不会被悄悄替换**：gbx 启动它固定的 Grok Build 时关闭其自动更新，闭源的上游版本不会覆盖它。
 - **可以随时核对**：`gbx version` 显示 gbx 版本以及固定的 Grok Build 版本与源码提交；`gbx doctor` 显示当前实际运行的是哪个 Grok Build，以及是否已下载。
 
 ```text
 $ gbx version
-gbx version vX.Y.Z
-Grok Build 1.0.45 (haiboyuwen/gbx-runtime-gb@665f1da765cd)
+gbx version v1.0.0-27
+Grok Build 1.0.45 (haiboyuwen/gbx-runtime-gb@7e2688a4ae55)
 ```
 
 ### 安装
@@ -95,7 +95,8 @@ gbx --provider deepseek -p "你好"   # 仅本次使用 deepseek，不改变默�
 | `gbx provider cp\|mv\|rm\|models\|preview` | provider 管理与模型池探测 |
 | `gbx codex run` / `start` / `status` / `stop` | Codex 接入：启动代理并打开 ChatGPT / Codex（关客户端自动停） |
 | `gbx serve run` / `start` / `status` / `stop` | 在本地浏览器中使用 Grok Build（默认关浏览器自动退出，或 `start` 后台常驻） |
-| `gbx mcp-server [-w <dir>]` | 通过 MCP `stdio` 向外部 AI（如 Gemini App）暴露本地编码工具（无需配置模型） |
+| `gbx acp [--id <name>]` / `ls` / `reload` / `restart` / `logs` | 以 ACP stdio 代理接入 GoLand/IDEA、Zed 等 IDE（支持热刷新、原地重启与轮转日志） |
+| `gbx mcp-server [-w <dir>]` | 通过 MCP `stdio` 向外部 AI（如 Gemini App）暴露本地编码、桌面/移动自动化与零依赖原生 CDP 浏览器控制工具（`browser_cdp` / `browser_tab`） |
 | `gbx cloud login\|push\|pull\|status\|remote\|tag\|logout` | 加密云同步（iCloud / Google Drive） |
 | `gbx oauth <name> [alias]` / `gbx oauth prune` | OpenAI 官方 Sign in with ChatGPT（`gpt`）与试验性第三方订阅登录 / 清理未使用凭据 |
 | `gbx bypass [on\|off]` | 启动时附加 `--always-approve`，仅在可信环境使用 |
@@ -117,6 +118,20 @@ gbx serve status / gbx serve stop
 在浏览器里新建会话、流式查看回复、停止回合，并允许或拒绝 Grok 发出的工具审批。页面还提供项目文件与 Git 面板、网页终端，以及 Provider、试验性订阅登录和云同步设置。默认模式（`gbx serve` / `gbx serve run`）启动后会立即打开浏览器，并在关闭所有已打开页面后自动退出（带短暂刷新宽限）；`gbx serve start` 在后台常驻运行（加 `-o` 可同时打开浏览器），关闭浏览器不会停止服务，直到执行 `gbx serve stop`。`-p` 指定新会话默认 Provider，`-w`/`--workspace` 可重复指定项目目录（默认当前目录），`--workspace-root` 将其直接子目录都作为项目，`-m`/`--model` 与 `--effort` 设置默认模型与推理强度。服务仅监听本机 `127.0.0.1`，访问需使用终端打印的会话链接。`--no-open` 只打印链接，`--port` 指定端口，`--socket` 改用本机 Unix socket，`--no-shell` 关闭网页终端。
 
 会话历史保存在 `~/.gbx/serve/sessions/`，重启后仍在。需要安装支持 ACP v1 会话加载的 Grok Build。
+
+### IDE 接入（`gbx acp`）与零依赖原生 CDP（`gbx mcp-server`）
+
+```bash
+gbx acp --id goland                    # 以命名实例启动 ACP stdio 代理（写入轮转诊断日志）
+gbx acp --id goland --mode yolo        # 指定初始 Session Mode（default | auto | plan | yolo）
+gbx acp ls                             # 列出所有运行中的 ACP 实例（--json 输出 JSON）
+gbx acp reload goland [-p <provider>]  # 不断开 IDE 连接，热刷新配置/Provider/MCP/skills 并恢复活跃会话
+gbx acp restart goland [--exit]        # 重建底层 grok worker（加 --exit 让 IDE 拉起升级后的新版 gbx）
+gbx acp logs goland -f                 # 查看或持续追踪 ~/.gbx/logs/acp/<id>.log（满 5 MiB 自动轮转）
+```
+
+- **ACP 实例控制**：传入 `--id <name>`（或设置 `GBX_ACP_ID`）后，实例在 `127.0.0.1` 随机端口暴露受 Bearer Token 保护的控制端点（元数据写入 `~/.gbx/run/acp/<id>.json`），默认启用 `--no-leader` 并将 gbx 会话收纳至 `~/.gbx/sessions`（传 `--shared-sessions` 可与 `~/.grok` 共享）。
+- **零依赖原生 CDP 浏览器自动化**：`gbx mcp-server` 内置纯 Go WebSocket CDP 客户端（无需安装 Node.js / Playwright / Puppeteer，仅允许本机回环端点），新增 `browser_cdp`（支持 `launch`/`connect`/`targets`/`attach`/`console`/`network`/`eval`/`read_page`/`screenshot`/`click`/`fill`/`type`/`press_key`/`wait_for`/`set_files`/`emulate`/`send`，默认持久化目录 `~/.gbx/cdp-profile`）与 `browser_tab`（`open`/`activate`/`navigate`/`reload`/`back`/`forward`/`close`，带防误关护栏），在 Windows/Linux 或指定 `backend='cdp'` 时自动路由到原生 CDP，macOS 下继续兼容无调试端口 AppleScript 读写。
 
 ### Codex 模型接入
 
@@ -200,16 +215,16 @@ Why it matters: the open-source Grok Build repository has stayed at **1.0.45** s
 
 What gbx does about it:
 
-- **Built from source.** Each pinned version is compiled from source in public GitHub Actions on [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) (macOS / Linux) and published with `manifest.json`, `SHA256SUMS`, `LICENSE`, and `THIRD-PARTY-NOTICES`, reproducible by anyone.
-- **Pinned and verified.** Every gbx release records the runtime release tag, commit, and archive SHA-256 it uses. On first launch gbx downloads it to `~/.gbx/grok/<tag>-<commit>/` and refuses it if the checksum does not match.
+- **Built from source.** Each pinned version is compiled from source in public GitHub Actions on [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) (macOS / Linux) and published as an independent release (e.g. `v1.0.45`) with `manifest.json`, `SHA256SUMS`, `LICENSE`, and `THIRD-PARTY-NOTICES`, reproducible by anyone.
+- **Pinned and verified.** [`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) pins the target runtime release tag; gbx release builds fetch its `manifest.json`, verify the commit SHA and per-platform archive SHA-256 checksums, and stamp them into the binary. On first launch gbx downloads the archive to `~/.gbx/grok/<tag>-<commit>/` and refuses it if the checksum does not match.
 - **No update when nothing changed.** Upgrading gbx downloads and replaces nothing as long as the pinned runtime release is the same; only a new runtime release triggers a download.
 - **Never swapped silently.** gbx turns off Grok Build's self-updater when it launches the pinned copy, so a closed-source upstream build cannot replace it.
 - **Checkable at any time.** `gbx version` prints the gbx version and the pinned Grok Build version and source commit; `gbx doctor` shows which Grok Build is actually in use and whether it is downloaded yet.
 
 ```text
 $ gbx version
-gbx version vX.Y.Z
-Grok Build 1.0.45 (haiboyuwen/gbx-runtime-gb@665f1da765cd)
+gbx version v1.0.0-27
+Grok Build 1.0.45 (haiboyuwen/gbx-runtime-gb@7e2688a4ae55)
 ```
 
 ### Install
@@ -267,7 +282,8 @@ Extra arguments reach Grok Build and can start a billed session. Put `--provider
 | `gbx provider cp\|mv\|rm\|models\|preview` | Provider management and model pool probing |
 | `gbx codex run` / `start` / `status` / `stop` | Connect provider models and open ChatGPT / Codex (auto-stop on quit) |
 | `gbx serve run` / `start` / `status` / `stop` | Use Grok Build in a local browser (auto-exit on close, or `start` in background) |
-| `gbx mcp-server [-w <dir>]` | Expose local coding tools over MCP `stdio` to external AI hosts (no model config required) |
+| `gbx acp [--id <name>]` / `ls` / `reload` / `restart` / `logs` | ACP stdio proxy for IDEs (GoLand/IDEA, Zed) with live reload, restart, and rotating logs |
+| `gbx mcp-server [-w <dir>]` | Expose local coding, desktop/mobile automation, and zero-install native CDP browser tools (`browser_cdp` / `browser_tab`) over MCP `stdio` |
 | `gbx cloud login\|push\|pull\|status\|remote\|tag\|logout` | Encrypted sync (iCloud / Google Drive) |
 | `gbx oauth <name> [alias]` / `gbx oauth prune` | Official OpenAI Sign in with ChatGPT (`gpt`) & experimental subscription logins / remove unused credentials |
 | `gbx bypass [on\|off]` | Add `--always-approve` on launch; trusted environments only |
@@ -289,6 +305,20 @@ gbx serve status / gbx serve stop
 Start a session, stream replies, stop a turn, and allow or deny the tool approvals that Grok requests. The page also includes a project file and Git panel, a web terminal, and settings for providers, subscription login, and cloud sync. Default mode (`gbx serve` / `gbx serve run`) opens your browser and automatically exits after all open tabs close (with a short reload grace window); `gbx serve start` runs detached in the background (pass `-o` to also open a browser) and stays alive until `gbx serve stop`. `-p` selects the provider for new sessions; omit it to use the active one. Repeat `-w`/`--workspace` to add project directories (default: the current directory). `--workspace-root` treats each direct subdirectory as a project. `-m`/`--model` and `--effort` set the default model and reasoning effort for new sessions. The server listens on `127.0.0.1` and requires the session link printed in the terminal. Use `--no-open` to print the link without opening it, `--port` to select a port, `--socket` to listen on a local Unix socket instead, or `--no-shell` to disable the web terminal.
 
 Session history is stored in `~/.gbx/serve/sessions/` and survives restarts. Grok Build must support ACP v1 session loading.
+
+### IDE integration (`gbx acp`) & zero-install native CDP (`gbx mcp-server`)
+
+```bash
+gbx acp --id goland                    # Start a named ACP stdio proxy with rotating diagnostic logs
+gbx acp --id goland --mode yolo        # Set initial Session Mode (default | auto | plan | yolo)
+gbx acp ls                             # List running ACP instances (--json for JSON output)
+gbx acp reload goland [-p <provider>]  # Hot-reload config/provider/MCP/skills & restore active sessions without dropping IDE stdio
+gbx acp restart goland [--exit]        # Rebuild the underlying grok worker (--exit lets the IDE respawn an upgraded gbx)
+gbx acp logs goland -f                 # View or follow ~/.gbx/logs/acp/<id>.log (auto-rotates at 5 MiB)
+```
+
+- **ACP instance control**: Passing `--id <name>` (or `GBX_ACP_ID`) binds a Bearer-authenticated loopback control endpoint on `127.0.0.1` (metadata in `~/.gbx/run/acp/<id>.json`), enables `--no-leader` by default, and stores gbx sessions in `~/.gbx/sessions` (pass `--shared-sessions` to share `~/.grok`).
+- **Zero-install native CDP browser automation**: `gbx mcp-server` ships a pure-Go WebSocket CDP client (no Node.js / Playwright / Puppeteer required; loopback endpoints only), adding `browser_cdp` (`launch`, `connect`, `targets`, `attach`, `console`, `network`, `eval`, `read_page`, `screenshot`, `click`, `fill`, `type`, `press_key`, `wait_for`, `set_files`, `emulate`, `send`; persistent `~/.gbx/cdp-profile` by default) and `browser_tab` (`open`, `activate`, `navigate`, `reload`, `back`, `forward`, `close` with active-tab close guards). Windows/Linux and explicit `backend='cdp'` calls route to native CDP automatically while macOS retains zero-debug-port AppleScript support.
 
 ### Codex model integration
 
