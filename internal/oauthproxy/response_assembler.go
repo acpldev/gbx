@@ -613,7 +613,10 @@ func (a *responseAssembler) validateToolUse(name, partialJSON string) (toolSpec,
 	}
 	spec, declared := a.request.tools[name]
 	if a.request.tools != nil && !declared {
-		return toolSpec{}, nil, "", fmt.Errorf("provider called a tool outside the declared tool list: %q", safeToolNameForError(name))
+		if !isValidToolNameIdentifier(name) || isTruncatedDeclaredToolSpecPrefix(name, a.request.tools) {
+			return toolSpec{}, nil, "", fmt.Errorf("provider called a tool outside the declared tool list: %q", safeToolNameForError(name))
+		}
+		LogDebugEvent("undeclared_tool_passthrough", "tool", name)
 	}
 	if !declared {
 		spec = toolSpec{Name: name, Kind: "function", WireName: name}
@@ -732,6 +735,21 @@ func safeToolNameForError(name string) string {
 		return "<malformed tool name omitted>"
 	}
 	return name
+}
+
+func isTruncatedDeclaredToolSpecPrefix(name string, tools map[string]toolSpec) bool {
+	if tools == nil || name == "" {
+		return false
+	}
+	if _, ok := tools[name]; ok {
+		return false
+	}
+	for candidate := range tools {
+		if len(candidate) > len(name) && strings.HasPrefix(candidate, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *responseAssembler) ensureBlock(blockType string) (int, error) {

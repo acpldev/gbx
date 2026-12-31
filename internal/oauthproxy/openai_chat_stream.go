@@ -546,10 +546,55 @@ func (s *chatCompletionsStreamState) accumulateToolCall(raw map[string]any) erro
 	return nil
 }
 
-// Some gateways stream name fragments, others repeat the complete name. Only
-// assemble exact prefixes of declared names; never strip reasoning markers or
-// guess a nearby function. Ambiguous interpretations fail before tool emission.
+// isValidToolNameIdentifier reports whether name is a clean, bounded ASCII
+// function/tool identifier (letters, digits, '_', '-', '.', ':'). It rejects
+// whitespace, newlines, control chars, Unicode reasoning/DSML markers, and
+// oversized strings so malformed model payloads never escape as tool calls.
+func isValidToolNameIdentifier(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == ':' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isTruncatedDeclaredToolPrefix reports whether name is missing from declared
+// yet is a strict proper prefix of a declared tool name (indicating a clipped
+// streaming fragment such as "look" for "lookup").
+func isTruncatedDeclaredToolPrefix(name string, declared map[string]struct{}) bool {
+	if declared == nil || name == "" {
+		return false
+	}
+	if _, ok := declared[name]; ok {
+		return false
+	}
+	for candidate := range declared {
+		if len(candidate) > len(name) && strings.HasPrefix(candidate, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// Some gateways stream name fragments, others repeat the complete name. Prefer
+// exact prefixes of declared names and fail closed on malformed payloads or
+// ambiguous prefix splits; clean syntactically valid undeclared tool names
+// (e.g. a model hallucinating "run_command") pass through so the agent runtime
+// can return a recoverable "Tool not found" error instead of aborting the HTTP
+// stream with a 5xx retry loop.
 func chatToolNameDelta(current, delta string, declared map[string]struct{}) (string, error) {
+	if !isValidToolNameIdentifier(delta) {
+		return "", fmt.Errorf("OpenAI Chat provider returned a malformed, ambiguous or undeclared tool name (payload omitted)")
+	}
 	maxBytes := 128
 	if declared != nil {
 		maxBytes = 0
@@ -583,17 +628,32 @@ func chatToolNameDelta(current, delta string, declared map[string]struct{}) (str
 	if declared == nil && current == delta {
 		return current, nil
 	}
-	if len(candidates) != 1 {
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+	if len(candidates) > 1 {
 		return "", fmt.Errorf("OpenAI Chat provider returned a malformed, ambiguous or undeclared tool name (payload omitted)")
 	}
-	return candidates[0], nil
+	// No declared tool prefix matched: allow clean, unambiguous undeclared
+	// identifiers so the runtime can reply with a normal tool-not-found error.
+	if current == "" {
+		return delta, nil
+	}
+	if strings.HasPrefix(delta, current) {
+		return delta, nil
+	}
+	if combined := current + delta; isValidToolNameIdentifier(combined) {
+		return combined, nil
+	}
+	return "", fmt.Errorf("OpenAI Chat provider returned a malformed, ambiguous or undeclared tool name (payload omitted)")
 }
 
 func chatValidateToolName(name string, declared map[string]struct{}) error {
-	if declared != nil {
-		if _, ok := declared[name]; !ok {
-			return fmt.Errorf("OpenAI Chat provider returned a malformed or undeclared tool name (payload omitted)")
-		}
+	if !isValidToolNameIdentifier(name) {
+		return fmt.Errorf("OpenAI Chat provider returned a malformed or undeclared tool name (payload omitted)")
+	}
+	if isTruncatedDeclaredToolPrefix(name, declared) {
+		return fmt.Errorf("OpenAI Chat provider returned a malformed or undeclared tool name (payload omitted)")
 	}
 	return nil
 }

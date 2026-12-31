@@ -252,11 +252,11 @@ func TestAnthropicStreamBoundsActiveBlocksAndAssemblerValidatesBeforeStart(t *te
 	}
 	adapter := reqParsed.adapter("claude-m")
 
-	// 1. addToolUse must reject undeclared tools BEFORE calling start().
+	// 1. addToolUse must reject malformed/truncated tools BEFORE calling start().
 	rec := httptest.NewRecorder()
 	assembler := newResponseAssembler(&adapter, rec)
-	if err := assembler.addToolUse("call_1", "undeclared_tool", `{}`); err == nil {
-		t.Fatal("expected undeclared tool error")
+	if err := assembler.addToolUse("call_1", "bad tool <DSML>", `{}`); err == nil {
+		t.Fatal("expected malformed tool error")
 	}
 	if assembler.started || rec.Body.Len() > 0 {
 		t.Fatalf("expected assembler not to start on validation failure: started=%v body=%q", assembler.started, rec.Body.String())

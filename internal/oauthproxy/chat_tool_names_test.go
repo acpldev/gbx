@@ -91,3 +91,54 @@ func TestChatAmbiguousNameFragmentsFailClosed(t *testing.T) {
 		t.Fatal("valid parallel call escaped before the entire batch was validated")
 	}
 }
+
+func TestChatCleanUndeclaredToolNamePassesThroughForRuntimeRecovery(t *testing.T) {
+	for _, fragments := range [][]string{{"run_command"}, {"run_", "command"}, {"run_command", "run_command"}} {
+		t.Run("stream/"+strings.Join(fragments, "+"), func(t *testing.T) {
+			converted := chatToolNameFixture(t, "execute", "read_file")
+			var stream strings.Builder
+			for i, name := range fragments {
+				call := map[string]any{"index": 0, "function": map[string]any{"name": name}}
+				if i == 0 {
+					call["id"] = "call_hallucinated"
+					call["function"].(map[string]any)["arguments"] = `{"command":"ls"}`
+				}
+				raw, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{call}}}}})
+				fmt.Fprintf(&stream, "data: %s\n\n", raw)
+			}
+			stream.WriteString("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			assembler := newResponseAssembler(&converted.adapterRequest, nil)
+			if err := processChatCompletionsStream(strings.NewReader(stream.String()), assembler); err != nil {
+				t.Fatalf("clean undeclared tool name should pass through to runtime, got err=%v", err)
+			}
+			blocks := assembler.contentBlocks()
+			if len(blocks) != 1 || blocks[0].Name != "run_command" || blocks[0].ID != "call_hallucinated" || string(blocks[0].Arguments) != `{"command":"ls"}` {
+				t.Fatalf("unexpected blocks: %+v", blocks)
+			}
+		})
+	}
+
+	t.Run("non_stream", func(t *testing.T) {
+		converted := chatToolNameFixture(t, "execute", "read_file")
+		raw, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{
+					"tool_calls": []any{map[string]any{
+						"id":       "call_hallucinated",
+						"type":     "function",
+						"function": map[string]any{"name": "run_command", "arguments": `{"command":"ls"}`},
+					}},
+				},
+				"finish_reason": "tool_calls",
+			}},
+		})
+		assembler := newResponseAssembler(&converted.adapterRequest, nil)
+		if err := processChatCompletionsNonStream(raw, assembler); err != nil {
+			t.Fatalf("clean undeclared non-stream tool name failed: %v", err)
+		}
+		blocks := assembler.contentBlocks()
+		if len(blocks) != 1 || blocks[0].Name != "run_command" {
+			t.Fatalf("unexpected blocks: %+v", blocks)
+		}
+	})
+}

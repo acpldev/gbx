@@ -459,7 +459,7 @@ func TestOpenAIChatHTTP200JSONErrorEnvelopes(t *testing.T) {
 func TestOpenAIChatStreamingNonStreamToolValidationPreStreamGate(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"should not leak","tool_calls":[{"id":"call_1","type":"function","function":{"name":"undeclared_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"should not leak","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bad tool <DSML>","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)
 	}))
 	defer upstream.Close()
 

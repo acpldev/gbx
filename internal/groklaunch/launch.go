@@ -334,6 +334,9 @@ var reservedEnv = map[string]struct{}{
 	"GROK_XAI_API_BASE_URL":         {},
 	"GROK_DEBUG_LOG":                {},
 	"GROK_LOG_FILE":                 {},
+	"GROK_IMAGE_GEN":                {},
+	"GROK_IMAGE_EDIT":               {},
+	"GROK_VIDEO_GEN":                {},
 }
 
 // gbxSideCallDefaults turns off Grok Build helper requests that would bill
@@ -349,6 +352,16 @@ var gbxSideCallDefaults = [][2]string{
 var gbxSideCallHelperDefaults = [][2]string{
 	{"GBX_GROK_PROMPT_SUGGESTIONS", "true"},
 	{"GBX_GROK_TURN_SUMMARY", "1"},
+}
+
+// gbxMediaToolDefaults disables xAI-only media generation tools (image_gen,
+// image_edit, image_to_video, reference_to_video) on gbx-routed launches so
+// third-party models do not waste prompt tokens on unusable xAI tool schemas.
+// Explicit user environment or provider env overrides always win.
+var gbxMediaToolDefaults = [][2]string{
+	{"GBX_GROK_IMAGE_GEN", "0"},
+	{"GBX_GROK_IMAGE_EDIT", "0"},
+	{"GBX_GROK_VIDEO_GEN", "0"},
 }
 
 func defaultGBXLang() string {
@@ -470,6 +483,11 @@ func buildGrokProcessEnvWithBuiltinMCP(inherited []string, p provider.Provider, 
 			sideDefaults = gbxSideCallHelperDefaults
 		}
 		for _, kv := range sideDefaults {
+			if _, set := suppressedProcessEnvKey(present, kv[0]); !set {
+				env = append(env, kv[0]+"="+kv[1])
+			}
+		}
+		for _, kv := range gbxMediaToolDefaults {
 			if _, set := suppressedProcessEnvKey(present, kv[0]); !set {
 				env = append(env, kv[0]+"="+kv[1])
 			}

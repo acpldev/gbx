@@ -483,12 +483,12 @@ func TestToolSchemaNormalizationBuiltinValidationAndParallelEcho(t *testing.T) {
 	// 3. Non-stream Chat validates the entire batch before emitting the first call.
 	badBatch := `{"choices":[{"message":{"tool_calls":[
 		{"id":"ok_1","type":"function","function":{"name":"complex_mcp","arguments":"{\"id\":1}"}},
-		{"id":"bad_2","type":"function","function":{"name":"undeclared_tool","arguments":"{}"}}
+		{"id":"bad_2","type":"function","function":{"name":"complex_","arguments":"{}"}}
 	]},"finish_reason":"tool_calls"}]}`
 	rec := httptest.NewRecorder()
 	nsAssembler := newResponseAssembler(&adapter, rec)
 	if err := processChatCompletionsNonStream([]byte(badBatch), nsAssembler); err == nil {
-		t.Fatal("expected non-stream Chat batch with undeclared second tool to fail")
+		t.Fatal("expected non-stream Chat batch with truncated second tool to fail")
 	}
 	if nsAssembler.hasToolUse || strings.Contains(rec.Body.String(), `"type":"function_call"`) {
 		t.Fatal("first tool in non-stream Chat batch escaped before second tool was validated")

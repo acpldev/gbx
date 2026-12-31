@@ -1043,6 +1043,9 @@ func (s *cursorService) continueTurn(ctx context.Context, session *cursorSession
 			if event.Kind != "exec_mcp" {
 				continue
 			}
+			if err := assembler.validateToolUseName(event.MCPName); err != nil {
+				return err
+			}
 			if _, _, _, err := assembler.validateToolUse(event.MCPName, cursorMCPArgsJSON(event.MCPArgs)); err != nil {
 				return err
 			}

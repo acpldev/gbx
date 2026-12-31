@@ -624,3 +624,45 @@ func TestResolveGrokDefaultAndAllowedModelsWithRuntimeCatalog(t *testing.T) {
 		t.Fatalf("disjoint fallback resolved to %q, want zaicoding_glm-5.3", got)
 	}
 }
+
+func TestBuildLaunchEnvDisablesXAIMediaToolsByDefault(t *testing.T) {
+	toMap := func(entries []string) map[string]string {
+		m := make(map[string]string, len(entries))
+		for _, entry := range entries {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+	p := provider.Provider{
+		Name:     "cc",
+		Endpoint: "http://127.0.0.1:43210/v1",
+		APIKey:   "local-key",
+	}
+	env := buildGrokProcessEnv(
+		[]string{"PATH=/usr/bin", "GROK_IMAGE_GEN=1", "GROK_IMAGE_EDIT=1", "GROK_VIDEO_GEN=1"},
+		p, "", "",
+	)
+	got := toMap(env)
+	for _, key := range []string{"GBX_GROK_IMAGE_GEN", "GBX_GROK_IMAGE_EDIT", "GBX_GROK_VIDEO_GEN"} {
+		if got[key] != "0" {
+			t.Fatalf("%s = %q, want \"0\"", key, got[key])
+		}
+	}
+	for _, unprefixed := range []string{"GROK_IMAGE_GEN", "GROK_IMAGE_EDIT", "GROK_VIDEO_GEN"} {
+		if _, exists := got[unprefixed]; exists {
+			t.Fatalf("unprefixed %s leaked into child env", unprefixed)
+		}
+	}
+
+	// Explicit user override via GBX_GROK_* wins over default 0.
+	pOverride := p
+	pOverride.Env = map[string]string{"GBX_GROK_IMAGE_GEN": "1"}
+	envOverride := buildGrokProcessEnv([]string{"PATH=/usr/bin", "GBX_GROK_VIDEO_GEN=1"}, pOverride, "", "")
+	gotOverride := toMap(envOverride)
+	if gotOverride["GBX_GROK_IMAGE_GEN"] != "1" || gotOverride["GBX_GROK_VIDEO_GEN"] != "1" || gotOverride["GBX_GROK_IMAGE_EDIT"] != "0" {
+		t.Fatalf("override env mismatch: image_gen=%q video_gen=%q image_edit=%q",
+			gotOverride["GBX_GROK_IMAGE_GEN"], gotOverride["GBX_GROK_VIDEO_GEN"], gotOverride["GBX_GROK_IMAGE_EDIT"])
+	}
+}
