@@ -1329,3 +1329,155 @@ func TestModelOptionCapabilitiesContextWindowAndModalities(t *testing.T) {
 		t.Fatalf("unexpected balanced-500k preset capabilities: %+v", pOpt)
 	}
 }
+
+func TestControlGatewayHotSwitchPreservesProviderUsageAndDisplayNames(t *testing.T) {
+	fakeQoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"dfmodel","name":"DeepSeek-Flash","object":"model"},{"id":"auto","name":"Auto","object":"model"}]}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"q1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1200,"completion_tokens":300}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(fakeQoder.Close)
+
+	fakeCC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"deepseek-v4.1-flash","object":"model"},{"id":"auto","object":"model"}]}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2400,"completion_tokens":600}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(fakeCC.Close)
+
+	provQoder := provider.Provider{
+		Name:        "qoder-demo",
+		Type:        "openai",
+		Endpoint:    fakeQoder.URL + "/v1",
+		APIKey:      "key-qoder",
+		Model:       "dfmodel,auto",
+		ModelLabels: map[string]string{"dfmodel": "DeepSeek-Flash", "auto": "Auto"},
+	}
+	provCC := provider.Provider{
+		Name:     "cc",
+		Type:     "openai",
+		Endpoint: fakeCC.URL + "/v1",
+		APIKey:   "key-cc",
+		Model:    "deepseek-v4.1-flash,auto",
+	}
+	cfg := &provider.Config{
+		ActiveProvider: "qoder-demo",
+		Providers: map[string]provider.Provider{
+			"qoder-demo": provQoder,
+			"cc":         provCC,
+		},
+	}
+
+	sess, err := providersession.Prepare(t.Context(), provQoder)
+	if err != nil {
+		t.Fatalf("prepare qoder-demo: %v", err)
+	}
+	gw, err := StartControlGateway(provQoder, sess, "dfmodel", ControlOptions{
+		LoadConfig:     func() (*provider.Config, error) { return cfg, nil },
+		PrepareSession: providersession.Prepare,
+	})
+	if err != nil {
+		t.Fatalf("StartControlGateway: %v", err)
+	}
+	defer gw.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	sendTurn := func(model string) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.Endpoint()+"/responses",
+			strings.NewReader(`{"model":"`+model+`","input":"hi","stream":false}`))
+		req.Header.Set("Authorization", "Bearer "+gw.APIKey())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("model %q status = %d", model, resp.StatusCode)
+		}
+	}
+
+	// 1. Run dfmodel & auto on qoder-demo.
+	sendTurn("dfmodel")
+	sendTurn("auto")
+
+	// 2. Hot-switch to cc and run deepseek-v4.1-flash & auto.
+	if _, err := gw.SwitchProvider(context.Background(), SwitchProviderRequest{Provider: "cc"}); err != nil {
+		t.Fatalf("SwitchProvider(cc): %v", err)
+	}
+	sendTurn("deepseek-v4.1-flash")
+	sendTurn("auto")
+
+	// 3. Verify GET /gbx/v1/usage preserves provider attribution and provider-specific display names.
+	usageReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, gw.ControlBaseURL()+"/usage", nil)
+	usageReq.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	usageResp, err := client.Do(usageReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer usageResp.Body.Close()
+	var usage UsageResponse
+	if err := json.NewDecoder(usageResp.Body).Decode(&usage); err != nil {
+		t.Fatal(err)
+	}
+
+	wantRows := []struct {
+		provider string
+		model    string
+		in       int64
+		out      int64
+		reqs     int
+	}{
+		{"qoder-demo", "DeepSeek-Flash", 1200, 300, 1},
+		{"qoder-demo", "Auto", 1200, 300, 1},
+		{"cc", "deepseek-v4.1-flash", 2400, 600, 1},
+		{"cc", "auto", 2400, 600, 1},
+	}
+	if len(usage.Session.Models) != len(wantRows) {
+		t.Fatalf("usage.Session.Models = %+v, want %d rows", usage.Session.Models, len(wantRows))
+	}
+	for i, want := range wantRows {
+		got := usage.Session.Models[i]
+		if got.Provider != want.provider || got.Model != want.model || got.InputTokens != want.in || got.OutputTokens != want.out || got.Requests != want.reqs {
+			t.Fatalf("usage.Session.Models[%d] = %+v, want %+v", i, got, want)
+		}
+	}
+
+	// 4. Verify FormatExitSummary using ControlGateway's ProviderUsageSnapshot + DisplayModelNameForProvider.
+	exitUsage := resolveProviderUsageDisplayNames(gw.ProviderUsageSnapshot(), gw.DisplayModelNameForProvider)
+	summary := FormatExitSummary(ExitSummaryInput{
+		Meta:         &ExitMeta{SessionID: "sess-hot-usage", Title: "Provider switch"},
+		ProviderName: "cc",
+		DefaultModel: gw.DisplayModelNameForProvider("cc", "deepseek-v4.1-flash"),
+		ResumeCmd:    "gbx --provider cc",
+		Usage:        exitUsage,
+	})
+	for _, want := range []string{
+		"            qoder-demo / DeepSeek-Flash: 1.2K in / 300 out (1 reqs)",
+		"            qoder-demo / Auto: 1.2K in / 300 out (1 reqs)",
+		"            cc / deepseek-v4.1-flash: 2.4K in / 600 out (1 reqs)",
+		"            cc / auto: 2.4K in / 600 out (1 reqs)",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("exit summary missing %q:\n%s", want, summary)
+		}
+	}
+	if strings.Contains(summary, "dfmodel") {
+		t.Fatalf("exit summary leaked raw dfmodel:\n%s", summary)
+	}
+}

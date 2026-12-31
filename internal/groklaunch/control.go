@@ -83,6 +83,7 @@ type CreditsInfo struct {
 
 // SessionModelUsage is one model's cumulative token usage across the session.
 type SessionModelUsage struct {
+	Provider         string `json:"provider,omitempty"`
 	Model            string `json:"model"`
 	InputTokens      int64  `json:"input_tokens"`
 	OutputTokens     int64  `json:"output_tokens"`
@@ -227,6 +228,11 @@ type cachedQuota struct {
 // to the active runtime, optionally serves built-in Streamable HTTP MCP at
 // /gbx/mcp, and serves /gbx/v1/* control endpoints (usage, providers, and live
 // provider hot-switching) using one per-session bearer key.
+type usageBucketKey struct {
+	provider string
+	model    string
+}
+
 type ControlGateway struct {
 	apiKey         string
 	baseURL        string
@@ -243,8 +249,9 @@ type ControlGateway struct {
 	initialProvider     string
 	defaultModel        string
 	switchedUnpersisted bool
-	archivedUsage       map[string]oauthproxy.UsageTotals
-	archivedOrder       []string
+	archivedUsage       map[usageBucketKey]oauthproxy.UsageTotals
+	archivedOrder       []usageBucketKey
+	seenProviders       map[string]provider.Provider
 	quotaCache          map[string]cachedQuota
 	discoveredCatalog   map[string]discoveredProviderCatalog
 	activeStreams       int
@@ -343,7 +350,8 @@ func StartControlGateway(configured provider.Provider, session *providersession.
 		configured:        configured.Clone(),
 		initialProvider:   configured.Name,
 		defaultModel:      strings.TrimSpace(defaultModel),
-		archivedUsage:     make(map[string]oauthproxy.UsageTotals),
+		archivedUsage:     make(map[usageBucketKey]oauthproxy.UsageTotals),
+		seenProviders:     map[string]provider.Provider{configured.Name: configured.Clone()},
 		quotaCache:        make(map[string]cachedQuota),
 		discoveredCatalog: map[string]discoveredProviderCatalog{configured.Name: snapshotRuntimeCatalog(session.Runtime)},
 		proxyStatus:       oauthproxy.ProxyStatusSnapshot{State: oauthproxy.ProxyStateIdle},
@@ -424,6 +432,21 @@ func (g *ControlGateway) BuiltinMCPName() string {
 // runtime display names, discovered catalogs, and static provider metadata.
 // Returns trimmed rawID unchanged when no distinct display name is known.
 func (g *ControlGateway) DisplayModelName(rawID string) string {
+	return g.displayModelName(rawID, "", true)
+}
+
+// DisplayModelNameForProvider resolves rawID using the specific provider's
+// live/discovered catalog and static metadata so hot-switched sessions never
+// cross-contaminate display names between providers.
+func (g *ControlGateway) DisplayModelNameForProvider(providerName, rawID string) string {
+	prov := strings.TrimSpace(providerName)
+	if prov == "" {
+		return g.displayModelName(rawID, "", true)
+	}
+	return g.displayModelName(rawID, prov, false)
+}
+
+func (g *ControlGateway) displayModelName(rawID, providerName string, fallbackOtherProviders bool) string {
 	raw := strings.TrimSpace(rawID)
 	if raw == "" {
 		return ""
@@ -434,7 +457,17 @@ func (g *ControlGateway) DisplayModelName(rawID string) string {
 
 	g.mu.RLock()
 	activeName := g.configured.Name
-	configured := g.configured.Clone()
+	targetName := strings.TrimSpace(providerName)
+	if targetName == "" {
+		targetName = activeName
+	}
+	configured, hasConfigured := g.seenProviders[targetName]
+	if hasConfigured {
+		configured = configured.Clone()
+	} else if targetName == activeName {
+		configured = g.configured.Clone()
+		hasConfigured = true
+	}
 	activeSession := g.session
 	discovered := make(map[string]discoveredProviderCatalog, len(g.discoveredCatalog))
 	for k, v := range g.discoveredCatalog {
@@ -442,32 +475,41 @@ func (g *ControlGateway) DisplayModelName(rawID string) string {
 	}
 	g.mu.RUnlock()
 
-	if activeSession != nil && activeSession.Runtime != nil {
+	if targetName == activeName && activeSession != nil && activeSession.Runtime != nil {
 		live := snapshotRuntimeCatalog(activeSession.Runtime)
 		if name := lookupCatalogDisplayName(raw, live.labels, live.details); name != "" {
 			return name
 		}
 	}
-	if activeCat, ok := discovered[activeName]; ok {
-		if name := lookupCatalogDisplayName(raw, activeCat.labels, activeCat.details); name != "" {
+	if targetCat, ok := discovered[targetName]; ok {
+		if name := lookupCatalogDisplayName(raw, targetCat.labels, targetCat.details); name != "" {
 			return name
 		}
 	}
-	if _, staticLabels, staticDetails, _ := oauthproxy.StaticProviderModelDetails(configured); len(staticLabels) > 0 || len(staticDetails) > 0 {
-		if name := lookupCatalogDisplayName(raw, staticLabels, staticDetails); name != "" {
-			return name
+	if hasConfigured {
+		if len(configured.ModelLabels) > 0 {
+			if name := lookupCatalogDisplayName(raw, configured.ModelLabels, nil); name != "" {
+				return name
+			}
+		}
+		if _, staticLabels, staticDetails, _ := oauthproxy.StaticProviderModelDetails(configured); len(staticLabels) > 0 || len(staticDetails) > 0 {
+			if name := lookupCatalogDisplayName(raw, staticLabels, staticDetails); name != "" {
+				return name
+			}
 		}
 	}
-	otherNames := make([]string, 0, len(discovered))
-	for k := range discovered {
-		if k != activeName {
-			otherNames = append(otherNames, k)
+	if fallbackOtherProviders {
+		otherNames := make([]string, 0, len(discovered))
+		for k := range discovered {
+			if k != targetName {
+				otherNames = append(otherNames, k)
+			}
 		}
-	}
-	sort.Strings(otherNames)
-	for _, k := range otherNames {
-		if name := lookupCatalogDisplayName(raw, discovered[k].labels, discovered[k].details); name != "" {
-			return name
+		sort.Strings(otherNames)
+		for _, k := range otherNames {
+			if name := lookupCatalogDisplayName(raw, discovered[k].labels, discovered[k].details); name != "" {
+				return name
+			}
 		}
 	}
 	return raw
@@ -497,7 +539,7 @@ func (g *ControlGateway) Close() {
 		g.mu.Lock()
 		g.closed = true
 		active := g.session
-		g.mergeSessionUsageLocked(active)
+		g.mergeSessionUsageLocked(g.configured.Name, active)
 		g.session = nil
 		g.mu.Unlock()
 
@@ -507,41 +549,76 @@ func (g *ControlGateway) Close() {
 	})
 }
 
-// UsageSnapshot returns cumulative per-model token totals across the entire
-// session, including any providers that were hot-switched out earlier.
-func (g *ControlGateway) UsageSnapshot() []oauthproxy.UsageModelTotals {
+// ProviderUsageSnapshot returns cumulative per-(provider, model) token totals
+// across the entire session, including any providers hot-switched out earlier.
+func (g *ControlGateway) ProviderUsageSnapshot() []ExitUsageEntry {
 	if g == nil {
 		return nil
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
-	combined := make(map[string]oauthproxy.UsageTotals, len(g.archivedUsage)+4)
-	order := make([]string, 0, len(g.archivedOrder)+4)
-	add := func(model string, t oauthproxy.UsageTotals) {
-		if _, exists := combined[model]; !exists {
-			order = append(order, model)
+	combined := make(map[usageBucketKey]oauthproxy.UsageTotals, len(g.archivedUsage)+4)
+	order := make([]usageBucketKey, 0, len(g.archivedOrder)+4)
+	add := func(key usageBucketKey, t oauthproxy.UsageTotals) {
+		if _, exists := combined[key]; !exists {
+			order = append(order, key)
 		}
-		cur := combined[model]
+		cur := combined[key]
 		cur.InputTokens += t.InputTokens
 		cur.OutputTokens += t.OutputTokens
 		cur.CacheReadTokens += t.CacheReadTokens
 		cur.CacheWriteTokens += t.CacheWriteTokens
 		cur.Requests += t.Requests
-		combined[model] = cur
+		combined[key] = cur
 	}
-	for _, model := range g.archivedOrder {
-		add(model, g.archivedUsage[model])
+	for _, key := range g.archivedOrder {
+		add(key, g.archivedUsage[key])
 	}
 	if g.session != nil && g.session.Runtime != nil {
+		provName := strings.TrimSpace(g.configured.Name)
 		if live, ok := g.session.Runtime.Usage().Snapshot(); ok {
 			for _, entry := range live {
-				add(entry.Model, entry.UsageTotals)
+				add(usageBucketKey{provider: provName, model: entry.Model}, entry.UsageTotals)
 			}
 		}
 	}
 	if len(order) == 0 {
 		return nil
+	}
+	out := make([]ExitUsageEntry, 0, len(order))
+	for _, key := range order {
+		out = append(out, ExitUsageEntry{
+			Provider: key.provider,
+			UsageModelTotals: oauthproxy.UsageModelTotals{
+				Model:       key.model,
+				UsageTotals: combined[key],
+			},
+		})
+	}
+	return out
+}
+
+// UsageSnapshot returns cumulative per-model token totals across the entire
+// session, including any providers that were hot-switched out earlier.
+func (g *ControlGateway) UsageSnapshot() []oauthproxy.UsageModelTotals {
+	entries := g.ProviderUsageSnapshot()
+	if len(entries) == 0 {
+		return nil
+	}
+	combined := make(map[string]oauthproxy.UsageTotals, len(entries))
+	order := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if _, exists := combined[entry.Model]; !exists {
+			order = append(order, entry.Model)
+		}
+		cur := combined[entry.Model]
+		cur.InputTokens += entry.InputTokens
+		cur.OutputTokens += entry.OutputTokens
+		cur.CacheReadTokens += entry.CacheReadTokens
+		cur.CacheWriteTokens += entry.CacheWriteTokens
+		cur.Requests += entry.Requests
+		combined[entry.Model] = cur
 	}
 	out := make([]oauthproxy.UsageModelTotals, 0, len(order))
 	for _, model := range order {
@@ -550,7 +627,7 @@ func (g *ControlGateway) UsageSnapshot() []oauthproxy.UsageModelTotals {
 	return out
 }
 
-func (g *ControlGateway) mergeSessionUsageLocked(s *providersession.Session) {
+func (g *ControlGateway) mergeSessionUsageLocked(providerName string, s *providersession.Session) {
 	if s == nil || s.Runtime == nil {
 		return
 	}
@@ -558,17 +635,19 @@ func (g *ControlGateway) mergeSessionUsageLocked(s *providersession.Session) {
 	if !ok {
 		return
 	}
+	provName := strings.TrimSpace(providerName)
 	for _, entry := range snap {
-		if _, exists := g.archivedUsage[entry.Model]; !exists {
-			g.archivedOrder = append(g.archivedOrder, entry.Model)
+		key := usageBucketKey{provider: provName, model: entry.Model}
+		if _, exists := g.archivedUsage[key]; !exists {
+			g.archivedOrder = append(g.archivedOrder, key)
 		}
-		cur := g.archivedUsage[entry.Model]
+		cur := g.archivedUsage[key]
 		cur.InputTokens += entry.InputTokens
 		cur.OutputTokens += entry.OutputTokens
 		cur.CacheReadTokens += entry.CacheReadTokens
 		cur.CacheWriteTokens += entry.CacheWriteTokens
 		cur.Requests += entry.Requests
-		g.archivedUsage[entry.Model] = cur
+		g.archivedUsage[key] = cur
 	}
 }
 
@@ -1033,7 +1112,7 @@ func (g *ControlGateway) Usage(ctx context.Context, refresh bool) UsageResponse 
 
 	quota := g.resolveQuota(ctx, configured, active, refresh)
 
-	totals := resolveUsageModelDisplayNames(g.UsageSnapshot(), g.DisplayModelName)
+	totals := resolveProviderUsageDisplayNames(g.ProviderUsageSnapshot(), g.DisplayModelNameForProvider)
 	sessionUsage := buildSessionUsage(totals)
 
 	plan := quota.plan
@@ -1641,12 +1720,15 @@ func (g *ControlGateway) SwitchProvider(ctx context.Context, req SwitchProviderR
 	var oldSession *providersession.Session
 	if !reusedSession {
 		oldSession = g.session
+		prevName := g.configured.Name
+		g.seenProviders[prevName] = g.configured.Clone()
 		if oldSession != nil && oldSession.Runtime != nil {
-			if prevSnap := snapshotRuntimeCatalog(oldSession.Runtime); len(prevSnap.models) > 0 {
-				g.discoveredCatalog[g.configured.Name] = prevSnap
+			prevSnap := snapshotRuntimeCatalog(oldSession.Runtime)
+			if len(prevSnap.models) > 0 || len(prevSnap.labels) > 0 || len(prevSnap.details) > 0 {
+				g.discoveredCatalog[prevName] = mergeDiscoveredCatalog(g.discoveredCatalog[prevName], prevSnap)
 			}
 		}
-		g.mergeSessionUsageLocked(oldSession)
+		g.mergeSessionUsageLocked(prevName, oldSession)
 		g.session = nextSession
 		delete(g.quotaCache, targetName)
 		g.proxyStatus = oauthproxy.ProxyStatusSnapshot{
@@ -1657,8 +1739,9 @@ func (g *ControlGateway) SwitchProvider(ctx context.Context, req SwitchProviderR
 		g.lastCacheHitPct = nil
 	}
 	g.configured = target.Clone()
+	g.seenProviders[targetName] = target.Clone()
 	g.defaultModel = defaultModel
-	g.discoveredCatalog[targetName] = snap
+	g.discoveredCatalog[targetName] = mergeDiscoveredCatalog(g.discoveredCatalog[targetName], snap)
 	g.mu.Unlock()
 
 	if oldSession != nil {
@@ -2090,10 +2173,11 @@ func (g *ControlGateway) doAuthorizedJSONGet(ctx context.Context, targetURL, api
 	return body, nil
 }
 
-func buildSessionUsage(totals []oauthproxy.UsageModelTotals) SessionUsage {
+func buildSessionUsage(totals []ExitUsageEntry) SessionUsage {
 	out := SessionUsage{Models: make([]SessionModelUsage, 0, len(totals))}
 	for _, t := range totals {
 		out.Models = append(out.Models, SessionModelUsage{
+			Provider:         t.Provider,
 			Model:            t.Model,
 			InputTokens:      t.InputTokens,
 			OutputTokens:     t.OutputTokens,
@@ -2108,6 +2192,32 @@ func buildSessionUsage(totals []oauthproxy.UsageModelTotals) SessionUsage {
 		out.TotalRequests += t.Requests
 	}
 	return out
+}
+
+func mergeDiscoveredCatalog(prev, next discoveredProviderCatalog) discoveredProviderCatalog {
+	models := next.models
+	if len(models) == 0 {
+		models = prev.models
+	}
+	labels := make(map[string]string, len(prev.labels)+len(next.labels))
+	for k, v := range prev.labels {
+		labels[k] = v
+	}
+	for k, v := range next.labels {
+		labels[k] = v
+	}
+	details := make(map[string]protocol.ModelInfo, len(prev.details)+len(next.details))
+	for k, v := range prev.details {
+		details[k] = v
+	}
+	for k, v := range next.details {
+		details[k] = v
+	}
+	return discoveredProviderCatalog{
+		models:  append([]string(nil), models...),
+		labels:  labels,
+		details: details,
+	}
 }
 
 func providerKindLabel(p provider.Provider) string {

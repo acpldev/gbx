@@ -50,14 +50,17 @@ func TestFormatExitSummaryUnifiedOutput(t *testing.T) {
 		ProviderName: "qoder-demo",
 		DefaultModel: "auto",
 		ResumeCmd:    "gbx",
-		Usage: []oauthproxy.UsageModelTotals{
+		Usage: []ExitUsageEntry{
 			{
-				Model: "auto",
-				UsageTotals: oauthproxy.UsageTotals{
-					InputTokens:     12400,
-					OutputTokens:    2500,
-					CacheReadTokens: 4000,
-					Requests:        3,
+				Provider: "qoder-demo",
+				UsageModelTotals: oauthproxy.UsageModelTotals{
+					Model: "auto",
+					UsageTotals: oauthproxy.UsageTotals{
+						InputTokens:     12400,
+						OutputTokens:    2500,
+						CacheReadTokens: 4000,
+						Requests:        3,
+					},
 				},
 			},
 		},
@@ -121,11 +124,11 @@ func TestResolveExitDisplayModelAndUsageRows(t *testing.T) {
 	}
 
 	// Multi-model Tokens rows resolve opaque IDs and merge same display-name aliases.
-	usage := resolveUsageModelDisplayNames([]oauthproxy.UsageModelTotals{
-		{Model: "dfmodel", UsageTotals: oauthproxy.UsageTotals{InputTokens: 1000, OutputTokens: 200, Requests: 1}},
-		{Model: "dfmodel[1m]", UsageTotals: oauthproxy.UsageTotals{InputTokens: 500, OutputTokens: 100, Requests: 1}},
-		{Model: "cmodel", UsageTotals: oauthproxy.UsageTotals{InputTokens: 2000, OutputTokens: 400, Requests: 2}},
-	}, resolve)
+	usage := resolveProviderUsageDisplayNames([]ExitUsageEntry{
+		{UsageModelTotals: oauthproxy.UsageModelTotals{Model: "dfmodel", UsageTotals: oauthproxy.UsageTotals{InputTokens: 1000, OutputTokens: 200, Requests: 1}}},
+		{UsageModelTotals: oauthproxy.UsageModelTotals{Model: "dfmodel[1m]", UsageTotals: oauthproxy.UsageTotals{InputTokens: 500, OutputTokens: 100, Requests: 1}}},
+		{UsageModelTotals: oauthproxy.UsageModelTotals{Model: "cmodel", UsageTotals: oauthproxy.UsageTotals{InputTokens: 2000, OutputTokens: 400, Requests: 2}}},
+	}, func(_ string, raw string) string { return resolve(raw) })
 	out := FormatExitSummary(ExitSummaryInput{
 		Meta:         &ExitMeta{SessionID: "sess-wrapped", Title: "Check model names"},
 		ProviderName: "qoder-team",
@@ -138,8 +141,8 @@ func TestResolveExitDisplayModelAndUsageRows(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Provider: qoder-team (DeepSeek-V4-Flash)",
-		"DeepSeek-V4-Flash: 1.5K in / 300 out (2 reqs)",
-		"Sonus: 2.0K in / 400 out (2 reqs)",
+		"            DeepSeek-V4-Flash: 1.5K in / 300 out (2 reqs)",
+		"            Sonus: 2.0K in / 400 out (2 reqs)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("exit summary missing %q:\n%s", want, out)
@@ -149,6 +152,65 @@ func TestResolveExitDisplayModelAndUsageRows(t *testing.T) {
 		if strings.Contains(out, rawID) {
 			t.Fatalf("exit summary leaked raw model ID %q:\n%s", rawID, out)
 		}
+	}
+}
+
+func TestFormatExitSummaryProviderAttributedUsageHotSwitch(t *testing.T) {
+	qoderLabels := map[string]string{
+		"dfmodel": "DeepSeek-Flash",
+		"auto":    "Auto",
+	}
+	resolve := func(providerName, raw string) string {
+		if providerName == "qoder-team" {
+			if mapped := lookupCatalogDisplayName(raw, qoderLabels, nil); mapped != "" {
+				return mapped
+			}
+		}
+		return strings.TrimSpace(raw)
+	}
+
+	// Same provider aliases merge, while different providers sharing a model name stay distinct.
+	entries := resolveProviderUsageDisplayNames([]ExitUsageEntry{
+		{Provider: "qoder-team", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "dfmodel", UsageTotals: oauthproxy.UsageTotals{InputTokens: 60000, OutputTokens: 1500, Requests: 3}}},
+		{Provider: "qoder-team", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "dfmodel[1m]", UsageTotals: oauthproxy.UsageTotals{InputTokens: 3500, OutputTokens: 500, Requests: 1}}},
+		{Provider: "qoder-team", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "auto", UsageTotals: oauthproxy.UsageTotals{InputTokens: 2000, OutputTokens: 300, Requests: 1}}},
+		{Provider: "cc", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "deepseek-v4.1-flash", UsageTotals: oauthproxy.UsageTotals{InputTokens: 10000, OutputTokens: 800, Requests: 2}}},
+		{Provider: "cc", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "Auto", UsageTotals: oauthproxy.UsageTotals{InputTokens: 1000, OutputTokens: 100, Requests: 1}}},
+	}, resolve)
+
+	out := FormatExitSummary(ExitSummaryInput{
+		Meta:         &ExitMeta{SessionID: "sess-hotswitch", Title: "Hot switch attribution"},
+		ProviderName: "cc",
+		DefaultModel: "deepseek-v4.1-flash",
+		ResumeCmd:    "gbx --provider cc",
+		Usage:        entries,
+	})
+	for _, want := range []string{
+		"Provider: cc (deepseek-v4.1-flash)",
+		"            qoder-team / DeepSeek-Flash: 63.5K in / 2.0K out (4 reqs)",
+		"            qoder-team / Auto: 2.0K in / 300 out (1 reqs)",
+		"            cc / deepseek-v4.1-flash: 10.0K in / 800 out (2 reqs)",
+		"            cc / Auto: 1.0K in / 100 out (1 reqs)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("hot-switch exit summary missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "dfmodel") {
+		t.Fatalf("hot-switch exit summary leaked raw dfmodel:\n%s", out)
+	}
+
+	// Single usage entry whose provider differs from final active ProviderName still renders sub-row.
+	singleDiff := FormatExitSummary(ExitSummaryInput{
+		Meta:         &ExitMeta{SessionID: "sess-diff-prov"},
+		ProviderName: "cc",
+		DefaultModel: "deepseek-v4.1-flash",
+		Usage: []ExitUsageEntry{
+			{Provider: "qoder-team", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "DeepSeek-Flash", UsageTotals: oauthproxy.UsageTotals{InputTokens: 5000, OutputTokens: 400, Requests: 2}}},
+		},
+	})
+	if !strings.Contains(singleDiff, "            qoder-team / DeepSeek-Flash: 5.0K in / 400 out (2 reqs)") {
+		t.Fatalf("expected provider attribution sub-row when single usage entry differs from active provider:\n%s", singleDiff)
 	}
 }
 

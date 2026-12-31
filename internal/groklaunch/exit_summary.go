@@ -26,13 +26,20 @@ type ExitMeta struct {
 	ModelName    string `json:"model_name,omitempty"`
 }
 
+// ExitUsageEntry pairs one model's cumulative token usage with its originating
+// provider name across hot-switches within a session.
+type ExitUsageEntry struct {
+	Provider string
+	oauthproxy.UsageModelTotals
+}
+
 // ExitSummaryInput collects everything gbx renders in its unified post-exit block.
 type ExitSummaryInput struct {
 	Meta         *ExitMeta
 	ProviderName string
 	DefaultModel string
 	ResumeCmd    string
-	Usage        []oauthproxy.UsageModelTotals
+	Usage        []ExitUsageEntry
 	LogPath      string
 	Duration     time.Duration
 }
@@ -140,7 +147,7 @@ func FormatExitSummary(in ExitSummaryInput) string {
 		}
 	}
 	if len(in.Usage) > 0 {
-		rows = append(rows, formatExitTokenRows(in.Usage)...)
+		rows = append(rows, formatExitTokenRows(in.Usage, in.ProviderName)...)
 	}
 	if resume := BuildResumeCommand(in.ResumeCmd, minimal, sessionID); resume != "" {
 		rows = append(rows, fmt.Sprintf("  Resume:   %s", resume))
@@ -162,7 +169,7 @@ func FormatExitSummary(in ExitSummaryInput) string {
 	return b.String()
 }
 
-func formatExitTokenRows(totals []oauthproxy.UsageModelTotals) []string {
+func formatExitTokenRows(totals []ExitUsageEntry, activeProvider string) []string {
 	var totalIn, totalOut, totalCacheRead, totalCacheWrite int64
 	totalReqs := 0
 	for _, entry := range totals {
@@ -187,10 +194,18 @@ func formatExitTokenRows(totals []oauthproxy.UsageModelTotals) []string {
 		line += fmt.Sprintf(" (%d %s)", totalReqs, unit)
 	}
 	rows := []string{line}
-	if len(totals) > 1 {
+	showBreakdown := len(totals) > 1 ||
+		(len(totals) == 1 &&
+			strings.TrimSpace(totals[0].Provider) != "" &&
+			strings.TrimSpace(totals[0].Provider) != strings.TrimSpace(activeProvider))
+	if showBreakdown {
 		for _, entry := range totals {
+			label := strings.TrimSpace(entry.Model)
+			if prov := strings.TrimSpace(entry.Provider); prov != "" {
+				label = prov + " / " + label
+			}
 			rows = append(rows, fmt.Sprintf("            %s: %s in / %s out (%d reqs)",
-				entry.Model,
+				label,
 				formatCompactTokens(entry.InputTokens),
 				formatCompactTokens(entry.OutputTokens),
 				entry.Requests))
@@ -246,18 +261,26 @@ func resolveExitDisplayModel(meta *ExitMeta, fallbackModel string, resolve func(
 	return strings.TrimSpace(resolve(fallbackModel))
 }
 
-func resolveUsageModelDisplayNames(totals []oauthproxy.UsageModelTotals, resolve func(string) string) []oauthproxy.UsageModelTotals {
-	if len(totals) == 0 || resolve == nil {
+func resolveProviderUsageDisplayNames(totals []ExitUsageEntry, resolve func(providerName, rawID string) string) []ExitUsageEntry {
+	if len(totals) == 0 {
 		return totals
 	}
-	out := make([]oauthproxy.UsageModelTotals, 0, len(totals))
-	indexByName := make(map[string]int, len(totals))
+	type mergeKey struct {
+		provider string
+		model    string
+	}
+	out := make([]ExitUsageEntry, 0, len(totals))
+	indexByKey := make(map[mergeKey]int, len(totals))
 	for _, entry := range totals {
-		label := strings.TrimSpace(resolve(entry.Model))
-		if label == "" {
-			label = strings.TrimSpace(entry.Model)
+		prov := strings.TrimSpace(entry.Provider)
+		label := strings.TrimSpace(entry.Model)
+		if resolve != nil {
+			if mapped := strings.TrimSpace(resolve(prov, entry.Model)); mapped != "" {
+				label = mapped
+			}
 		}
-		if idx, exists := indexByName[label]; exists {
+		key := mergeKey{provider: prov, model: label}
+		if idx, exists := indexByKey[key]; exists {
 			out[idx].InputTokens += entry.InputTokens
 			out[idx].OutputTokens += entry.OutputTokens
 			out[idx].CacheReadTokens += entry.CacheReadTokens
@@ -265,9 +288,28 @@ func resolveUsageModelDisplayNames(totals []oauthproxy.UsageModelTotals, resolve
 			out[idx].Requests += entry.Requests
 			continue
 		}
-		indexByName[label] = len(out)
+		indexByKey[key] = len(out)
+		entry.Provider = prov
 		entry.Model = label
 		out = append(out, entry)
+	}
+	return out
+}
+
+func resolveUsageModelDisplayNames(totals []oauthproxy.UsageModelTotals, resolve func(string) string) []oauthproxy.UsageModelTotals {
+	if len(totals) == 0 || resolve == nil {
+		return totals
+	}
+	entries := make([]ExitUsageEntry, 0, len(totals))
+	for _, t := range totals {
+		entries = append(entries, ExitUsageEntry{UsageModelTotals: t})
+	}
+	resolved := resolveProviderUsageDisplayNames(entries, func(_ string, rawID string) string {
+		return resolve(rawID)
+	})
+	out := make([]oauthproxy.UsageModelTotals, 0, len(resolved))
+	for _, e := range resolved {
+		out = append(out, e.UsageModelTotals)
 	}
 	return out
 }

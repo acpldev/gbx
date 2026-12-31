@@ -73,6 +73,33 @@ func (l *Launch) UsageSnapshot() []oauthproxy.UsageModelTotals {
 	return nil
 }
 
+// ProviderUsageSnapshot returns cumulative per-(provider, model) token totals
+// across the session, including any providers switched in or out through Control.
+func (l *Launch) ProviderUsageSnapshot() []ExitUsageEntry {
+	if l == nil {
+		return nil
+	}
+	if l.Control != nil {
+		return l.Control.ProviderUsageSnapshot()
+	}
+	if l.Session != nil {
+		raw := usageSnapshot(l.Session.Runtime)
+		if len(raw) == 0 {
+			return nil
+		}
+		provName := strings.TrimSpace(l.Session.Provider.Name)
+		out := make([]ExitUsageEntry, 0, len(raw))
+		for _, entry := range raw {
+			out = append(out, ExitUsageEntry{
+				Provider:         provName,
+				UsageModelTotals: entry,
+			})
+		}
+		return out
+	}
+	return nil
+}
+
 // Command returns a Grok Build process using this launch's path and env.
 // Extra args are passed verbatim. Stdio is left unset.
 func (l *Launch) Command(args ...string) *exec.Cmd {
@@ -1046,14 +1073,16 @@ func RunWithOptions(grokPath string, p provider.Provider, opts PrepareOptions, a
 
 	if !quiet {
 		exitMeta := ReadExitMetaFile(exitMetaPath)
-		resolveModel := func(rawID string) string {
+		resolveModelForProvider := func(providerName, rawID string) string {
 			if launch.Control != nil {
-				return launch.Control.DisplayModelName(rawID)
+				return launch.Control.DisplayModelNameForProvider(providerName, rawID)
 			}
 			return resolveLaunchDisplayModelName(p, launch.Session, rawID)
 		}
-		displayModel := resolveExitDisplayModel(exitMeta, finalModel, resolveModel)
-		usageTotals := resolveUsageModelDisplayNames(launch.UsageSnapshot(), resolveModel)
+		displayModel := resolveExitDisplayModel(exitMeta, finalModel, func(rawID string) string {
+			return resolveModelForProvider(finalProvider, rawID)
+		})
+		usageTotals := resolveProviderUsageDisplayNames(launch.ProviderUsageSnapshot(), resolveModelForProvider)
 		if summary := FormatExitSummary(ExitSummaryInput{
 			Meta:         exitMeta,
 			ProviderName: finalProvider,
