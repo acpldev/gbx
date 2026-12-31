@@ -8,9 +8,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/acpldev/gbx/internal/locale"
+	"github.com/acpldev/gbx/internal/oauthproxy"
 	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/runtimelog"
 )
 
 func TestConfigOverlayConfinesAllowedModelsAndSubagentInheritance(t *testing.T) {
@@ -263,6 +266,99 @@ func TestBuildGrokProcessEnvInjectsAndScrubsGBXProviderName(t *testing.T) {
 	nativeGot := envMap(NativeBrowserEnv([]string{"PATH=/usr/bin", "GBX_PROVIDER_NAME=ambient-stale"}, "ask"))
 	if nativeGot["GBX_PROVIDER_NAME"] != "" {
 		t.Fatalf("NativeBrowserEnv leaked GBX_PROVIDER_NAME=%q", nativeGot["GBX_PROVIDER_NAME"])
+	}
+}
+
+func TestResolvePairedRuntimeDebugLog(t *testing.T) {
+	logDir := t.TempDir()
+	baseTemplate := filepath.Join(logDir, runtimelog.DefaultLogName)
+	t.Setenv("GBX_LOG_FILE", baseTemplate)
+	t.Setenv("GBX_DEBUG_LOG", "")
+
+	origLevel := oauthproxy.CurrentLogLevel()
+	t.Cleanup(func() { oauthproxy.ConfigureLogLevel(origLevel) })
+
+	// 1. LogLevelOff and LogLevelInfo never inject GBX_GROK_DEBUG_LOG.
+	for _, lvl := range []oauthproxy.LogLevel{oauthproxy.LogLevelOff, oauthproxy.LogLevelInfo} {
+		oauthproxy.ConfigureLogLevel(lvl)
+		if path, inject := resolvePairedRuntimeDebugLog(nil, nil, "grok_abc123", false); path != "" || inject {
+			t.Fatalf("level %q: got (%q, %v), want (\"\", false)", lvl, path, inject)
+		}
+	}
+
+	// 2. LogLevelDebug on non-browser launch injects paired runtime path matching PruneSessionLogs.
+	oauthproxy.ConfigureLogLevel(oauthproxy.LogLevelDebug)
+	path, inject := resolvePairedRuntimeDebugLog(nil, nil, "grok_abc123", false)
+	wantPath := filepath.Join(logDir, "gbx-debug-runtime-grok_abc123.log")
+	if !inject || path != wantPath {
+		t.Fatalf("debug paired path = (%q, %v), want (%q, true)", path, inject, wantPath)
+	}
+	// Verify PruneLogDir recognizes and prunes the paired filename (prefix "gbx-debug", ext ".log").
+	if err := os.WriteFile(path, []byte("runtime log"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runtimelog.PruneLogDir(logDir, "gbx-debug", time.Hour, 0, time.Now())
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected PruneLogDir to match and remove %q, stat err=%v", path, err)
+	}
+
+	// 3. Browser launches do not inject paired CLI debug log.
+	if bPath, bInject := resolvePairedRuntimeDebugLog(nil, nil, "grok_abc123", true); bPath != "" || bInject {
+		t.Fatalf("browser launch: got (%q, %v), want (\"\", false)", bPath, bInject)
+	}
+
+	// 4. Explicit user GBX_GROK_DEBUG_LOG path or bool, or GBX_GROK_LOG_FILE, is never overridden.
+	customPath := filepath.Join(logDir, "custom-runtime.log")
+	if gotPath, gotInject := resolvePairedRuntimeDebugLog([]string{"GBX_GROK_DEBUG_LOG=" + customPath}, nil, "grok_abc123", false); gotInject || gotPath != customPath {
+		t.Fatalf("explicit GBX_GROK_DEBUG_LOG path: got (%q, %v), want (%q, false)", gotPath, gotInject, customPath)
+	}
+	if gotPath, gotInject := resolvePairedRuntimeDebugLog([]string{"GBX_GROK_DEBUG_LOG=0"}, nil, "grok_abc123", false); gotInject || gotPath != "" {
+		t.Fatalf("explicit GBX_GROK_DEBUG_LOG=0: got (%q, %v), want (\"\", false)", gotPath, gotInject)
+	}
+	if gotPath, gotInject := resolvePairedRuntimeDebugLog([]string{"GBX_GROK_DEBUG_LOG=1"}, nil, "grok_abc123", false); gotInject || gotPath != "" {
+		t.Fatalf("explicit GBX_GROK_DEBUG_LOG=1: got (%q, %v), want (\"\", false)", gotPath, gotInject)
+	}
+	if gotPath, gotInject := resolvePairedRuntimeDebugLog([]string{"GBX_GROK_DEBUG_LOG=false", "GBX_GROK_LOG_FILE=" + customPath}, nil, "grok_abc123", false); gotInject || gotPath != "" {
+		t.Fatalf("explicit GBX_GROK_DEBUG_LOG=false with GBX_GROK_LOG_FILE: got (%q, %v), want (\"\", false)", gotPath, gotInject)
+	}
+	if gotPath, gotInject := resolvePairedRuntimeDebugLog(nil, map[string]string{"GBX_GROK_LOG_FILE": customPath}, "grok_abc123", false); gotInject || gotPath != customPath {
+		t.Fatalf("explicit provider GBX_GROK_LOG_FILE: got (%q, %v), want (%q, false)", gotPath, gotInject, customPath)
+	}
+
+	// 5. Unprefixed ambient GROK_DEBUG_LOG / GROK_LOG_FILE are scrubbed from child env,
+	// while GBX_GROK_DEBUG_LOG / GBX_GROK_LOG_FILE pass through untouched.
+	if !ReservedEnvKey("GROK_DEBUG_LOG") || !ReservedEnvKey("GROK_LOG_FILE") {
+		t.Fatal("unprefixed GROK_DEBUG_LOG and GROK_LOG_FILE must be in reservedEnv")
+	}
+	if ReservedEnvKey("GBX_GROK_DEBUG_LOG") || ReservedEnvKey("GBX_GROK_LOG_FILE") {
+		t.Fatal("GBX_GROK_DEBUG_LOG and GBX_GROK_LOG_FILE must remain user-overridable")
+	}
+	childEnv := buildGrokProcessEnv(
+		[]string{
+			"GROK_DEBUG_LOG=/ambient/official.log",
+			"GROK_LOG_FILE=/ambient/official-file.log",
+			"GBX_GROK_DEBUG_LOG=" + customPath,
+		},
+		provider.Provider{
+			Name:     "debug-prov",
+			Endpoint: "http://127.0.0.1:4321/v1",
+			APIKey:   "sk-session",
+			Env:      map[string]string{"GBX_GROK_LOG_FILE": customPath},
+		},
+		"",
+		"",
+	)
+	child := make(map[string]string, len(childEnv))
+	for _, entry := range childEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			child[k] = v
+		}
+	}
+	if child["GROK_DEBUG_LOG"] != "" || child["GROK_LOG_FILE"] != "" {
+		t.Fatalf("expected unprefixed GROK_DEBUG_LOG/GROK_LOG_FILE scrubbed, got %q / %q", child["GROK_DEBUG_LOG"], child["GROK_LOG_FILE"])
+	}
+	if child["GBX_GROK_DEBUG_LOG"] != customPath || child["GBX_GROK_LOG_FILE"] != customPath {
+		t.Fatalf("expected explicit GBX_GROK_DEBUG_LOG/GBX_GROK_LOG_FILE preserved, got %q / %q", child["GBX_GROK_DEBUG_LOG"], child["GBX_GROK_LOG_FILE"])
 	}
 }
 

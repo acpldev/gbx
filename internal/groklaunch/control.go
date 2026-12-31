@@ -126,8 +126,9 @@ type ProxyStatusResponse struct {
 
 // LogStateResponse is returned by GET / POST /gbx/v1/log.
 type LogStateResponse struct {
-	Level string `json:"level"`
-	Path  string `json:"path,omitempty"`
+	Level       string `json:"level"`
+	Path        string `json:"path,omitempty"`
+	RuntimePath string `json:"runtime_path,omitempty"`
 }
 
 // SetLogLevelRequest is accepted by POST /gbx/v1/log.
@@ -216,6 +217,7 @@ type ControlGateway struct {
 	mcpHandler     http.Handler
 	builtinMCPName string
 	sessionName    string
+	runtimeLogPath string
 
 	mu                  sync.RWMutex
 	switchMu            sync.Mutex
@@ -258,6 +260,7 @@ type ControlOptions struct {
 	MCPHandler        http.Handler
 	BuiltinMCPName    string
 	SessionName       string
+	RuntimeLogPath    string
 }
 
 // StartControlGateway starts a per-session loopback control gateway wrapping session.
@@ -317,6 +320,7 @@ func StartControlGateway(configured provider.Provider, session *providersession.
 		mcpHandler:        opt.MCPHandler,
 		builtinMCPName:    builtinMCPName,
 		sessionName:       sessionName,
+		runtimeLogPath:    strings.TrimSpace(opt.RuntimeLogPath),
 		session:           session,
 		configured:        configured.Clone(),
 		initialProvider:   configured.Name,
@@ -1229,7 +1233,7 @@ func (g *ControlGateway) resolveActiveWireModel(requested string) string {
 }
 
 // LogState returns the current live session log level ("off"|"info"|"debug")
-// and active log file path.
+// and active log file path (plus any paired runtime debug log path).
 func (g *ControlGateway) LogState() LogStateResponse {
 	if g == nil || g.getLogState == nil {
 		return LogStateResponse{Level: "off"}
@@ -1239,7 +1243,11 @@ func (g *ControlGateway) LogState() LogStateResponse {
 	if level == "" {
 		level = "off"
 	}
-	return LogStateResponse{Level: level, Path: strings.TrimSpace(path)}
+	return LogStateResponse{
+		Level:       level,
+		Path:        strings.TrimSpace(path),
+		RuntimePath: g.runtimeLogPath,
+	}
 }
 
 // SetLogLevel dynamically toggles live session logging ("off"|"info"|"debug",
@@ -1259,7 +1267,11 @@ func (g *ControlGateway) SetLogLevel(rawLevel string) (LogStateResponse, error) 
 	if err != nil {
 		return LogStateResponse{}, &controlHTTPError{status: http.StatusInternalServerError, msg: err.Error()}
 	}
-	return LogStateResponse{Level: level, Path: strings.TrimSpace(path)}, nil
+	return LogStateResponse{
+		Level:       level,
+		Path:        strings.TrimSpace(path),
+		RuntimePath: g.runtimeLogPath,
+	}, nil
 }
 
 func (g *ControlGateway) handleSetLogLevel(w http.ResponseWriter, r *http.Request) {

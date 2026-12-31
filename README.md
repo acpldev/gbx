@@ -121,7 +121,7 @@ gbx doctor                         # 只读体检；加 --probe 才会逐个测�
   - `/session-info` 在基础会话信息外补充当前 `gbx` `Provider`、`Plan`、运行时计算的 `Cache Hit` 与 `GBX Proxy Log` 路径。
 - **`/helper-model [show|clear|<role> <model|clear>|<model>] [--save]`**（按角色辅助模型路由）：
   - 运行时为每次推理请求自动附带 `x-gbx-role` 头（`main` / `summary` / `compact` / `classifier` / `subagent`）。代理将 `summary`、`compact`、`classifier` 路由至对应 `helperModels.<role>`（未设时回退全局 `helperModel`），`subagent` 仅在显式绑定 `helperModels.subagent` 时覆盖，`main` 永不改写。
-- **`/log [on|off|info|debug|path]`**：动态查看或切换当前会话的代理日志级别（`on` 为 `debug` 别名）与路径，无需重启会话（原 `/transcript` 保持不变）。
+- **`/log [on|off|info|debug|path]`**：动态查看或切换当前会话的代理日志级别（`on` 为 `debug` 别名）与路径，无需重启会话（原 `/transcript` 保持不变）；以 `logLevel: debug` 启动时，`gbx` 还会自动配对运行时调试日志（`GBX_GROK_DEBUG_LOG=~/.gbx/logs/gbx-debug-runtime-grok_<id>.log`，保留用户显式覆盖并随 `PruneSessionLogs` 自动清理）。
 - **上下文窗口与多模态切换护栏**：在活跃会话执行 `/model` 或 `/provider` 切换前，自动校验当前上下文是否达到目标模型窗口阈值（默认 `85%`）以及目标模型是否支持当前会话中的图片；触发时弹出护栏提供 **先压缩再切换**（自动 `/compact` 后接续切换）、**直接切换** 或 **取消**。
 - **实时重试进度、缓存命中率与限流恢复**：
   - 回合运行期间按 1 秒轮询 `GET /gbx/v1/status`（空闲时零轮询），在加载动画中实时显示代理重试或切号状态（代理响应附带 `X-GBX-Retry-Count`）；命中 Prompt Cache 时由运行时直接计算命中率并在状态栏（`缓存 N%` / `cache N%`）、`/usage` 与 `/session-info` 中展示。
@@ -139,6 +139,7 @@ gbx doctor                         # 只读体检；加 --probe 才会逐个测�
   Tokens:   12.4K in (4.0K cached) · 2.5K out (3 reqs)
   Resume:   gbx --resume <id>
   Log:      ~/.gbx/logs/gbx-debug-grok_<id>.log
+  Runtime:  ~/.gbx/logs/gbx-debug-runtime-grok_<id>.log   # 仅 debug 调试会话且运行时写入后显示
 ────────────────────────────────────────────────────────
 ```
 
@@ -365,7 +366,7 @@ Managed `gbx-runtime-gb` launches connect to `gbx`'s `127.0.0.1` `ControlGateway
   - `/session-info` augments session metadata with active `gbx` `Provider`, `Plan`, runtime-computed `Cache Hit`, and `GBX Proxy Log`.
 - **`/helper-model [show|clear|<role> <model|clear>|<model>] [--save]`** (per-role helper routing):
   - The runtime tags outgoing requests with `x-gbx-role` (`main`, `summary`, `compact`, `classifier`, `subagent`). `ControlGateway` routes `summary`, `compact`, and `classifier` to `helperModels.<role>` (falling back to global `helperModel`), routes `subagent` only when `helperModels.subagent` is explicitly set, and never rewrites `main`.
-- **`/log [on|off|info|debug|path]`**: inspects or dynamically toggles live proxy session logging (`on` aliases `debug`) without restarting (`/transcript` remains canonical).
+- **`/log [on|off|info|debug|path]`**: inspects or dynamically toggles live proxy session logging (`on` aliases `debug`) without restarting (`/transcript` remains canonical); when launched with `logLevel: debug`, `gbx` automatically pairs a runtime debug log (`GBX_GROK_DEBUG_LOG=~/.gbx/logs/gbx-debug-runtime-grok_<id>.log`, respecting explicit user overrides and pruned alongside proxy logs).
 - **Context-window & modality switch guard**: before `/model` or `/provider` switches in an active session, checks current context usage against the target model's threshold (default `85%`) and image-modality compatibility; when triggered, prompts with **Compact then switch** (auto-resuming after `/compact`), **Switch anyway**, or **Cancel**.
 - **Live retry spinner, prompt cache hit pill & 429/quota/401 recovery**:
   - Polls `GET /gbx/v1/status` every 1s only while a turn is running (zero idle polling) to surface proxy `retrying` / `switching_account` progress in the turn spinner (proxied responses also attach `X-GBX-Retry-Count`); prompt cache hit rates (>0%) are computed directly by the runtime and shown in the status bar (`cache N%` / `缓存 N%`), `/usage`, and `/session-info`.
@@ -383,6 +384,7 @@ The legacy pre-launch `Using provider ...` stderr banner is removed. On quit, `g
   Tokens:   12.4K in (4.0K cached) · 2.5K out (3 reqs)
   Resume:   gbx --resume <id>
   Log:      ~/.gbx/logs/gbx-debug-grok_<id>.log
+  Runtime:  ~/.gbx/logs/gbx-debug-runtime-grok_<id>.log   # shown on debug sessions when written by runtime
 ────────────────────────────────────────────────────────
 ```
 

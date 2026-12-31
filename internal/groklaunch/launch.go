@@ -32,6 +32,7 @@ type Launch struct {
 	Path            string
 	AuthPath        string
 	DefaultModel    string
+	RuntimeLogPath  string
 	Env             []string
 	Session         *providersession.Session
 	Control         *ControlGateway
@@ -336,6 +337,8 @@ var reservedEnv = map[string]struct{}{
 	"GROK_SESSION_SUMMARY_MODEL":    {},
 	"GROK_PROMPT_SUGGESTIONS_MODEL": {},
 	"GROK_XAI_API_BASE_URL":         {},
+	"GROK_DEBUG_LOG":                {},
+	"GROK_LOG_FILE":                 {},
 }
 
 // gbxSideCallDefaults turns off Grok Build helper requests that would bill
@@ -830,6 +833,8 @@ func buildLaunchFromSessionWithOptions(grokPath string, configured provider.Prov
 		return nil, fmt.Errorf("create grok auth file: %w", err)
 	}
 
+	runtimeLogPath, injectRuntimeDebugLog := resolvePairedRuntimeDebugLog(env, resolved.Env, opts.SessionName, opts.Browser)
+
 	var control *ControlGateway
 	var controlBaseURL string
 	var builtinMCPURL string
@@ -839,6 +844,7 @@ func buildLaunchFromSessionWithOptions(grokPath string, configured provider.Prov
 			MCPHandler:     opts.MCPHandler,
 			BuiltinMCPName: opts.BuiltinMCPName,
 			SessionName:    opts.SessionName,
+			RuntimeLogPath: runtimeLogPath,
 		})
 		if gwErr != nil {
 			_ = os.Remove(authPath)
@@ -853,15 +859,93 @@ func buildLaunchFromSessionWithOptions(grokPath string, configured provider.Prov
 		resolved.APIKey = gw.APIKey()
 	}
 
+	childEnv := WithNoUpdateEnv(buildGrokProcessEnvWithBuiltinMCP(env, resolved, configJSON, authPath, controlBaseURL, opts.ResumeCmd, builtinMCPURL, builtinMCPName))
+	if injectRuntimeDebugLog && runtimeLogPath != "" {
+		childEnv = withEnvEntry(childEnv, "GBX_GROK_DEBUG_LOG", runtimeLogPath)
+	}
+
 	return &Launch{
 		Path:            grokPath,
 		AuthPath:        authPath,
 		DefaultModel:    defaultModel,
-		Env:             WithNoUpdateEnv(buildGrokProcessEnvWithBuiltinMCP(env, resolved, configJSON, authPath, controlBaseURL, opts.ResumeCmd, builtinMCPURL, builtinMCPName)),
+		RuntimeLogPath:  runtimeLogPath,
+		Env:             childEnv,
 		Session:         session,
 		Control:         control,
 		borrowedSession: borrowed,
 	}, nil
+}
+
+func resolvePairedRuntimeDebugLog(inherited []string, providerEnv map[string]string, sessionName string, browser bool) (path string, inject bool) {
+	if browser || oauthproxy.CurrentLogLevel() != oauthproxy.LogLevelDebug {
+		return "", false
+	}
+	explicitDebug := effectiveLaunchEnvValue(inherited, providerEnv, "GBX_GROK_DEBUG_LOG")
+	explicitFile := effectiveLaunchEnvValue(inherited, providerEnv, "GBX_GROK_LOG_FILE")
+	if explicitDebug != "" || explicitFile != "" {
+		if isDebugLogFalseToken(explicitDebug) {
+			return "", false
+		}
+		if explicitDebug != "" && !isDebugLogBoolToken(explicitDebug) {
+			return explicitDebug, false
+		}
+		if explicitFile != "" {
+			return explicitFile, false
+		}
+		return "", false
+	}
+	paired := oauthproxy.SessionLogPath("runtime-" + strings.TrimSpace(sessionName))
+	if strings.TrimSpace(paired) == "" {
+		return "", false
+	}
+	if dir := filepath.Dir(paired); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	return paired, true
+}
+
+func effectiveLaunchEnvValue(inherited []string, providerEnv map[string]string, targetKey string) string {
+	val := ""
+	for _, entry := range inherited {
+		if k, v, ok := strings.Cut(entry, "="); ok && sameEnvKey(k, targetKey) {
+			val = strings.TrimSpace(v)
+		}
+	}
+	for k, v := range providerEnv {
+		if sameEnvKey(k, targetKey) {
+			val = strings.TrimSpace(v)
+		}
+	}
+	return val
+}
+
+func isDebugLogFalseToken(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "false", "no", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDebugLogBoolToken(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "1", "true", "false", "yes", "no", "on", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+func withEnvEntry(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok && sameEnvKey(k, key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, key+"="+value)
 }
 
 var allowedBrowserGrokEnv = map[string]struct{}{
@@ -1048,13 +1132,20 @@ func RunWithOptions(grokPath string, p provider.Provider, opts PrepareOptions, a
 		displayModel := resolveExitDisplayModel(exitMeta, finalModel, func(rawID string) string {
 			return resolveModelForProvider(finalProvider, rawID)
 		})
+		runtimeLogPath := ""
+		if candidate := strings.TrimSpace(launch.RuntimeLogPath); candidate != "" {
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				runtimeLogPath = candidate
+			}
+		}
 		if summary := FormatExitSummary(ExitSummaryInput{
-			Meta:         exitMeta,
-			ProviderName: finalProvider,
-			DefaultModel: displayModel,
-			ResumeCmd:    finalResumeCmd,
-			LogPath:      oauthproxy.LogFilePath(),
-			Duration:     time.Since(start),
+			Meta:           exitMeta,
+			ProviderName:   finalProvider,
+			DefaultModel:   displayModel,
+			ResumeCmd:      finalResumeCmd,
+			LogPath:        oauthproxy.LogFilePath(),
+			RuntimeLogPath: runtimeLogPath,
+			Duration:       time.Since(start),
 		}); summary != "" {
 			fmt.Fprint(os.Stderr, summary)
 		}

@@ -1127,6 +1127,7 @@ func TestControlGatewayStatusRetryHeadersAndLogAPI(t *testing.T) {
 	gw, err := StartControlGateway(provA, sess, "m1", ControlOptions{
 		LoadConfig:     func() (*provider.Config, error) { return cfg, nil },
 		PrepareSession: providersession.Prepare,
+		RuntimeLogPath: "/tmp/fake-gbx-runtime-session.log",
 		GetLogState: func() (string, string) {
 			logMu.Lock()
 			defer logMu.Unlock()
@@ -1274,11 +1275,11 @@ func TestControlGatewayStatusRetryHeadersAndLogAPI(t *testing.T) {
 	}
 
 	r0, l0 := logReq(http.MethodGet, "")
-	if r0.StatusCode != http.StatusOK || l0.Level != "off" || l0.Path != "" {
+	if r0.StatusCode != http.StatusOK || l0.Level != "off" || l0.Path != "" || l0.RuntimePath != "/tmp/fake-gbx-runtime-session.log" {
 		t.Fatalf("initial /log = %d %+v", r0.StatusCode, l0)
 	}
 	rOn, lOn := logReq(http.MethodPost, `{"level":"on"}`)
-	if rOn.StatusCode != http.StatusOK || lOn.Level != "debug" || lOn.Path != "/tmp/fake-gbx-session.log" {
+	if rOn.StatusCode != http.StatusOK || lOn.Level != "debug" || lOn.Path != "/tmp/fake-gbx-session.log" || lOn.RuntimePath != "/tmp/fake-gbx-runtime-session.log" {
 		t.Fatalf("POST /log on = %d %+v", rOn.StatusCode, lOn)
 	}
 	rInfo, lInfo := logReq(http.MethodPost, `{"level":"info"}`)
@@ -1292,6 +1293,15 @@ func TestControlGatewayStatusRetryHeadersAndLogAPI(t *testing.T) {
 	rBad, _ := logReq(http.MethodPost, `{"level":"verbose"}`)
 	if rBad.StatusCode != http.StatusBadRequest {
 		t.Fatalf("POST /log invalid status = %d, want 400", rBad.StatusCode)
+	}
+
+	// Verify LogStateResponse omits runtime_path when RuntimeLogPath is empty.
+	rawEmpty, err := json.Marshal(LogStateResponse{Level: "info", Path: "/tmp/fake.log"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawEmpty), "runtime_path") {
+		t.Fatalf("expected empty RuntimePath to be omitted from JSON, got %s", rawEmpty)
 	}
 }
 

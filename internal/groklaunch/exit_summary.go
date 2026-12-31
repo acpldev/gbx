@@ -52,12 +52,13 @@ type ExitMeta struct {
 
 // ExitSummaryInput collects everything gbx renders in its unified post-exit block.
 type ExitSummaryInput struct {
-	Meta         *ExitMeta
-	ProviderName string
-	DefaultModel string
-	ResumeCmd    string
-	LogPath      string
-	Duration     time.Duration
+	Meta           *ExitMeta
+	ProviderName   string
+	DefaultModel   string
+	ResumeCmd      string
+	LogPath        string
+	RuntimeLogPath string
+	Duration       time.Duration
 }
 
 // CreateExitMetaFile reserves a unique mode-0600 temp file path for the child
@@ -161,7 +162,8 @@ func FormatExitSummary(in ExitSummaryInput) string {
 		}
 	}
 	logPath := strings.TrimSpace(in.LogPath)
-	if sessionID == "" && usage == nil && logPath == "" {
+	runtimeLogPath := strings.TrimSpace(in.RuntimeLogPath)
+	if sessionID == "" && usage == nil && logPath == "" && runtimeLogPath == "" {
 		return ""
 	}
 
@@ -184,6 +186,9 @@ func FormatExitSummary(in ExitSummaryInput) string {
 	}
 	if logPath != "" {
 		rows = append(rows, fmt.Sprintf("  Log:      %s", logPath))
+	}
+	if runtimeLogPath != "" {
+		rows = append(rows, fmt.Sprintf("  Runtime:  %s", runtimeLogPath))
 	}
 	if len(rows) == 0 {
 		return ""

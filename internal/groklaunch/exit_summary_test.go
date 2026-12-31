@@ -10,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/acpldev/gbx/internal/oauthproxy"
 	"github.com/acpldev/gbx/internal/provider"
+	"github.com/acpldev/gbx/internal/runtimelog"
 )
 
 func TestExitMetaFileRoundTripWithRuntimeUsage(t *testing.T) {
@@ -80,24 +82,31 @@ func TestFormatExitSummaryUnifiedOutput(t *testing.T) {
 				},
 			},
 		},
-		ProviderName: "qoder-demo",
-		DefaultModel: "Auto",
-		ResumeCmd:    "gbx",
-		LogPath:      "/tmp/gbx-debug.log",
+		ProviderName:   "qoder-demo",
+		DefaultModel:   "Auto",
+		ResumeCmd:      "gbx",
+		LogPath:        "/tmp/gbx-debug.log",
+		RuntimeLogPath: "/tmp/gbx-debug-runtime.log",
 	})
 	if !strings.HasPrefix(out, "── gbx ──") {
 		t.Fatalf("exit summary must start immediately without leading blank line, got:\n%q", out)
 	}
 	for _, want := range []string{
-		"Title:    Refactor provider picker",
-		"Provider: qoder-demo (Auto)",
-		"Tokens:   585.8K in (453.2K cached) · 5.6K out (10 reqs)",
-		"Resume:   gbx --resume 01a2ca30-f056-7580-a115-f25e420c9a1e",
-		"Log:      /tmp/gbx-debug.log",
+		"  Title:    Refactor provider picker\n",
+		"  Provider: qoder-demo (Auto)\n",
+		"  Tokens:   585.8K in (453.2K cached) · 5.6K out (10 reqs)\n",
+		"  Resume:   gbx --resume 01a2ca30-f056-7580-a115-f25e420c9a1e\n",
+		"  Log:      /tmp/gbx-debug.log\n",
+		"  Runtime:  /tmp/gbx-debug-runtime.log\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("exit summary missing %q:\n%s", want, out)
 		}
+	}
+	// RuntimeLogPath alone is also sufficient to render an exit summary.
+	runtimeOnly := FormatExitSummary(ExitSummaryInput{RuntimeLogPath: "/tmp/gbx-debug-runtime.log"})
+	if !strings.Contains(runtimeOnly, "  Runtime:  /tmp/gbx-debug-runtime.log\n") {
+		t.Fatalf("expected runtime-only exit summary, got:\n%s", runtimeOnly)
 	}
 	// Single model matching active provider omits redundant breakdown row.
 	if strings.Contains(out, "qoder-demo / Auto:") {
@@ -349,5 +358,125 @@ exit 0
 	}
 	if strings.Contains(stderrText, "dfmodel") {
 		t.Fatalf("stderr leaked raw model ID dfmodel:\n%s", stderrText)
+	}
+}
+
+func TestRunWithOptionsDebugPairsRuntimeLogInExitSummary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires POSIX sh")
+	}
+	fakeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m1","object":"model"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(fakeUpstream.Close)
+
+	logDir := t.TempDir()
+	t.Setenv("GBX_LOG_FILE", filepath.Join(logDir, runtimelog.DefaultLogName))
+	t.Setenv("GBX_DEBUG_LOG", "")
+	t.Setenv("GBX_GROK_DEBUG_LOG", "")
+	t.Setenv("GBX_GROK_LOG_FILE", "")
+
+	origLevel := oauthproxy.CurrentLogLevel()
+	oauthproxy.ConfigureLogLevel(oauthproxy.LogLevelDebug)
+	t.Cleanup(func() {
+		oauthproxy.CloseLog()
+		oauthproxy.ConfigureLogLevel(origLevel)
+	})
+
+	scriptPath := filepath.Join(t.TempDir(), "fake-grok-debug")
+	script := `#!/bin/sh
+if [ -n "$GBX_GROK_DEBUG_LOG" ]; then
+  printf 'runtime debug event\n' >> "$GBX_GROK_DEBUG_LOG"
+fi
+if [ -n "$GBX_EXIT_META_FILE" ]; then
+  printf '{"session_id":"sess-debug-pair","title":"Debug Pair"}\n' > "$GBX_EXIT_META_FILE"
+fi
+exit 0
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	origStderr := os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wPipe
+	defer func() { os.Stderr = origStderr }()
+
+	prov := provider.Provider{
+		Name:     "debug-prov",
+		Type:     "openai",
+		Endpoint: fakeUpstream.URL + "/v1",
+		APIKey:   "test-key",
+		Model:    "m1",
+	}
+	runErr := RunWithOptions(scriptPath, prov, PrepareOptions{
+		SessionName:   "grok_pairtest",
+		Profile:       t.TempDir(),
+		ResumeCmd:     "gbx",
+		EnableControl: true,
+	}, nil)
+	_ = wPipe.Close()
+	os.Stderr = origStderr
+	captured, readErr := io.ReadAll(rPipe)
+	_ = rPipe.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if runErr != nil {
+		t.Fatalf("RunWithOptions: %v (stderr=%s)", runErr, captured)
+	}
+
+	wantProxyLog := filepath.Join(logDir, "gbx-debug-grok_pairtest.log")
+	wantRuntimeLog := filepath.Join(logDir, "gbx-debug-runtime-grok_pairtest.log")
+	stderrText := string(captured)
+	wantBlock := "  Log:      " + wantProxyLog + "\n  Runtime:  " + wantRuntimeLog + "\n"
+	if !strings.Contains(stderrText, wantBlock) {
+		t.Fatalf("exit summary missing aligned Log/Runtime block %q:\n%s", wantBlock, stderrText)
+	}
+	if got, err := os.ReadFile(wantRuntimeLog); err != nil || !strings.Contains(string(got), "runtime debug event") {
+		t.Fatalf("paired runtime debug log not written: err=%v content=%q", err, got)
+	}
+
+	// When runtime exits before creating the paired debug log file, Runtime: must be omitted.
+	noWriteScript := filepath.Join(t.TempDir(), "fake-grok-nowrite")
+	if err := os.WriteFile(noWriteScript, []byte("#!/bin/sh\nif [ -n \"$GBX_EXIT_META_FILE\" ]; then\n  printf '{\"session_id\":\"sess-nowrite\"}\\n' > \"$GBX_EXIT_META_FILE\"\nfi\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rPipe2, wPipe2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wPipe2
+	runErr2 := RunWithOptions(noWriteScript, prov, PrepareOptions{
+		SessionName:   "grok_nowritetest",
+		Profile:       t.TempDir(),
+		ResumeCmd:     "gbx",
+		EnableControl: true,
+	}, nil)
+	_ = wPipe2.Close()
+	os.Stderr = origStderr
+	captured2, readErr2 := io.ReadAll(rPipe2)
+	_ = rPipe2.Close()
+	if readErr2 != nil {
+		t.Fatal(readErr2)
+	}
+	if runErr2 != nil {
+		t.Fatalf("RunWithOptions (nowrite): %v (stderr=%s)", runErr2, captured2)
+	}
+	stderr2 := string(captured2)
+	wantProxyLog2 := filepath.Join(logDir, "gbx-debug-grok_nowritetest.log")
+	if !strings.Contains(stderr2, "  Log:      "+wantProxyLog2+"\n") {
+		t.Fatalf("nowrite exit summary missing Log row:\n%s", stderr2)
+	}
+	if strings.Contains(stderr2, "  Runtime:") {
+		t.Fatalf("nowrite exit summary must omit Runtime row when file does not exist:\n%s", stderr2)
 	}
 }
