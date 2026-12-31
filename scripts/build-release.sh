@@ -20,17 +20,26 @@ fi
 if [[ -n "${GOOGLE_OAUTH_CLIENT_SECRET:-}" ]]; then
   LDFLAGS="$LDFLAGS -X github.com/acpldev/gbx/internal/cloudsync.googleOAuthClientSecret=$GOOGLE_OAUTH_CLIENT_SECRET"
 fi
-# GROK_VERSION / GROK_SHA256: the open-source upstream runtime this gbx pins, as
-# published in the gbx-runtime-<commit> release (see scripts/build-grok.sh).
-# gbx downloads and verifies it on first use; without them gbx uses a system
-# Grok Build.
+# GROK_TAG / GROK_VERSION / GROK_REVISION / GROK_SHA256: the open-source runtime
+# release this gbx pins, published by haiboyuwen/gbx-runtime-gb (see
+# third_party/grok-build/VERSION). gbx downloads and verifies it on first use;
+# without them gbx uses a system Grok Build.
 root="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ -n "${GROK_SHA256:-}" ]]; then
   [[ "$GROK_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "GROK_SHA256 must be a sha256 hex digest" >&2; exit 1; }
   : "${GROK_VERSION:?GROK_VERSION is required with GROK_SHA256}"
-  revision="$(tr -d '[:space:]' < "$root/third_party/grok-build/REVISION")"
+  : "${GROK_REVISION:?GROK_REVISION is required with GROK_SHA256}"
+  [[ "$GROK_REVISION" =~ ^[0-9a-f]{40}$ ]] || { echo "GROK_REVISION must be a 40-char git commit SHA" >&2; exit 1; }
+  grok_tag="${GROK_TAG:-}"
+  if [[ -z "$grok_tag" && -f "$root/third_party/grok-build/VERSION" ]]; then
+    grok_tag="$(tr -d '[:space:]' < "$root/third_party/grok-build/VERSION")"
+  fi
+  if [[ -z "$grok_tag" ]]; then
+    grok_tag="v${GROK_VERSION#v}"
+  fi
+  LDFLAGS="$LDFLAGS -X github.com/acpldev/gbx/internal/grokbundle.Tag=$grok_tag"
   LDFLAGS="$LDFLAGS -X github.com/acpldev/gbx/internal/grokbundle.Version=$GROK_VERSION"
-  LDFLAGS="$LDFLAGS -X github.com/acpldev/gbx/internal/grokbundle.Revision=$revision"
+  LDFLAGS="$LDFLAGS -X github.com/acpldev/gbx/internal/grokbundle.Revision=$GROK_REVISION"
   LDFLAGS="$LDFLAGS -X github.com/acpldev/gbx/internal/grokbundle.SHA256=$GROK_SHA256"
 fi
 mkdir -p "$(dirname "$OUTPUT")"

@@ -22,22 +22,22 @@
 | 组件 | 许可 | 源码 |
 |---|---|---|
 | gbx（启动器、代理、WebUI） | MIT | [acpldev/gbx](https://github.com/acpldev/gbx) |
-| Grok Build agent | Apache-2.0 | [xai-org/grok-build](https://github.com/xai-org/grok-build)，固定在 [`third_party/grok-build/REVISION`](third_party/grok-build/REVISION) 记录的提交 |
+| Grok Build agent | Apache-2.0 | [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb)（fork 自 [xai-org/grok-build](https://github.com/xai-org/grok-build)），固定在 [`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) 记录的 Release 标签 |
 
 为什么这很重要：Grok Build 的开源仓库自 2026-09-29 起停留在 **1.0.45**，而官方通过 `x.ai/cli` 分发、并会自动更新的二进制已经到了 1.0.116 —— 这些新版本**没有公开源码**，你无法审计一个能读写你代码、执行 shell 命令的 agent 到底做了什么。
 
 gbx 的做法：
 
-- **从源码编译**：每个固定提交只在公开的 GitHub Actions 中编译一次（macOS / Linux），发布为预发布 Release `gbx-runtime-<提交>`。同一提交、同一脚本（[`scripts/build-grok.sh`](scripts/build-grok.sh)），任何人都可以复现。
-- **钉死并校验**：每个 gbx 版本都写死了它使用的 Grok Build 提交和压缩包 SHA-256。首次启动时下载到 `~/.gbx/grok/rev-<提交>/`，校验不通过就拒绝使用。
-- **没变就不更新**：升级 gbx 时，只要固定的 Grok Build 提交没变，就不会重新下载或替换；只有提交变化时才下载新版本（约 70 MB）。
+- **从源码编译**：每个固定版本均在 [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) 的公开 GitHub Actions 中从源码编译（macOS / Linux）并发布为独立 Release（附带 `manifest.json`、`SHA256SUMS`、`LICENSE` 与 `THIRD-PARTY-NOTICES`），任何人都可以复现。
+- **钉死并校验**：每个 gbx 版本都写死了它使用的运行时 Release 标签、提交与压缩包 SHA-256。首次启动时下载到 `~/.gbx/grok/<标签>-<提交>/`，校验不通过就拒绝使用。
+- **没变就不更新**：升级 gbx 时，只要固定的运行时版本没变，就不会重新下载或替换；只有版本变化时才下载新版本。
 - **不会被悄悄替换**：gbx 启动它固定的 Grok Build 时关闭其自动更新，闭源的上游版本不会覆盖它。
 - **可以随时核对**：`gbx version` 显示 gbx 版本以及固定的 Grok Build 版本与源码提交；`gbx doctor` 显示当前实际运行的是哪个 Grok Build，以及是否已下载。
 
 ```text
 $ gbx version
 gbx version vX.Y.Z
-Grok Build 1.0.45 (xai-org/grok-build@2bdd1d6a6369)
+Grok Build 1.0.45 (haiboyuwen/gbx-runtime-gb@665f1da765cd)
 ```
 
 ### 安装
@@ -179,7 +179,7 @@ go build -o /tmp/gbx-verify .
 
 ### 许可
 
-gbx 采用 MIT。上游开源运行时（`xai-org/grok-build`）采用 Apache-2.0（[`third_party/grok-build/LICENSE`](third_party/grok-build/LICENSE)），每个 `gbx-runtime-<提交>` Release 都附带 `UPSTREAM_LICENSE` 和 `UPSTREAM_THIRD_PARTY_NOTICES`。其他第三方参考实现见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。gbx 是独立的非官方开源项目，与 xAI 无隶属或背书关系。
+gbx 采用 MIT。开源运行时（`haiboyuwen/gbx-runtime-gb`，fork 自 `xai-org/grok-build`）采用 Apache-2.0（[`third_party/grok-build/LICENSE`](third_party/grok-build/LICENSE)），每个运行时 Release 都附带 `LICENSE` 和 `THIRD-PARTY-NOTICES`。其他第三方参考实现见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。gbx 是独立的非官方开源项目，与 xAI 无隶属或背书关系。
 
 ---
 
@@ -194,22 +194,22 @@ gbx 采用 MIT。上游开源运行时（`xai-org/grok-build`）采用 Apache-2.
 | Component | License | Source |
 |---|---|---|
 | gbx (launcher, proxy, WebUI) | MIT | [acpldev/gbx](https://github.com/acpldev/gbx) |
-| Grok Build agent | Apache-2.0 | [xai-org/grok-build](https://github.com/xai-org/grok-build), pinned to the commit in [`third_party/grok-build/REVISION`](third_party/grok-build/REVISION) |
+| Grok Build agent | Apache-2.0 | [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) (forked from [xai-org/grok-build](https://github.com/xai-org/grok-build)), pinned to the release tag in [`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) |
 
 Why it matters: the open-source Grok Build repository has stayed at **1.0.45** since 2026-09-29, while the official binary distributed through `x.ai/cli`, which updates itself, has reached 1.0.116. Those newer versions **have no published source**, so there is no way to audit what an agent that reads and writes your code and runs shell commands actually does.
 
 What gbx does about it:
 
-- **Built from source.** Each pinned commit is compiled once in public GitHub Actions (macOS / Linux) and published as the pre-release `gbx-runtime-<commit>`. Same commit, same script ([`scripts/build-grok.sh`](scripts/build-grok.sh)), reproducible by anyone.
-- **Pinned and verified.** Every gbx release records the Grok Build commit it uses and the archive's SHA-256. On first launch gbx downloads it to `~/.gbx/grok/rev-<commit>/` and refuses it if the checksum does not match.
-- **No update when nothing changed.** Upgrading gbx downloads and replaces nothing as long as the pinned Grok Build commit is the same; only a new commit triggers a download (about 70 MB).
+- **Built from source.** Each pinned version is compiled from source in public GitHub Actions on [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) (macOS / Linux) and published with `manifest.json`, `SHA256SUMS`, `LICENSE`, and `THIRD-PARTY-NOTICES`, reproducible by anyone.
+- **Pinned and verified.** Every gbx release records the runtime release tag, commit, and archive SHA-256 it uses. On first launch gbx downloads it to `~/.gbx/grok/<tag>-<commit>/` and refuses it if the checksum does not match.
+- **No update when nothing changed.** Upgrading gbx downloads and replaces nothing as long as the pinned runtime release is the same; only a new runtime release triggers a download.
 - **Never swapped silently.** gbx turns off Grok Build's self-updater when it launches the pinned copy, so a closed-source upstream build cannot replace it.
 - **Checkable at any time.** `gbx version` prints the gbx version and the pinned Grok Build version and source commit; `gbx doctor` shows which Grok Build is actually in use and whether it is downloaded yet.
 
 ```text
 $ gbx version
 gbx version vX.Y.Z
-Grok Build 1.0.45 (xai-org/grok-build@2bdd1d6a6369)
+Grok Build 1.0.45 (haiboyuwen/gbx-runtime-gb@665f1da765cd)
 ```
 
 ### Install
@@ -351,4 +351,4 @@ go build -o /tmp/gbx-verify .
 
 ### License
 
-gbx is MIT-licensed. The upstream open-source runtime (`xai-org/grok-build`) is Apache-2.0 ([`third_party/grok-build/LICENSE`](third_party/grok-build/LICENSE)); every `gbx-runtime-<commit>` release includes `UPSTREAM_LICENSE` and `UPSTREAM_THIRD_PARTY_NOTICES`. Other third-party references: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). gbx is an independent, unofficial open-source project and is not affiliated with or endorsed by xAI.
+gbx is MIT-licensed. The open-source runtime (`haiboyuwen/gbx-runtime-gb`, forked from `xai-org/grok-build`) is Apache-2.0 ([`third_party/grok-build/LICENSE`](third_party/grok-build/LICENSE)); every runtime release includes `LICENSE` and `THIRD-PARTY-NOTICES`. Other third-party references: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). gbx is an independent, unofficial open-source project and is not affiliated with or endorsed by xAI.

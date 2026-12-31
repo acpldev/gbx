@@ -4,16 +4,15 @@ on:
   push:
     tags:
       - 'v*'
-    # Tag-scoped caches are unavailable to later tags. Warm reusable target
-    # caches on main when dependencies/build settings change.
+    # Tag-scoped caches are unavailable to later tags. Warm reusable Go caches
+    # on main when dependencies or release configuration change.
     branches:
       - main
     paths:
       - go.mod
       - go.sum
       - scripts/build-release.sh
-      - scripts/build-grok.sh
-      - third_party/grok-build/REVISION
+      - third_party/grok-build/VERSION
       - .github/workflows/release.yml
   workflow_dispatch:
 
@@ -26,12 +25,11 @@ concurrency:
 
 jobs:
   prepare:
-    name: Resolve version
+    name: Resolve version and runtime manifest
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
-      grok_matrix: ${{ steps.grok.outputs.matrix }}
-      needs_grok_build: ${{ steps.grok.outputs.needs_build }}
+      runtime_tag: ${{ steps.runtime.outputs.tag }}
     steps:
       - name: Validate release tag
         id: version
@@ -44,110 +42,64 @@ jobs:
           elif [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
             echo "version=$TAG_NAME" >> "$GITHUB_OUTPUT"
           else
-            echo "Release tags must use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-N: $TAG_NAME"
+            echo "Release tags must use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-N: $TAG_NAME" >&2
             exit 1
           fi
+
       - uses: actions/checkout@v5
         with:
           sparse-checkout: |
-            third_party/grok-build/REVISION
-      # When the pinned runtime commit is already published on GitHub
-      # Releases, download its small .sha256/.version pin files right here on
-      # ubuntu-latest and skip spawning native runners (especially macos-latest,
-      # which is prone to hosted-runner capacity timeouts).
-      - name: Check published runtime pins
-        id: grok
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            third_party/grok-build/VERSION
+
+      # Fetch and verify the prebuilt runtime manifest from haiboyuwen/gbx-runtime-gb.
+      # Runtime binaries are compiled and published independently in that repository,
+      # so gbx releases only validate and stamp their checksums.
+      - name: Fetch pinned runtime manifest
+        id: runtime
         run: |
-          revision="$(tr -d '[:space:]' < third_party/grok-build/REVISION)"
-          tag="gbx-runtime-${revision:0:12}"
-          mkdir -p pins
-
-          assets="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-          has_asset() {
-            grep -Fxq "$1" <<< "$assets"
-          }
-
-          missing_json='[]'
-          has_published=false
-
-          check_platform() {
-            local name="$1"
-            local runner="$2"
-            local builds="$3"
-            local extra_assets="$4"
-            local ready=true
-            local patterns=()
-            local files=()
-
-            for build in $builds; do
-              local asset="${build#*=}"
-              if ! has_asset "$asset.gz" || ! has_asset "$asset.gz.sha256" || ! has_asset "$asset.version"; then
-                ready=false
-                break
-              fi
-              patterns+=(-p "$asset.gz.sha256" -p "$asset.version")
-              files+=("pins/$asset.gz.sha256" "pins/$asset.version")
-            done
-
-            if [[ "$ready" == true ]]; then
-              for extra in $extra_assets; do
-                if ! has_asset "$extra"; then
-                  ready=false
-                  break
-                fi
-              done
-            fi
-
-            if [[ "$ready" == true ]]; then
-              if gh release download "$tag" -R "$GITHUB_REPOSITORY" -D pins --clobber "${patterns[@]}"; then
-                for f in "${files[@]}"; do
-                  if [[ ! -s "$f" ]]; then
-                    ready=false
-                    break
-                  fi
-                done
-              else
-                ready=false
-              fi
-            fi
-
-            if [[ "$ready" == true ]]; then
-              echo "Reusing published runtime pins for $name from $tag"
-              has_published=true
-            else
-              rm -f "${files[@]}"
-              echo "Scheduling native runtime build job for $name"
-              missing_json="$(jq -cn --argjson cur "$missing_json" \
-                --arg name "$name" --arg runner "$runner" --arg builds "$builds" \
-                '$cur + [{name: $name, runner: $runner, builds: $builds}]')"
-            fi
-          }
-
-          check_platform "darwin" "macos-latest" \
-            "aarch64-apple-darwin=gbx-runtime-darwin-arm64 x86_64-apple-darwin=gbx-runtime-darwin-amd64" ""
-          check_platform "linux-amd64" "ubuntu-latest" \
-            "x86_64-unknown-linux-gnu=gbx-runtime-linux-amd64" "UPSTREAM_THIRD_PARTY_NOTICES UPSTREAM_LICENSE"
-          check_platform "linux-arm64" "ubuntu-24.04-arm" \
-            "aarch64-unknown-linux-gnu=gbx-runtime-linux-arm64" ""
-
-          if [[ "$missing_json" == "[]" ]]; then
-            echo "needs_build=false" >> "$GITHUB_OUTPUT"
-            # Keep strategy.matrix non-empty so GitHub Actions does not reject
-            # an empty vector before evaluating the job-level if: condition.
-            echo 'matrix={"include":[{"name":"noop","runner":"ubuntu-latest","builds":""}]}' >> "$GITHUB_OUTPUT"
-          else
-            echo "needs_build=true" >> "$GITHUB_OUTPUT"
-            echo "matrix=$(jq -cn --argjson include "$missing_json" '{include: $include}')" >> "$GITHUB_OUTPUT"
+          runtime_tag="$(tr -d '[:space:]' < third_party/grok-build/VERSION)"
+          if [[ ! "$runtime_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            echo "Invalid runtime tag in third_party/grok-build/VERSION: $runtime_tag" >&2
+            exit 1
           fi
-          echo "has_published_pins=$has_published" >> "$GITHUB_OUTPUT"
-      - name: Upload published runtime pins
-        if: steps.grok.outputs.has_published_pins == 'true'
+
+          mkdir -p pins
+          manifest_url="https://github.com/haiboyuwen/gbx-runtime-gb/releases/download/${runtime_tag}/manifest.json"
+          echo "Downloading runtime manifest: $manifest_url"
+          curl -fsSL --retry 3 --retry-delay 2 "$manifest_url" -o pins/manifest.json
+
+          got_tag="$(jq -er '.tag' pins/manifest.json)"
+          got_ver="$(jq -er '.version' pins/manifest.json)"
+          got_commit="$(jq -er '.commit' pins/manifest.json)"
+          if [[ "$got_tag" != "$runtime_tag" ]]; then
+            echo "Manifest tag mismatch: got '$got_tag', want '$runtime_tag'" >&2
+            exit 1
+          fi
+          if [[ ! "$got_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid manifest commit SHA: '$got_commit'" >&2
+            exit 1
+          fi
+          for plat in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64; do
+            file="$(jq -er --arg p "$plat" '.assets[$p].file' pins/manifest.json)"
+            sha="$(jq -er --arg p "$plat" '.assets[$p].sha256' pins/manifest.json)"
+            if [[ "$file" != "gbx-runtime-${plat}.gz" ]]; then
+              echo "Unexpected asset file for $plat: '$file'" >&2
+              exit 1
+            fi
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Invalid sha256 for $plat: '$sha'" >&2
+              exit 1
+            fi
+          done
+
+          echo "tag=$runtime_tag" >> "$GITHUB_OUTPUT"
+          echo "Pinned gbx-runtime-gb: $got_tag ($got_ver @ ${got_commit:0:12})"
+
+      - name: Upload runtime manifest
         uses: actions/upload-artifact@v7
         with:
-          name: pin-published
-          path: pins/
+          name: runtime-manifest
+          path: pins/manifest.json
           if-no-files-found: error
           retention-days: 3
 
@@ -171,12 +123,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
-    needs: [prepare, build-grok]
-    if: >-
-      always() &&
-      !cancelled() &&
-      needs.prepare.result == 'success' &&
-      (needs.build-grok.result == 'success' || needs.build-grok.result == 'skipped')
+    needs: [prepare]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -185,19 +132,19 @@ jobs:
           - goos: darwin
             goarch: amd64
             asset: gbx-darwin-amd64
-            grok: gbx-runtime-darwin-amd64
+            grok_platform: darwin-amd64
           - goos: darwin
             goarch: arm64
             asset: gbx-darwin-arm64
-            grok: gbx-runtime-darwin-arm64
+            grok_platform: darwin-arm64
           - goos: linux
             goarch: amd64
             asset: gbx-linux-amd64
-            grok: gbx-runtime-linux-amd64
+            grok_platform: linux-amd64
           - goos: linux
             goarch: arm64
             asset: gbx-linux-arm64
-            grok: gbx-runtime-linux-arm64
+            grok_platform: linux-arm64
           - goos: windows
             goarch: amd64
             asset: gbx-win32-x64.exe
@@ -221,18 +168,23 @@ jobs:
           key: gbx-release-v3-${{ runner.os }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum', 'scripts/build-release.sh') }}
           restore-keys: |
             gbx-release-v3-${{ runner.os }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ steps.go.outputs.go-version }}-
-      - name: Download runtime pins
-        if: matrix.grok
+      - name: Download runtime manifest
+        if: matrix.grok_platform
         uses: actions/download-artifact@v8
         with:
-          pattern: pin-*
+          name: runtime-manifest
           path: grok
-          merge-multiple: true
       - name: Read runtime pin
-        if: matrix.grok
+        if: matrix.grok_platform
+        env:
+          PLAT: ${{ matrix.grok_platform }}
         run: |
-          echo "GROK_SHA256=$(tr -d '[:space:]' < 'grok/${{ matrix.grok }}.gz.sha256')" >> "$GITHUB_ENV"
-          echo "GROK_VERSION=$(tr -d '[:space:]' < 'grok/${{ matrix.grok }}.version')" >> "$GITHUB_ENV"
+          {
+            echo "GROK_TAG=$(jq -er '.tag' grok/manifest.json)"
+            echo "GROK_VERSION=$(jq -er '.version' grok/manifest.json)"
+            echo "GROK_REVISION=$(jq -er '.commit' grok/manifest.json)"
+            echo "GROK_SHA256=$(jq -er --arg p "$PLAT" '.assets[$p].sha256' grok/manifest.json)"
+          } >> "$GITHUB_ENV"
       - name: Build binary
         env:
           GOOS: ${{ matrix.goos }}
@@ -267,177 +219,10 @@ jobs:
           compression-level: 0
           retention-days: 3
 
-  # The pinned runtime is compiled from the open-source xai-org/grok-build commit
-  # pinned in third_party/grok-build/REVISION, on native runners because it
-  # links platform C libraries. Each commit is published once, as the release
-  # gbx-runtime-<commit>; later releases that keep the commit reuse it without
-  # rebuilding, and gbx downloads it only when the pinned commit changes.
-  # Windows is not a supported upstream build host, so Windows gbx uses a
-  # system runtime binary.
-  build-grok:
-    name: Runtime ${{ matrix.name }}
-    if: needs.prepare.outputs.needs_grok_build == 'true'
-    needs: prepare
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # Space-separated target=asset pairs built on this runner. Both macOS
-      # targets share one runner: macOS capacity is scarce, and one job that
-      # gets a machine beats two that may each wait for one.
-      BUILDS: ${{ matrix.builds }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.prepare.outputs.grok_matrix) }}
-    steps:
-      - uses: actions/checkout@v5
-      # A pinned commit is compiled once. Its finished binaries are cached by
-      # REVISION, so later runs on main or tags restore them instead of
-      # rebuilding; tags then only publish them.
-      - name: Restore built runtime
-        id: built
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            dist/*.gz
-            dist/*.gz.sha256
-            dist/*.version
-            dist/notices
-          key: gbx-runtime-bin-v3-${{ matrix.name }}-${{ hashFiles('third_party/grok-build/REVISION', 'scripts/build-grok.sh') }}
-      - name: Check for published or cached builds of the pinned commit
-        id: pin
-        run: |
-          revision="$(tr -d '[:space:]' < third_party/grok-build/REVISION)"
-          tag="gbx-runtime-${revision:0:12}"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          mkdir -p dist
-          missing=()
-          unpublished=()
-          for build in $BUILDS; do
-            asset="${build#*=}"
-            if gh release download "$tag" -R "$GITHUB_REPOSITORY" -D dist --clobber \
-                -p "$asset.gz.sha256" -p "$asset.version" 2>/dev/null; then
-              echo "Reusing $asset from release $tag"
-            elif [[ -s "dist/$asset.gz" && -s "dist/$asset.gz.sha256" && -s "dist/$asset.version" ]]; then
-              echo "Reusing cached $asset"
-              unpublished+=("$build")
-            else
-              missing+=("$build")
-              unpublished+=("$build")
-            fi
-          done
-          echo "missing=${missing[*]}" >> "$GITHUB_OUTPUT"
-          echo "unpublished=${unpublished[*]}" >> "$GITHUB_OUTPUT"
-      - name: Install build dependencies
-        if: steps.pin.outputs.missing != ''
-        run: |
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends protobuf-compiler pkg-config libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev cmake clang
-          else
-            brew install protobuf
-          fi
-      - name: Cache Cargo
-        if: steps.pin.outputs.missing != ''
-        uses: actions/cache@v6
-        with:
-          # Only downloaded crates: a release target/ is several GB per target
-          # and would evict the built-binary cache from the 10 GB repo quota.
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: grok-build-${{ matrix.name }}-${{ hashFiles('third_party/grok-build/REVISION') }}
-          restore-keys: |
-            grok-build-${{ matrix.name }}-
-      - name: Build runtime
-        if: steps.pin.outputs.missing != ''
-        env:
-          MISSING: ${{ steps.pin.outputs.missing }}
-          NOTICES_DIR: dist/notices
-          # Upstream's release profile enables incremental compilation, which
-          # only slows a one-shot CI build and bloats the Cargo cache.
-          CARGO_INCREMENTAL: "0"
-        run: |
-          for build in $MISSING; do
-            TARGET="${build%%=*}" OUTPUT="dist/${build#*=}" bash scripts/build-grok.sh
-          done
-      - name: Save built runtime
-        if: steps.pin.outputs.missing != ''
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            dist/*.gz
-            dist/*.gz.sha256
-            dist/*.version
-            dist/notices
-          key: ${{ steps.built.outputs.cache-primary-key }}
-      - name: Smoke test
-        if: steps.pin.outputs.missing != ''
-        env:
-          MISSING: ${{ steps.pin.outputs.missing }}
-        run: |
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          for build in $MISSING; do
-            # Only a binary for this runner's own architecture can run here.
-            if [[ "${build%%=*}" == "$host" ]]; then
-              "dist/${build#*=}" --version
-            fi
-          done
-      - name: Publish to the gbx-runtime release
-        if: steps.pin.outputs.unpublished != '' && github.ref_type == 'tag'
-        env:
-          TAG: ${{ steps.pin.outputs.tag }}
-          MISSING: ${{ steps.pin.outputs.unpublished }}
-        run: |
-          revision="$(tr -d '[:space:]' < third_party/grok-build/REVISION)"
-          first="${MISSING%% *}"
-          upstream_version="$(cat "dist/${first#*=}.version")"
-          # The platform jobs race to create the release; losing is fine.
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "gbx-runtime v$upstream_version (${revision:0:12})" \
-            --notes "Unofficial third-party runtime archive for gbx (not affiliated with or endorsed by xAI). Built without modification from open-source upstream https://github.com/xai-org/grok-build/tree/$revision (Apache-2.0, upstream v$upstream_version). gbx downloads these archives and verifies them against the SHA-256 compiled into gbx." 2>/dev/null \
-            || gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null
-          files=()
-          for build in $MISSING; do
-            asset="${build#*=}"
-            files+=("dist/$asset.gz" "dist/$asset.gz.sha256" "dist/$asset.version")
-            if [[ "$asset" == gbx-runtime-linux-amd64 ]]; then
-              cp dist/notices/UPSTREAM_THIRD_PARTY_NOTICES dist/UPSTREAM_THIRD_PARTY_NOTICES
-              cp third_party/grok-build/LICENSE dist/UPSTREAM_LICENSE
-              files+=(dist/UPSTREAM_THIRD_PARTY_NOTICES dist/UPSTREAM_LICENSE)
-            fi
-          done
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
-      - name: Collect pins for the gbx build
-        run: |
-          mkdir -p pins
-          for build in $BUILDS; do
-            asset="${build#*=}"
-            cp "dist/$asset.gz.sha256" "dist/$asset.version" pins/
-          done
-      - name: Upload pins for the gbx build
-        uses: actions/upload-artifact@v7
-        with:
-          name: pin-${{ matrix.name }}
-          path: pins/
-          if-no-files-found: error
-          retention-days: 3
-
   github-release:
     name: GitHub release
     needs: [prepare, verify, build]
-    # Explicit status checks prevent a skipped build-grok ancestor (when the
-    # pinned Grok Build commit is already published) from cascading into
-    # GitHub Actions' implicit success() guard.
-    if: >-
-      always() &&
-      !cancelled() &&
-      github.ref_type == 'tag' &&
-      needs.prepare.result == 'success' &&
-      needs.verify.result == 'success' &&
-      needs.build.result == 'success'
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -456,9 +241,9 @@ jobs:
           done
           (cd dist && sha256sum gbx-*.gz > SHA256SUMS)
           ls -lh dist
-      # gh uploads the assets concurrently (softprops uploaded them one at a
-      # time). With assets it creates a draft, uploads, then publishes, so a
-      # failed upload never leaves a half-populated release.
+      # gh uploads the assets concurrently. With assets it creates a draft,
+      # uploads, then publishes, so a failed upload never leaves a
+      # half-populated release.
       - name: Create release and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -472,7 +257,6 @@ jobs:
           fi
           notes=()
           if [[ -f "docs/releases/$VERSION.md" ]]; then
-            # Prepended to the generated notes, as softprops body_path did.
             notes=(--notes-file "docs/releases/$VERSION.md")
           fi
           gh release create "$VERSION" "${assets[@]}" --verify-tag --generate-notes "${notes[@]}"

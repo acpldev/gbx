@@ -1,9 +1,9 @@
-// Package grokbundle manages the open-source upstream agent runtime that a gbx
-// release pins. Releases build it from the xai-org/grok-build commit in
-// third_party/grok-build/REVISION, publish it once per commit as the GitHub
-// release gbx-runtime-<commit>, and stamp the commit and each platform's
-// archive digest into gbx with -ldflags. gbx downloads the archive on first
-// use, so upgrades that keep the same commit download nothing.
+// Package grokbundle manages the open-source agent runtime that a gbx release
+// pins. Releases consume prebuilt archives published by
+// haiboyuwen/gbx-runtime-gb at the tag in third_party/grok-build/VERSION and
+// stamp the tag, version, commit, and each platform's archive digest into gbx
+// with -ldflags. gbx downloads the archive on first use, so upgrades that keep
+// the same runtime release download nothing.
 // Development builds pin nothing and use a system binary.
 package grokbundle
 
@@ -28,21 +28,23 @@ import (
 
 // Set with -ldflags -X by scripts/build-release.sh.
 var (
-	// Version is the Grok Build version declared by the pinned source tree.
+	// Tag is the GitHub Release tag in haiboyuwen/gbx-runtime-gb (e.g. v1.0.45 or v1.0.45-1).
+	Tag = ""
+	// Version is the runtime version declared by the pinned release (e.g. 1.0.45 or 1.0.45-1).
 	Version = ""
-	// Revision is the full xai-org/grok-build commit gbx pins.
+	// Revision is the full haiboyuwen/gbx-runtime-gb commit gbx pins.
 	Revision = ""
 	// SHA256 is the digest of this platform's gbx-runtime-<platform>.gz archive.
 	SHA256 = ""
 )
 
-// SourceRepository is where the pinned Grok Build source lives.
-const SourceRepository = "https://github.com/xai-org/grok-build"
+// SourceRepository is where the pinned runtime source lives.
+const SourceRepository = "https://github.com/haiboyuwen/gbx-runtime-gb"
 
 // DownloadEnv overrides the release download base, for mirrors and tests.
 const DownloadEnv = "GBX_GROK_DOWNLOAD_URL"
 
-const defaultDownloadBase = "https://github.com/acpldev/gbx/releases/download"
+const defaultDownloadBase = "https://github.com/haiboyuwen/gbx-runtime-gb/releases/download"
 
 // maxBinaryBytes caps the unpacked size of a download.
 var maxBinaryBytes int64 = 512 << 20
@@ -64,8 +66,10 @@ var resolved struct {
 	path string
 }
 
-// Available reports whether this gbx pins a Grok Build for its platform.
-func Available() bool { return Revision != "" && SHA256 != "" && platform() != "" }
+// Available reports whether this gbx pins a Grok Build runtime for its platform.
+func Available() bool {
+	return ReleaseTag() != "" && Revision != "" && SHA256 != "" && platform() != ""
+}
 
 // ShortRevision is the first 12 characters of Revision.
 func ShortRevision() string {
@@ -75,8 +79,23 @@ func ShortRevision() string {
 	return Revision
 }
 
-// ReleaseTag names the GitHub release that hosts this commit's binaries.
-func ReleaseTag() string { return "gbx-runtime-" + ShortRevision() }
+// ReleaseTag names the GitHub release in haiboyuwen/gbx-runtime-gb that hosts
+// this runtime's binaries.
+func ReleaseTag() string {
+	if tag := strings.TrimSpace(Tag); tag != "" {
+		return tag
+	}
+	if ver := strings.TrimSpace(Version); ver != "" {
+		if strings.HasPrefix(ver, "v") {
+			return ver
+		}
+		return "v" + ver
+	}
+	if rev := ShortRevision(); rev != "" {
+		return "gbx-runtime-" + rev
+	}
+	return ""
+}
 
 // platform is the release asset suffix, matching the gbx assets.
 func platform() string {
@@ -97,18 +116,21 @@ func Describe() string {
 	}
 	version := Version
 	if version == "" {
+		version = strings.TrimPrefix(ReleaseTag(), "v")
+	}
+	if version == "" {
 		version = "unknown"
 	}
-	return fmt.Sprintf("%s (xai-org/grok-build@%s)", version, ShortRevision())
+	return fmt.Sprintf("%s (haiboyuwen/gbx-runtime-gb@%s)", version, ShortRevision())
 }
 
-// Dir is where the pinned binary lives: ~/.gbx/grok/rev-<commit>/.
+// Dir is where the pinned binary lives: ~/.gbx/grok/<tag>-<commit>/.
 func Dir() (string, error) {
 	home, err := homeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".gbx", "grok", "rev-"+ShortRevision()), nil
+	return filepath.Join(home, ".gbx", "grok", ReleaseTag()+"-"+ShortRevision()), nil
 }
 
 func binaryPath() (string, error) {
@@ -148,8 +170,9 @@ func DownloadURL() string {
 	return base + "/" + ReleaseTag() + "/" + AssetName()
 }
 
-// Path returns the pinned Grok Build, downloading and verifying it the first
-// time this commit is needed. A gbx upgrade that keeps the commit reuses it.
+// Path returns the pinned Grok Build runtime, downloading and verifying it the
+// first time this release is needed. A gbx upgrade that keeps the release
+// reuses it.
 func Path(ctx context.Context) (string, error) {
 	if !Available() {
 		return "", errors.New("this gbx build does not pin a Grok Build")
@@ -189,9 +212,9 @@ func Path(ctx context.Context) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	fmt.Fprintf(progressTo, "gbx: downloading open-source Grok Build %s (xai-org/grok-build@%s), once per Grok Build commit...\n", Version, ShortRevision())
+	fmt.Fprintf(progressTo, "gbx: downloading open-source runtime %s (haiboyuwen/gbx-runtime-gb@%s), once per runtime release...\n", Version, ShortRevision())
 	if err := download(ctx, DownloadURL(), path); err != nil {
-		return "", fmt.Errorf("download Grok Build %s: %w", ShortRevision(), err)
+		return "", fmt.Errorf("download Grok Build %s: %w", ReleaseTag(), err)
 	}
 	pruneOld(root, filepath.Base(dir))
 	resolved.path = path
@@ -258,15 +281,16 @@ func download(ctx context.Context, url, dest string) error {
 	return os.Rename(tmp, dest)
 }
 
-// pruneOld removes binaries for commits this gbx no longer pins. A binary an
-// older gbx is still running stays usable on Unix.
+// pruneOld removes binaries for runtime releases or legacy rev-* commits this
+// gbx no longer pins. A binary an older gbx is still running stays usable on Unix.
 func pruneOld(root, keep string) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
-		if entry.IsDir() && entry.Name() != keep && strings.HasPrefix(entry.Name(), "rev-") {
+		if entry.IsDir() && entry.Name() != keep &&
+			(strings.HasPrefix(entry.Name(), "rev-") || strings.HasPrefix(entry.Name(), "v")) {
 			_ = os.RemoveAll(filepath.Join(root, entry.Name()))
 		}
 	}

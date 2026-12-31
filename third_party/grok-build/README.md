@@ -1,26 +1,22 @@
-# Pinned Grok Build
+# Pinned Runtime (`gbx-runtime-gb`)
 
-gbx release binaries for macOS and Linux pin a `grok` binary compiled from the
-open-source [xai-org/grok-build](https://github.com/xai-org/grok-build)
-repository (Apache License 2.0, see [LICENSE](LICENSE)). gbx does not modify
-its source.
+gbx release binaries for macOS and Linux pin a `grok` runtime compiled from the
+open-source [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb)
+fork of [xai-org/grok-build](https://github.com/xai-org/grok-build) (Apache
+License 2.0, see [LICENSE](LICENSE)).
 
-- `REVISION` pins the exact upstream commit.
-- `scripts/build-grok.sh` fetches that commit, runs
-  `cargo build --locked --release -p xai-grok-pager-bin`, and writes
-  `OUTPUT.gz`, its `.sha256`, and the upstream version.
-- The release workflow publishes each commit once, as the GitHub pre-release
-  `gbx-runtime-<commit>` (archives, checksums, `UPSTREAM_LICENSE`,
-  `UPSTREAM_THIRD_PARTY_NOTICES`). Later releases with the same `REVISION`
-  find it there and skip the build.
-- `scripts/build-release.sh` with `GROK_VERSION` and `GROK_SHA256` stamps the
-  pin into gbx (`internal/grokbundle`).
-- At runtime gbx downloads `gbx-runtime-<os>-<arch>.gz` from that release on first
-  launch, verifies the stamped SHA-256, unpacks it to
-  `~/.gbx/grok/rev-<commit>/grok`, and launches Grok with
-  `GROK_DISABLE_AUTOUPDATER=1` and `GROK_CHANGELOG_OFFLINE=1` (for both the
-  pinned bundle and any external `grok` binary). Upgrading gbx downloads nothing
-  unless `REVISION` changed.
+- `VERSION` pins the exact GitHub Release tag in `haiboyuwen/gbx-runtime-gb`
+  (for example `v1.0.45`, `v1.0.45-1`).
+- The release workflow downloads `manifest.json` from that release, validates
+  its commit SHA and per-platform SHA-256 checksums, and passes `GROK_TAG`,
+  `GROK_VERSION`, `GROK_REVISION`, and `GROK_SHA256` to `scripts/build-release.sh`
+  to stamp into `internal/grokbundle`.
+- At runtime gbx downloads `gbx-runtime-<os>-<arch>.gz` from
+  `https://github.com/haiboyuwen/gbx-runtime-gb/releases/download/<tag>/` on
+  first launch, verifies the stamped SHA-256, unpacks it to
+  `~/.gbx/grok/<tag>-<commit>/grok`, and launches it with
+  `GROK_DISABLE_AUTOUPDATER=1` and `GROK_CHANGELOG_OFFLINE=1`. Upgrading gbx
+  downloads nothing unless the pinned runtime release changed.
 
-To move to a newer upstream commit, replace the SHA in `REVISION` and cut a
-release. To run a different Grok Build binary, set `GBX_GROK_BIN`.
+To move to a newer runtime release, update `VERSION` and cut a `gbx` release.
+To run a different runtime binary, set `GBX_GROK_BIN`.
