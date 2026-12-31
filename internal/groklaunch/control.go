@@ -81,33 +81,13 @@ type CreditsInfo struct {
 	Currency   string   `json:"currency,omitempty"`
 }
 
-// SessionModelUsage is one model's cumulative token usage across the session.
-type SessionModelUsage struct {
-	Provider         string `json:"provider,omitempty"`
-	Model            string `json:"model"`
-	InputTokens      int64  `json:"input_tokens"`
-	OutputTokens     int64  `json:"output_tokens"`
-	CacheReadTokens  int64  `json:"cache_read_tokens"`
-	CacheWriteTokens int64  `json:"cache_write_tokens"`
-	Requests         int    `json:"requests"`
-}
-
-// SessionUsage summarizes cumulative token usage across all models in this session.
-type SessionUsage struct {
-	Models                []SessionModelUsage `json:"models"`
-	TotalInputTokens      int64               `json:"total_input_tokens"`
-	TotalOutputTokens     int64               `json:"total_output_tokens"`
-	TotalCacheReadTokens  int64               `json:"total_cache_read_tokens"`
-	TotalCacheWriteTokens int64               `json:"total_cache_write_tokens"`
-	TotalRequests         int                 `json:"total_requests"`
-}
-
-// UsageResponse is served by GET /gbx/v1/usage.
+// UsageResponse is served by GET /gbx/v1/usage. Session token usage is tracked
+// directly by gbx-runtime-gb; GBX owns provider metadata, live quotas/credits,
+// proxy transport status, and the proxy log path.
 type UsageResponse struct {
 	Provider     UsageProviderInfo               `json:"provider"`
 	Quotas       []QuotaWindow                   `json:"quotas,omitempty"`
 	Credits      *CreditsInfo                    `json:"credits,omitempty"`
-	Session      SessionUsage                    `json:"session"`
 	ProxyLogPath string                          `json:"proxy_log_path,omitempty"`
 	ProxyStatus  *oauthproxy.ProxyStatusSnapshot `json:"proxy_status,omitempty"`
 	Error        string                          `json:"error,omitempty"`
@@ -228,11 +208,6 @@ type cachedQuota struct {
 // to the active runtime, optionally serves built-in Streamable HTTP MCP at
 // /gbx/mcp, and serves /gbx/v1/* control endpoints (usage, providers, and live
 // provider hot-switching) using one per-session bearer key.
-type usageBucketKey struct {
-	provider string
-	model    string
-}
-
 type ControlGateway struct {
 	apiKey         string
 	baseURL        string
@@ -249,15 +224,11 @@ type ControlGateway struct {
 	initialProvider     string
 	defaultModel        string
 	switchedUnpersisted bool
-	archivedUsage       map[usageBucketKey]oauthproxy.UsageTotals
-	archivedOrder       []usageBucketKey
 	seenProviders       map[string]provider.Provider
 	quotaCache          map[string]cachedQuota
 	discoveredCatalog   map[string]discoveredProviderCatalog
 	activeStreams       int
 	proxyStatus         oauthproxy.ProxyStatusSnapshot
-	lastCacheHitPct     *float64
-	sessionCacheHitPct  *float64
 	closed              bool
 	closeOnce           sync.Once
 
@@ -350,7 +321,6 @@ func StartControlGateway(configured provider.Provider, session *providersession.
 		configured:        configured.Clone(),
 		initialProvider:   configured.Name,
 		defaultModel:      strings.TrimSpace(defaultModel),
-		archivedUsage:     make(map[usageBucketKey]oauthproxy.UsageTotals),
 		seenProviders:     map[string]provider.Provider{configured.Name: configured.Clone()},
 		quotaCache:        make(map[string]cachedQuota),
 		discoveredCatalog: map[string]discoveredProviderCatalog{configured.Name: snapshotRuntimeCatalog(session.Runtime)},
@@ -539,7 +509,6 @@ func (g *ControlGateway) Close() {
 		g.mu.Lock()
 		g.closed = true
 		active := g.session
-		g.mergeSessionUsageLocked(g.configured.Name, active)
 		g.session = nil
 		g.mu.Unlock()
 
@@ -547,108 +516,6 @@ func (g *ControlGateway) Close() {
 			active.Close()
 		}
 	})
-}
-
-// ProviderUsageSnapshot returns cumulative per-(provider, model) token totals
-// across the entire session, including any providers hot-switched out earlier.
-func (g *ControlGateway) ProviderUsageSnapshot() []ExitUsageEntry {
-	if g == nil {
-		return nil
-	}
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-
-	combined := make(map[usageBucketKey]oauthproxy.UsageTotals, len(g.archivedUsage)+4)
-	order := make([]usageBucketKey, 0, len(g.archivedOrder)+4)
-	add := func(key usageBucketKey, t oauthproxy.UsageTotals) {
-		if _, exists := combined[key]; !exists {
-			order = append(order, key)
-		}
-		cur := combined[key]
-		cur.InputTokens += t.InputTokens
-		cur.OutputTokens += t.OutputTokens
-		cur.CacheReadTokens += t.CacheReadTokens
-		cur.CacheWriteTokens += t.CacheWriteTokens
-		cur.Requests += t.Requests
-		combined[key] = cur
-	}
-	for _, key := range g.archivedOrder {
-		add(key, g.archivedUsage[key])
-	}
-	if g.session != nil && g.session.Runtime != nil {
-		provName := strings.TrimSpace(g.configured.Name)
-		if live, ok := g.session.Runtime.Usage().Snapshot(); ok {
-			for _, entry := range live {
-				add(usageBucketKey{provider: provName, model: entry.Model}, entry.UsageTotals)
-			}
-		}
-	}
-	if len(order) == 0 {
-		return nil
-	}
-	out := make([]ExitUsageEntry, 0, len(order))
-	for _, key := range order {
-		out = append(out, ExitUsageEntry{
-			Provider: key.provider,
-			UsageModelTotals: oauthproxy.UsageModelTotals{
-				Model:       key.model,
-				UsageTotals: combined[key],
-			},
-		})
-	}
-	return out
-}
-
-// UsageSnapshot returns cumulative per-model token totals across the entire
-// session, including any providers that were hot-switched out earlier.
-func (g *ControlGateway) UsageSnapshot() []oauthproxy.UsageModelTotals {
-	entries := g.ProviderUsageSnapshot()
-	if len(entries) == 0 {
-		return nil
-	}
-	combined := make(map[string]oauthproxy.UsageTotals, len(entries))
-	order := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if _, exists := combined[entry.Model]; !exists {
-			order = append(order, entry.Model)
-		}
-		cur := combined[entry.Model]
-		cur.InputTokens += entry.InputTokens
-		cur.OutputTokens += entry.OutputTokens
-		cur.CacheReadTokens += entry.CacheReadTokens
-		cur.CacheWriteTokens += entry.CacheWriteTokens
-		cur.Requests += entry.Requests
-		combined[entry.Model] = cur
-	}
-	out := make([]oauthproxy.UsageModelTotals, 0, len(order))
-	for _, model := range order {
-		out = append(out, oauthproxy.UsageModelTotals{Model: model, UsageTotals: combined[model]})
-	}
-	return out
-}
-
-func (g *ControlGateway) mergeSessionUsageLocked(providerName string, s *providersession.Session) {
-	if s == nil || s.Runtime == nil {
-		return
-	}
-	snap, ok := s.Runtime.Usage().Snapshot()
-	if !ok {
-		return
-	}
-	provName := strings.TrimSpace(providerName)
-	for _, entry := range snap {
-		key := usageBucketKey{provider: provName, model: entry.Model}
-		if _, exists := g.archivedUsage[key]; !exists {
-			g.archivedOrder = append(g.archivedOrder, key)
-		}
-		cur := g.archivedUsage[key]
-		cur.InputTokens += entry.InputTokens
-		cur.OutputTokens += entry.OutputTokens
-		cur.CacheReadTokens += entry.CacheReadTokens
-		cur.CacheWriteTokens += entry.CacheWriteTokens
-		cur.Requests += entry.Requests
-		g.archivedUsage[key] = cur
-	}
 }
 
 func (g *ControlGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -790,21 +657,14 @@ func (g *ControlGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	beforeIn, beforeCacheRead := sumUsageInputAndCache(g.UsageSnapshot())
 	beforeRetries := active.Runtime.RetryCount()
 	g.beginInferenceStatus(active.Runtime)
 
 	rw := &statusCapturingResponseWriter{
 		ResponseWriter: w,
-		onBeforeHeader: func(code int, hdr http.Header) {
+		onBeforeHeader: func(_ int, hdr http.Header) {
 			if retryDelta := active.Runtime.RetryCount() - beforeRetries; retryDelta > 0 {
 				hdr.Set("X-GBX-Retry-Count", strconv.FormatInt(retryDelta, 10))
-			}
-			if code >= 200 && code < 300 {
-				curIn, curCacheRead := sumUsageInputAndCache(g.UsageSnapshot())
-				if pct, ok := computeCacheHitPct(curIn-beforeIn, curCacheRead-beforeCacheRead); ok && pct > 0 {
-					hdr.Set("X-GBX-Cache-Hit-Pct", formatCacheHitPctHeader(pct))
-				}
 			}
 		},
 	}
@@ -812,8 +672,7 @@ func (g *ControlGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	active.Runtime.Handler().ServeHTTP(rw, forwarded)
 
 	statusCode := rw.statusCode()
-	afterIn, afterCacheRead := sumUsageInputAndCache(g.UsageSnapshot())
-	g.finishInferenceStatus(active.Runtime, statusCode, rw.Header().Get("Retry-After"), rw.errBody.String(), beforeIn, beforeCacheRead, afterIn, afterCacheRead)
+	g.finishInferenceStatus(active.Runtime, statusCode, rw.Header().Get("Retry-After"), rw.errBody.String())
 }
 
 func isControlInferenceRequest(r *http.Request) bool {
@@ -930,39 +789,6 @@ func (w *statusCapturingResponseWriter) statusCode() int {
 	return w.status
 }
 
-func sumUsageInputAndCache(totals []oauthproxy.UsageModelTotals) (input int64, cacheRead int64) {
-	for _, t := range totals {
-		input += t.InputTokens
-		cacheRead += t.CacheReadTokens
-	}
-	return input, cacheRead
-}
-
-func computeCacheHitPct(input, cacheRead int64) (float64, bool) {
-	if input < 0 {
-		input = 0
-	}
-	if cacheRead <= 0 {
-		return 0, false
-	}
-	denom := input + cacheRead
-	if denom <= 0 {
-		return 0, false
-	}
-	pct := (float64(cacheRead) / float64(denom)) * 100.0
-	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct <= 0 {
-		return 0, false
-	}
-	if pct > 100 {
-		pct = 100
-	}
-	return math.Round(pct*10) / 10, true
-}
-
-func formatCacheHitPctHeader(pct float64) string {
-	return strconv.FormatFloat(pct, 'f', 1, 64)
-}
-
 func (g *ControlGateway) beginInferenceStatus(rt *oauthproxy.Runtime) {
 	nowStr := g.now().UTC().Format(time.RFC3339)
 	streaming := oauthproxy.ProxyStatusSnapshot{
@@ -978,11 +804,8 @@ func (g *ControlGateway) beginInferenceStatus(rt *oauthproxy.Runtime) {
 	g.mu.Unlock()
 }
 
-func (g *ControlGateway) finishInferenceStatus(rt *oauthproxy.Runtime, statusCode int, retryAfterHeader, errBody string, beforeIn, beforeCacheRead, afterIn, afterCacheRead int64) {
+func (g *ControlGateway) finishInferenceStatus(rt *oauthproxy.Runtime, statusCode int, retryAfterHeader, errBody string) {
 	nowStr := g.now().UTC().Format(time.RFC3339)
-
-	lastPct, hasLast := computeCacheHitPct(afterIn-beforeIn, afterCacheRead-beforeCacheRead)
-	sessPct, hasSess := computeCacheHitPct(afterIn, afterCacheRead)
 
 	var next oauthproxy.ProxyStatusSnapshot
 	if statusCode >= 200 && statusCode < 300 {
@@ -998,24 +821,8 @@ func (g *ControlGateway) finishInferenceStatus(rt *oauthproxy.Runtime, statusCod
 	if g.activeStreams > 0 {
 		g.activeStreams--
 	}
-	if hasLast {
-		v := lastPct
-		g.lastCacheHitPct = &v
-	}
-	if hasSess {
-		v := sessPct
-		g.sessionCacheHitPct = &v
-	}
 	if next.State == oauthproxy.ProxyStateIdle && g.activeStreams > 0 {
 		next.State = oauthproxy.ProxyStateStreaming
-	}
-	if g.lastCacheHitPct != nil {
-		v := *g.lastCacheHitPct
-		next.LastCacheHitPct = &v
-	}
-	if g.sessionCacheHitPct != nil {
-		v := *g.sessionCacheHitPct
-		next.SessionCacheHitPct = &v
 	}
 	g.proxyStatus = next.Clone()
 	g.mu.Unlock()
@@ -1095,7 +902,7 @@ func parseRetryAfterSeconds(raw string) int {
 }
 
 // Usage returns provider plan/quota info, wrapped display model names,
-// cumulative session token usage, and proxy log path. Shared in-process by
+// proxy transport status, and proxy log path. Shared in-process by
 // GET /gbx/v1/usage and gbx serve.
 func (g *ControlGateway) Usage(ctx context.Context, refresh bool) UsageResponse {
 	if g == nil {
@@ -1111,9 +918,6 @@ func (g *ControlGateway) Usage(ctx context.Context, refresh bool) UsageResponse 
 	g.mu.RUnlock()
 
 	quota := g.resolveQuota(ctx, configured, active, refresh)
-
-	totals := resolveProviderUsageDisplayNames(g.ProviderUsageSnapshot(), g.DisplayModelNameForProvider)
-	sessionUsage := buildSessionUsage(totals)
 
 	plan := quota.plan
 	if plan == "" && configured.Usage != nil {
@@ -1131,7 +935,6 @@ func (g *ControlGateway) Usage(ctx context.Context, refresh bool) UsageResponse 
 		},
 		Quotas:       quota.quotas,
 		Credits:      quota.credits,
-		Session:      sessionUsage,
 		ProxyLogPath: g.logFilePath(),
 		ProxyStatus:  &statusCopy,
 		Error:        quota.errMsg,
@@ -1139,8 +942,8 @@ func (g *ControlGateway) Usage(ctx context.Context, refresh bool) UsageResponse 
 }
 
 // Status returns live proxy transport status (retries, account switching,
-// cache hit rate, error kind) plus alternative configured providers when an
-// error occurred. Shared in-process by GET /gbx/v1/status and gbx serve.
+// error kind) plus alternative configured providers when an error occurred.
+// Shared in-process by GET /gbx/v1/status and gbx serve.
 func (g *ControlGateway) Status(_ context.Context) ProxyStatusResponse {
 	if g == nil {
 		return ProxyStatusResponse{Status: oauthproxy.ProxyStatusSnapshot{State: oauthproxy.ProxyStateIdle}}
@@ -1183,8 +986,6 @@ func (g *ControlGateway) currentProxyStatusSnapshot() oauthproxy.ProxyStatusSnap
 	active := g.session
 	activeStreams := g.activeStreams
 	snap := g.proxyStatus.Clone()
-	lastPct := g.lastCacheHitPct
-	sessPct := g.sessionCacheHitPct
 	g.mu.RUnlock()
 
 	// Prefer live runtime retrying / switching_account transitions while a request is in flight.
@@ -1203,21 +1004,6 @@ func (g *ControlGateway) currentProxyStatusSnapshot() oauthproxy.ProxyStatusSnap
 		}
 	}
 
-	if snap.LastCacheHitPct == nil && lastPct != nil {
-		v := *lastPct
-		snap.LastCacheHitPct = &v
-	}
-	if snap.SessionCacheHitPct == nil {
-		if sessPct != nil {
-			v := *sessPct
-			snap.SessionCacheHitPct = &v
-		} else {
-			in, cacheRead := sumUsageInputAndCache(g.UsageSnapshot())
-			if pct, ok := computeCacheHitPct(in, cacheRead); ok {
-				snap.SessionCacheHitPct = &pct
-			}
-		}
-	}
 	if snap.State == "" {
 		snap.State = oauthproxy.ProxyStateIdle
 	}
@@ -1728,15 +1514,12 @@ func (g *ControlGateway) SwitchProvider(ctx context.Context, req SwitchProviderR
 				g.discoveredCatalog[prevName] = mergeDiscoveredCatalog(g.discoveredCatalog[prevName], prevSnap)
 			}
 		}
-		g.mergeSessionUsageLocked(prevName, oldSession)
 		g.session = nextSession
 		delete(g.quotaCache, targetName)
 		g.proxyStatus = oauthproxy.ProxyStatusSnapshot{
-			State:              oauthproxy.ProxyStateIdle,
-			SessionCacheHitPct: g.sessionCacheHitPct,
-			UpdatedAt:          g.now().UTC().Format(time.RFC3339),
+			State:     oauthproxy.ProxyStateIdle,
+			UpdatedAt: g.now().UTC().Format(time.RFC3339),
 		}
-		g.lastCacheHitPct = nil
 	}
 	g.configured = target.Clone()
 	g.seenProviders[targetName] = target.Clone()
@@ -2171,27 +1954,6 @@ func (g *ControlGateway) doAuthorizedJSONGet(ctx context.Context, targetURL, api
 		return nil, fmt.Errorf("quota HTTP %d", resp.StatusCode)
 	}
 	return body, nil
-}
-
-func buildSessionUsage(totals []ExitUsageEntry) SessionUsage {
-	out := SessionUsage{Models: make([]SessionModelUsage, 0, len(totals))}
-	for _, t := range totals {
-		out.Models = append(out.Models, SessionModelUsage{
-			Provider:         t.Provider,
-			Model:            t.Model,
-			InputTokens:      t.InputTokens,
-			OutputTokens:     t.OutputTokens,
-			CacheReadTokens:  t.CacheReadTokens,
-			CacheWriteTokens: t.CacheWriteTokens,
-			Requests:         t.Requests,
-		})
-		out.TotalInputTokens += t.InputTokens
-		out.TotalOutputTokens += t.OutputTokens
-		out.TotalCacheReadTokens += t.CacheReadTokens
-		out.TotalCacheWriteTokens += t.CacheWriteTokens
-		out.TotalRequests += t.Requests
-	}
-	return out
 }
 
 func mergeDiscoveredCatalog(prev, next discoveredProviderCatalog) discoveredProviderCatalog {

@@ -26,34 +26,24 @@ const (
 )
 
 // ProxyStatusSnapshot captures live, sanitized proxy transport status (retries,
-// credential failover, error classification, and prompt cache hit percentages).
-// It never carries raw tokens, credentials, or unbounded upstream bodies.
+// credential failover, and error classification). It never carries raw tokens,
+// credentials, or unbounded upstream bodies.
 type ProxyStatusSnapshot struct {
-	State              string   `json:"state"`
-	Attempt            int      `json:"attempt,omitempty"`
-	MaxAttempts        int      `json:"max_attempts,omitempty"`
-	RetryAfterSec      int      `json:"retry_after_sec,omitempty"`
-	StatusCode         int      `json:"status_code,omitempty"`
-	Message            string   `json:"message,omitempty"`
-	LastCacheHitPct    *float64 `json:"last_cache_hit_pct,omitempty"`
-	SessionCacheHitPct *float64 `json:"session_cache_hit_pct,omitempty"`
-	LastErrorKind      string   `json:"last_error_kind,omitempty"`
-	UpdatedAt          string   `json:"updated_at,omitempty"`
+	State         string `json:"state"`
+	Attempt       int    `json:"attempt,omitempty"`
+	MaxAttempts   int    `json:"max_attempts,omitempty"`
+	RetryAfterSec int    `json:"retry_after_sec,omitempty"`
+	StatusCode    int    `json:"status_code,omitempty"`
+	Message       string `json:"message,omitempty"`
+	LastErrorKind string `json:"last_error_kind,omitempty"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
 }
 
-// Clone returns a deep copy of s so callers cannot share mutable float pointers.
+// Clone returns a normalized copy of s.
 func (s ProxyStatusSnapshot) Clone() ProxyStatusSnapshot {
 	out := s
 	if out.State == "" {
 		out.State = ProxyStateIdle
-	}
-	if s.LastCacheHitPct != nil {
-		v := *s.LastCacheHitPct
-		out.LastCacheHitPct = &v
-	}
-	if s.SessionCacheHitPct != nil {
-		v := *s.SessionCacheHitPct
-		out.SessionCacheHitPct = &v
 	}
 	return out
 }
@@ -82,8 +72,7 @@ func (t *ProxyStatusTracker) Snapshot() ProxyStatusSnapshot {
 	return t.snapshot.Clone()
 }
 
-// Set replaces the current status snapshot, preserving existing cache hit
-// metrics when snap omits them and stamping UpdatedAt when empty.
+// Set replaces the current status snapshot, stamping UpdatedAt when empty.
 func (t *ProxyStatusTracker) Set(snap ProxyStatusSnapshot) {
 	if t == nil {
 		return
@@ -96,14 +85,6 @@ func (t *ProxyStatusTracker) Set(snap ProxyStatusSnapshot) {
 		snap.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	t.mu.Lock()
-	if snap.LastCacheHitPct == nil && t.snapshot.LastCacheHitPct != nil {
-		v := *t.snapshot.LastCacheHitPct
-		snap.LastCacheHitPct = &v
-	}
-	if snap.SessionCacheHitPct == nil && t.snapshot.SessionCacheHitPct != nil {
-		v := *t.snapshot.SessionCacheHitPct
-		snap.SessionCacheHitPct = &v
-	}
 	t.snapshot = snap.Clone()
 	t.mu.Unlock()
 }

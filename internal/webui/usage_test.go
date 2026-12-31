@@ -200,6 +200,9 @@ func TestUsageEndpointAuthGuardQuotaAndRedaction(t *testing.T) {
 	if strings.Contains(string(body), "sk-top-secret-usage-token-9999") {
 		t.Fatalf("raw API key leaked in /api/usage response: %s", body)
 	}
+	if strings.Contains(string(body), `"session":`) {
+		t.Fatalf("/api/usage must not emit proxy-intercepted session tokens: %s", body)
+	}
 	var workResp groklaunch.UsageResponse
 	if err := json.Unmarshal(body, &workResp); err != nil {
 		t.Fatal(err)

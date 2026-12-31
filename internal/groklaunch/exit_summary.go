@@ -6,8 +6,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"github.com/acpldev/gbx/internal/oauthproxy"
 )
 
 // ExitMetaFileEnv tells gbx-runtime-gb to write its structured exit metadata
@@ -15,22 +13,41 @@ import (
 // renders one unified exit summary.
 const ExitMetaFileEnv = "GBX_EXIT_META_FILE"
 
-// ExitMeta is the structured exit payload written by gbx-runtime-gb on quit.
-type ExitMeta struct {
-	SessionID    string `json:"session_id"`
-	Minimal      bool   `json:"minimal,omitempty"`
-	Title        string `json:"title,omitempty"`
-	LastPrompt   string `json:"last_prompt,omitempty"`
-	LastResponse string `json:"last_response,omitempty"`
-	Model        string `json:"model,omitempty"`
-	ModelName    string `json:"model_name,omitempty"`
+// ExitUsageModel is one (provider, model) token bucket reported by
+// gbx-runtime-gb in GBX_EXIT_META_FILE.
+type ExitUsageModel struct {
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model"`
+	InputTokens      int64  `json:"input_tokens"`
+	OutputTokens     int64  `json:"output_tokens"`
+	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int64  `json:"reasoning_tokens,omitempty"`
+	Requests         int    `json:"requests"`
 }
 
-// ExitUsageEntry pairs one model's cumulative token usage with its originating
-// provider name across hot-switches within a session.
-type ExitUsageEntry struct {
-	Provider string
-	oauthproxy.UsageModelTotals
+// ExitUsage is the session token usage summary written by gbx-runtime-gb into
+// GBX_EXIT_META_FILE. InputTokens is full prompt input (inclusive of CacheReadTokens).
+type ExitUsage struct {
+	InputTokens      int64            `json:"input_tokens"`
+	OutputTokens     int64            `json:"output_tokens"`
+	CacheReadTokens  int64            `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64            `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int64            `json:"reasoning_tokens,omitempty"`
+	Requests         int              `json:"requests"`
+	Models           []ExitUsageModel `json:"models,omitempty"`
+}
+
+// ExitMeta is the structured exit payload written by gbx-runtime-gb on quit.
+type ExitMeta struct {
+	SessionID    string     `json:"session_id"`
+	Minimal      bool       `json:"minimal,omitempty"`
+	Title        string     `json:"title,omitempty"`
+	LastPrompt   string     `json:"last_prompt,omitempty"`
+	LastResponse string     `json:"last_response,omitempty"`
+	Model        string     `json:"model,omitempty"`
+	ModelName    string     `json:"model_name,omitempty"`
+	Usage        *ExitUsage `json:"usage,omitempty"`
 }
 
 // ExitSummaryInput collects everything gbx renders in its unified post-exit block.
@@ -39,7 +56,6 @@ type ExitSummaryInput struct {
 	ProviderName string
 	DefaultModel string
 	ResumeCmd    string
-	Usage        []ExitUsageEntry
 	LogPath      string
 	Duration     time.Duration
 }
@@ -81,10 +97,20 @@ func ReadExitMetaFile(path string) *ExitMeta {
 	meta.LastResponse = strings.TrimSpace(meta.LastResponse)
 	meta.Model = strings.TrimSpace(meta.Model)
 	meta.ModelName = strings.TrimSpace(meta.ModelName)
-	if meta.SessionID == "" && meta.Title == "" && meta.Model == "" && meta.ModelName == "" {
+	if meta.Usage != nil {
+		for i := range meta.Usage.Models {
+			meta.Usage.Models[i].Provider = strings.TrimSpace(meta.Usage.Models[i].Provider)
+			meta.Usage.Models[i].Model = strings.TrimSpace(meta.Usage.Models[i].Model)
+		}
+	}
+	if meta.SessionID == "" && meta.Title == "" && meta.Model == "" && meta.ModelName == "" && !hasExitUsage(meta.Usage) {
 		return nil
 	}
 	return &meta
+}
+
+func hasExitUsage(u *ExitUsage) bool {
+	return u != nil && (u.Requests > 0 || u.InputTokens > 0 || u.OutputTokens > 0 || len(u.Models) > 0)
 }
 
 // WithExitMetaFile returns env with GBX_EXIT_META_FILE set to path.
@@ -125,13 +151,17 @@ func FormatExitSummary(in ExitSummaryInput) string {
 	sessionID := ""
 	minimal := false
 	title := ""
+	var usage *ExitUsage
 	if in.Meta != nil {
 		sessionID = strings.TrimSpace(in.Meta.SessionID)
 		minimal = in.Meta.Minimal
 		title = strings.TrimSpace(in.Meta.Title)
+		if hasExitUsage(in.Meta.Usage) {
+			usage = in.Meta.Usage
+		}
 	}
 	logPath := strings.TrimSpace(in.LogPath)
-	if sessionID == "" && len(in.Usage) == 0 && logPath == "" {
+	if sessionID == "" && usage == nil && logPath == "" {
 		return ""
 	}
 
@@ -146,8 +176,8 @@ func FormatExitSummary(in ExitSummaryInput) string {
 			rows = append(rows, fmt.Sprintf("  Provider: %s", prov))
 		}
 	}
-	if len(in.Usage) > 0 {
-		rows = append(rows, formatExitTokenRows(in.Usage, in.ProviderName)...)
+	if usage != nil {
+		rows = append(rows, formatExitTokenRows(usage, in.ProviderName)...)
 	}
 	if resume := BuildResumeCommand(in.ResumeCmd, minimal, sessionID); resume != "" {
 		rows = append(rows, fmt.Sprintf("  Resume:   %s", resume))
@@ -169,49 +199,125 @@ func FormatExitSummary(in ExitSummaryInput) string {
 	return b.String()
 }
 
-func formatExitTokenRows(totals []ExitUsageEntry, activeProvider string) []string {
-	var totalIn, totalOut, totalCacheRead, totalCacheWrite int64
-	totalReqs := 0
-	for _, entry := range totals {
-		totalIn += entry.InputTokens
-		totalOut += entry.OutputTokens
-		totalCacheRead += entry.CacheReadTokens
-		totalCacheWrite += entry.CacheWriteTokens
-		totalReqs += entry.Requests
+func formatExitTokenRows(usage *ExitUsage, activeProvider string) []string {
+	if !hasExitUsage(usage) {
+		return nil
+	}
+	models := mergeExitUsageModels(usage.Models)
+
+	totalIn := usage.InputTokens
+	totalOut := usage.OutputTokens
+	totalCacheRead := usage.CacheReadTokens
+	totalCacheWrite := usage.CacheWriteTokens
+	totalReqs := usage.Requests
+	if totalIn == 0 && totalOut == 0 && totalReqs == 0 && len(models) > 0 {
+		for _, m := range models {
+			totalIn += m.InputTokens
+			totalOut += m.OutputTokens
+			totalCacheRead += m.CacheReadTokens
+			totalCacheWrite += m.CacheWriteTokens
+			totalReqs += m.Requests
+		}
 	}
 	if totalReqs == 0 && totalIn == 0 && totalOut == 0 {
 		return nil
 	}
-	line := fmt.Sprintf("  Tokens:   %s in · %s out", formatCompactTokens(totalIn), formatCompactTokens(totalOut))
-	if totalCacheRead > 0 || totalCacheWrite > 0 {
-		line += fmt.Sprintf(" · %s cache", formatCompactTokens(totalCacheRead+totalCacheWrite))
+
+	var line string
+	switch {
+	case totalCacheRead > 0 && totalCacheWrite > 0:
+		line = fmt.Sprintf("  Tokens:   %s in (%s cached, %s cache write) · %s out",
+			formatCompactTokens(totalIn),
+			formatCompactTokens(totalCacheRead),
+			formatCompactTokens(totalCacheWrite),
+			formatCompactTokens(totalOut))
+	case totalCacheRead > 0:
+		line = fmt.Sprintf("  Tokens:   %s in (%s cached) · %s out",
+			formatCompactTokens(totalIn),
+			formatCompactTokens(totalCacheRead),
+			formatCompactTokens(totalOut))
+	case totalCacheWrite > 0:
+		line = fmt.Sprintf("  Tokens:   %s in (%s cache write) · %s out",
+			formatCompactTokens(totalIn),
+			formatCompactTokens(totalCacheWrite),
+			formatCompactTokens(totalOut))
+	default:
+		line = fmt.Sprintf("  Tokens:   %s in · %s out",
+			formatCompactTokens(totalIn),
+			formatCompactTokens(totalOut))
 	}
 	if totalReqs > 0 {
-		unit := "reqs"
-		if totalReqs == 1 {
-			unit = "req"
-		}
-		line += fmt.Sprintf(" (%d %s)", totalReqs, unit)
+		line += fmt.Sprintf(" (%d %s)", totalReqs, formatReqUnit(totalReqs))
 	}
+
 	rows := []string{line}
-	showBreakdown := len(totals) > 1 ||
-		(len(totals) == 1 &&
-			strings.TrimSpace(totals[0].Provider) != "" &&
-			strings.TrimSpace(totals[0].Provider) != strings.TrimSpace(activeProvider))
+	showBreakdown := len(models) > 1 ||
+		(len(models) == 1 &&
+			models[0].Provider != "" &&
+			models[0].Provider != strings.TrimSpace(activeProvider))
 	if showBreakdown {
-		for _, entry := range totals {
-			label := strings.TrimSpace(entry.Model)
-			if prov := strings.TrimSpace(entry.Provider); prov != "" {
-				label = prov + " / " + label
+		for _, m := range models {
+			label := m.Model
+			if m.Provider != "" {
+				label = m.Provider + " / " + label
 			}
-			rows = append(rows, fmt.Sprintf("            %s: %s in / %s out (%d reqs)",
-				label,
-				formatCompactTokens(entry.InputTokens),
-				formatCompactTokens(entry.OutputTokens),
-				entry.Requests))
+			if m.Requests > 0 {
+				rows = append(rows, fmt.Sprintf("            %s: %s in / %s out (%d %s)",
+					label,
+					formatCompactTokens(m.InputTokens),
+					formatCompactTokens(m.OutputTokens),
+					m.Requests,
+					formatReqUnit(m.Requests)))
+			} else {
+				rows = append(rows, fmt.Sprintf("            %s: %s in / %s out",
+					label,
+					formatCompactTokens(m.InputTokens),
+					formatCompactTokens(m.OutputTokens)))
+			}
 		}
 	}
 	return rows
+}
+
+func formatReqUnit(n int) string {
+	if n == 1 {
+		return "req"
+	}
+	return "reqs"
+}
+
+func mergeExitUsageModels(models []ExitUsageModel) []ExitUsageModel {
+	if len(models) == 0 {
+		return nil
+	}
+	type mergeKey struct {
+		provider string
+		model    string
+	}
+	out := make([]ExitUsageModel, 0, len(models))
+	indexByKey := make(map[mergeKey]int, len(models))
+	for _, entry := range models {
+		prov := strings.TrimSpace(entry.Provider)
+		model := strings.TrimSpace(entry.Model)
+		if model == "" {
+			continue
+		}
+		key := mergeKey{provider: prov, model: model}
+		if idx, exists := indexByKey[key]; exists {
+			out[idx].InputTokens += entry.InputTokens
+			out[idx].OutputTokens += entry.OutputTokens
+			out[idx].CacheReadTokens += entry.CacheReadTokens
+			out[idx].CacheWriteTokens += entry.CacheWriteTokens
+			out[idx].ReasoningTokens += entry.ReasoningTokens
+			out[idx].Requests += entry.Requests
+			continue
+		}
+		indexByKey[key] = len(out)
+		entry.Provider = prov
+		entry.Model = model
+		out = append(out, entry)
+	}
+	return out
 }
 
 func formatCompactTokens(n int64) string {
@@ -259,57 +365,4 @@ func resolveExitDisplayModel(meta *ExitMeta, fallbackModel string, resolve func(
 		}
 	}
 	return strings.TrimSpace(resolve(fallbackModel))
-}
-
-func resolveProviderUsageDisplayNames(totals []ExitUsageEntry, resolve func(providerName, rawID string) string) []ExitUsageEntry {
-	if len(totals) == 0 {
-		return totals
-	}
-	type mergeKey struct {
-		provider string
-		model    string
-	}
-	out := make([]ExitUsageEntry, 0, len(totals))
-	indexByKey := make(map[mergeKey]int, len(totals))
-	for _, entry := range totals {
-		prov := strings.TrimSpace(entry.Provider)
-		label := strings.TrimSpace(entry.Model)
-		if resolve != nil {
-			if mapped := strings.TrimSpace(resolve(prov, entry.Model)); mapped != "" {
-				label = mapped
-			}
-		}
-		key := mergeKey{provider: prov, model: label}
-		if idx, exists := indexByKey[key]; exists {
-			out[idx].InputTokens += entry.InputTokens
-			out[idx].OutputTokens += entry.OutputTokens
-			out[idx].CacheReadTokens += entry.CacheReadTokens
-			out[idx].CacheWriteTokens += entry.CacheWriteTokens
-			out[idx].Requests += entry.Requests
-			continue
-		}
-		indexByKey[key] = len(out)
-		entry.Provider = prov
-		entry.Model = label
-		out = append(out, entry)
-	}
-	return out
-}
-
-func resolveUsageModelDisplayNames(totals []oauthproxy.UsageModelTotals, resolve func(string) string) []oauthproxy.UsageModelTotals {
-	if len(totals) == 0 || resolve == nil {
-		return totals
-	}
-	entries := make([]ExitUsageEntry, 0, len(totals))
-	for _, t := range totals {
-		entries = append(entries, ExitUsageEntry{UsageModelTotals: t})
-	}
-	resolved := resolveProviderUsageDisplayNames(entries, func(_ string, rawID string) string {
-		return resolve(rawID)
-	})
-	out := make([]oauthproxy.UsageModelTotals, 0, len(resolved))
-	for _, e := range resolved {
-		out = append(out, e.UsageModelTotals)
-	}
-	return out
 }

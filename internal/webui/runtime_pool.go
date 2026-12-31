@@ -348,15 +348,3 @@ func closePooled(entries []*pooledRuntime) {
 		entry.closeSession()
 	}
 }
-
-func subtractUsage(after, before Usage) Usage {
-	out := Usage{
-		InputTokens:  max(0, after.InputTokens-before.InputTokens),
-		OutputTokens: max(0, after.OutputTokens-before.OutputTokens),
-		DurationMs:   max(0, after.DurationMs-before.DurationMs),
-	}
-	if after.CostUSD >= before.CostUSD {
-		out.CostUSD = after.CostUSD - before.CostUSD
-	}
-	return out
-}

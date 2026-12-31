@@ -58,48 +58,6 @@ func (l *Launch) Close() {
 	}
 }
 
-// UsageSnapshot returns cumulative per-model token totals across the session,
-// including any providers switched in or out through Control.
-func (l *Launch) UsageSnapshot() []oauthproxy.UsageModelTotals {
-	if l == nil {
-		return nil
-	}
-	if l.Control != nil {
-		return l.Control.UsageSnapshot()
-	}
-	if l.Session != nil {
-		return usageSnapshot(l.Session.Runtime)
-	}
-	return nil
-}
-
-// ProviderUsageSnapshot returns cumulative per-(provider, model) token totals
-// across the session, including any providers switched in or out through Control.
-func (l *Launch) ProviderUsageSnapshot() []ExitUsageEntry {
-	if l == nil {
-		return nil
-	}
-	if l.Control != nil {
-		return l.Control.ProviderUsageSnapshot()
-	}
-	if l.Session != nil {
-		raw := usageSnapshot(l.Session.Runtime)
-		if len(raw) == 0 {
-			return nil
-		}
-		provName := strings.TrimSpace(l.Session.Provider.Name)
-		out := make([]ExitUsageEntry, 0, len(raw))
-		for _, entry := range raw {
-			out = append(out, ExitUsageEntry{
-				Provider:         provName,
-				UsageModelTotals: entry,
-			})
-		}
-		return out
-	}
-	return nil
-}
-
 // Command returns a Grok Build process using this launch's path and env.
 // Extra args are passed verbatim. Stdio is left unset.
 func (l *Launch) Command(args ...string) *exec.Cmd {
@@ -356,6 +314,7 @@ var reservedEnv = map[string]struct{}{
 	"GBX_GROK_PROMPT_SUGGESTIONS_MODEL": {},
 	"GBX_GROK_XAI_API_BASE_URL":         {},
 	"GBX_CONTROL_BASE_URL":              {},
+	"GBX_PROVIDER_NAME":                 {},
 	"GBX_RESUME_CMD":                    {},
 	"GBX_BUILTIN_MCP_URL":               {},
 	"GBX_BUILTIN_MCP_NAME":              {},
@@ -523,6 +482,9 @@ func buildGrokProcessEnvWithBuiltinMCP(inherited []string, p provider.Provider, 
 	}
 	if strings.TrimSpace(controlBaseURL) != "" {
 		env = append(env, "GBX_CONTROL_BASE_URL="+strings.TrimSpace(controlBaseURL))
+	}
+	if provName := strings.TrimSpace(p.Name); provName != "" {
+		env = append(env, "GBX_PROVIDER_NAME="+provName)
 	}
 	if strings.TrimSpace(resumeCmd) != "" {
 		env = append(env, "GBX_RESUME_CMD="+strings.TrimSpace(resumeCmd))
@@ -707,6 +669,7 @@ func NativeBrowserEnv(inherited []string, permissionMode string) []string {
 		switch upper {
 		case "GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_SANDBOX",
 			"GBX_GROK_CONFIG", "GBX_GROK_CONFIG_PATH", "GBX_GROK_SANDBOX",
+			"GBX_PROVIDER_NAME",
 			"GBX_BUILTIN_MCP_URL", "GBX_BUILTIN_MCP_NAME":
 			continue
 		}
@@ -819,6 +782,9 @@ func prepareWithOptions(ctx context.Context, grokPath string, p provider.Provide
 
 func buildLaunchFromSessionWithOptions(grokPath string, configured provider.Provider, session *providersession.Session, opts PrepareOptions, borrowed bool) (*Launch, error) {
 	resolved := session.Provider.Clone()
+	if strings.TrimSpace(resolved.Name) == "" {
+		resolved.Name = strings.TrimSpace(configured.Name)
+	}
 	var runtimeModels []string
 	var runtimeNames map[string]string
 	catalogAuthoritative := true
@@ -1082,13 +1048,11 @@ func RunWithOptions(grokPath string, p provider.Provider, opts PrepareOptions, a
 		displayModel := resolveExitDisplayModel(exitMeta, finalModel, func(rawID string) string {
 			return resolveModelForProvider(finalProvider, rawID)
 		})
-		usageTotals := resolveProviderUsageDisplayNames(launch.ProviderUsageSnapshot(), resolveModelForProvider)
 		if summary := FormatExitSummary(ExitSummaryInput{
 			Meta:         exitMeta,
 			ProviderName: finalProvider,
 			DefaultModel: displayModel,
 			ResumeCmd:    finalResumeCmd,
-			Usage:        usageTotals,
 			LogPath:      oauthproxy.LogFilePath(),
 			Duration:     time.Since(start),
 		}); summary != "" {
@@ -1180,12 +1144,4 @@ func writeSettingsBytes(data []byte, session string) (string, error) {
 		return "", fmt.Errorf("close settings file: %w", err)
 	}
 	return path, nil
-}
-
-func usageSnapshot(runtime *oauthproxy.Runtime) []oauthproxy.UsageModelTotals {
-	totals, ok := runtime.Usage().Snapshot()
-	if !ok {
-		return nil
-	}
-	return totals
 }

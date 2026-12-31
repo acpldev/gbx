@@ -74,7 +74,7 @@ func TestRetryUpstreamUpdatesProxyStatusAndCounts(t *testing.T) {
 	}
 }
 
-func TestProxyStatusTrackerConcurrentSafetyAndDeepCopy(t *testing.T) {
+func TestProxyStatusTrackerConcurrentSafety(t *testing.T) {
 	tracker := NewProxyStatusTracker()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -82,18 +82,13 @@ func TestProxyStatusTrackerConcurrentSafetyAndDeepCopy(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for j := 0; j < 20; j++ {
-				pct := float64(id*10 + j)
 				tracker.Set(ProxyStatusSnapshot{
-					State:           ProxyStateStreaming,
-					LastCacheHitPct: &pct,
-					Message:         "streaming",
+					State:   ProxyStateStreaming,
+					Message: "streaming",
 				})
 				tracker.RecordRetry(2, 3, 429, 1, "Retrying 2/3")
 				tracker.RecordAccountSwitch(2, 2, "Switching account (2/2)")
-				snap := tracker.Snapshot()
-				if snap.LastCacheHitPct != nil {
-					*snap.LastCacheHitPct = -1
-				}
+				_ = tracker.Snapshot()
 			}
 		}(i)
 	}

@@ -10,11 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/acpldev/gbx/internal/oauthproxy"
 	"github.com/acpldev/gbx/internal/provider"
 )
 
-func TestExitMetaFileRoundTrip(t *testing.T) {
+func TestExitMetaFileRoundTripWithRuntimeUsage(t *testing.T) {
 	path, err := CreateExitMetaFile("test_roundtrip")
 	if err != nil {
 		t.Fatalf("CreateExitMetaFile: %v", err)
@@ -26,13 +25,30 @@ func TestExitMetaFileRoundTrip(t *testing.T) {
 		t.Fatalf("expected nil for empty meta file, got %+v", got)
 	}
 
-	payload := `{"session_id":"01a2ca30-f056-7580-a115-f25e420c9a1e","minimal":true,"title":"Fix CI","model":"dfmodel","model_name":"DeepSeek-V4-Flash"}`
+	payload := `{"session_id":"01a2ca30-f056-7580-a115-f25e420c9a1e","minimal":true,"title":"Fix CI","model":"dfmodel","model_name":"DeepSeek-V4-Flash","usage":{"input_tokens":585800,"output_tokens":5600,"cache_read_tokens":453200,"cache_write_tokens":1200,"reasoning_tokens":800,"requests":10,"models":[{"provider":"qoder-team","model":"DeepSeek-Flash","input_tokens":585800,"output_tokens":5600,"cache_read_tokens":453200,"requests":10}]}}`
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	got := ReadExitMetaFile(path)
 	if got == nil || got.SessionID != "01a2ca30-f056-7580-a115-f25e420c9a1e" || !got.Minimal || got.Title != "Fix CI" || got.Model != "dfmodel" || got.ModelName != "DeepSeek-V4-Flash" {
 		t.Fatalf("unexpected ExitMeta: %+v", got)
+	}
+	if got.Usage == nil || got.Usage.InputTokens != 585800 || got.Usage.OutputTokens != 5600 || got.Usage.CacheReadTokens != 453200 || got.Usage.CacheWriteTokens != 1200 || got.Usage.ReasoningTokens != 800 || got.Usage.Requests != 10 || len(got.Usage.Models) != 1 || got.Usage.Models[0].Provider != "qoder-team" || got.Usage.Models[0].Model != "DeepSeek-Flash" {
+		t.Fatalf("unexpected ExitMeta.Usage: %+v", got.Usage)
+	}
+
+	// Usage-only ExitMeta (without session_id/title/model) is still accepted.
+	usageOnlyPath, err := CreateExitMetaFile("usage_only")
+	if err != nil {
+		t.Fatalf("CreateExitMetaFile(usage_only): %v", err)
+	}
+	defer os.Remove(usageOnlyPath)
+	if err := os.WriteFile(usageOnlyPath, []byte(`{"usage":{"input_tokens":1000,"output_tokens":200,"requests":1}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	usageOnly := ReadExitMetaFile(usageOnlyPath)
+	if usageOnly == nil || usageOnly.Usage == nil || usageOnly.Usage.Requests != 1 {
+		t.Fatalf("expected usage-only ExitMeta accepted, got %+v", usageOnly)
 	}
 }
 
@@ -41,44 +57,99 @@ func TestFormatExitSummaryUnifiedOutput(t *testing.T) {
 		t.Fatalf("expected empty summary when no session/usage/log, got %q", got)
 	}
 
+	// Cache read only: 585.8K in (453.2K cached) · 5.6K out (10 reqs).
 	out := FormatExitSummary(ExitSummaryInput{
 		Meta: &ExitMeta{
 			SessionID: "01a2ca30-f056-7580-a115-f25e420c9a1e",
 			Minimal:   false,
 			Title:     "Refactor provider picker",
-		},
-		ProviderName: "qoder-demo",
-		DefaultModel: "auto",
-		ResumeCmd:    "gbx",
-		Usage: []ExitUsageEntry{
-			{
-				Provider: "qoder-demo",
-				UsageModelTotals: oauthproxy.UsageModelTotals{
-					Model: "auto",
-					UsageTotals: oauthproxy.UsageTotals{
-						InputTokens:     12400,
-						OutputTokens:    2500,
-						CacheReadTokens: 4000,
-						Requests:        3,
+			Usage: &ExitUsage{
+				InputTokens:     585800,
+				OutputTokens:    5600,
+				CacheReadTokens: 453200,
+				Requests:        10,
+				Models: []ExitUsageModel{
+					{
+						Provider:        "qoder-demo",
+						Model:           "Auto",
+						InputTokens:     585800,
+						OutputTokens:    5600,
+						CacheReadTokens: 453200,
+						Requests:        10,
 					},
 				},
 			},
 		},
-		LogPath: "/tmp/gbx-debug.log",
+		ProviderName: "qoder-demo",
+		DefaultModel: "Auto",
+		ResumeCmd:    "gbx",
+		LogPath:      "/tmp/gbx-debug.log",
 	})
 	if !strings.HasPrefix(out, "── gbx ──") {
 		t.Fatalf("exit summary must start immediately without leading blank line, got:\n%q", out)
 	}
 	for _, want := range []string{
 		"Title:    Refactor provider picker",
-		"Provider: qoder-demo (auto)",
-		"Tokens:   12.4K in · 2.5K out · 4.0K cache (3 reqs)",
+		"Provider: qoder-demo (Auto)",
+		"Tokens:   585.8K in (453.2K cached) · 5.6K out (10 reqs)",
 		"Resume:   gbx --resume 01a2ca30-f056-7580-a115-f25e420c9a1e",
 		"Log:      /tmp/gbx-debug.log",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("exit summary missing %q:\n%s", want, out)
 		}
+	}
+	// Single model matching active provider omits redundant breakdown row.
+	if strings.Contains(out, "qoder-demo / Auto:") {
+		t.Fatalf("expected single active-provider model to omit breakdown sub-row:\n%s", out)
+	}
+
+	// Both cache read and cache write, singular 1 req.
+	bothCache := FormatExitSummary(ExitSummaryInput{
+		Meta: &ExitMeta{
+			SessionID: "sess-both-cache",
+			Usage: &ExitUsage{
+				InputTokens:      12400,
+				OutputTokens:     2500,
+				CacheReadTokens:  4000,
+				CacheWriteTokens: 1500,
+				Requests:         1,
+			},
+		},
+	})
+	if !strings.Contains(bothCache, "Tokens:   12.4K in (4.0K cached, 1.5K cache write) · 2.5K out (1 req)") {
+		t.Fatalf("unexpected both-cache formatting:\n%s", bothCache)
+	}
+
+	// Cache write only.
+	writeOnly := FormatExitSummary(ExitSummaryInput{
+		Meta: &ExitMeta{
+			SessionID: "sess-write-cache",
+			Usage: &ExitUsage{
+				InputTokens:      8000,
+				OutputTokens:     500,
+				CacheWriteTokens: 2000,
+				Requests:         2,
+			},
+		},
+	})
+	if !strings.Contains(writeOnly, "Tokens:   8.0K in (2.0K cache write) · 500 out (2 reqs)") {
+		t.Fatalf("unexpected write-only cache formatting:\n%s", writeOnly)
+	}
+
+	// No cache tokens at all.
+	noCache := FormatExitSummary(ExitSummaryInput{
+		Meta: &ExitMeta{
+			SessionID: "sess-no-cache",
+			Usage: &ExitUsage{
+				InputTokens:  3000,
+				OutputTokens: 400,
+				Requests:     3,
+			},
+		},
+	})
+	if !strings.Contains(noCache, "Tokens:   3.0K in · 400 out (3 reqs)") {
+		t.Fatalf("unexpected no-cache formatting:\n%s", noCache)
 	}
 }
 
@@ -89,7 +160,7 @@ func TestBuildResumeCommandMinimalAndExplicitProvider(t *testing.T) {
 	}
 }
 
-func TestResolveExitDisplayModelAndUsageRows(t *testing.T) {
+func TestResolveExitDisplayModelAndRuntimeHotSwitchBreakdown(t *testing.T) {
 	labels := map[string]string{
 		"dfmodel": "DeepSeek-V4-Flash",
 		"cmodel":  "Sonus",
@@ -123,98 +194,89 @@ func TestResolveExitDisplayModelAndUsageRows(t *testing.T) {
 		t.Fatalf("fallbackModel resolution got %q, want DeepSeek-V4-Flash", got)
 	}
 
-	// Multi-model Tokens rows resolve opaque IDs and merge same display-name aliases.
-	usage := resolveProviderUsageDisplayNames([]ExitUsageEntry{
-		{UsageModelTotals: oauthproxy.UsageModelTotals{Model: "dfmodel", UsageTotals: oauthproxy.UsageTotals{InputTokens: 1000, OutputTokens: 200, Requests: 1}}},
-		{UsageModelTotals: oauthproxy.UsageModelTotals{Model: "dfmodel[1m]", UsageTotals: oauthproxy.UsageTotals{InputTokens: 500, OutputTokens: 100, Requests: 1}}},
-		{UsageModelTotals: oauthproxy.UsageModelTotals{Model: "cmodel", UsageTotals: oauthproxy.UsageTotals{InputTokens: 2000, OutputTokens: 400, Requests: 2}}},
-	}, func(_ string, raw string) string { return resolve(raw) })
+	// Multi-provider runtime-reported ExitUsage merges identical (provider, model)
+	// entries and keeps different providers sharing a model name strictly separate.
 	out := FormatExitSummary(ExitSummaryInput{
-		Meta:         &ExitMeta{SessionID: "sess-wrapped", Title: "Check model names"},
-		ProviderName: "qoder-team",
-		DefaultModel: resolveExitDisplayModel(&ExitMeta{Model: "dfmodel"}, "cmodel", resolve),
-		ResumeCmd:    "gbx",
-		Usage:        usage,
-	})
-	if !strings.HasPrefix(out, "── gbx ──") {
-		t.Fatalf("exit summary must start immediately without leading blank line, got:\n%q", out)
-	}
-	for _, want := range []string{
-		"Provider: qoder-team (DeepSeek-V4-Flash)",
-		"            DeepSeek-V4-Flash: 1.5K in / 300 out (2 reqs)",
-		"            Sonus: 2.0K in / 400 out (2 reqs)",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("exit summary missing %q:\n%s", want, out)
-		}
-	}
-	for _, rawID := range []string{"dfmodel", "cmodel"} {
-		if strings.Contains(out, rawID) {
-			t.Fatalf("exit summary leaked raw model ID %q:\n%s", rawID, out)
-		}
-	}
-}
-
-func TestFormatExitSummaryProviderAttributedUsageHotSwitch(t *testing.T) {
-	qoderLabels := map[string]string{
-		"dfmodel": "DeepSeek-Flash",
-		"auto":    "Auto",
-	}
-	resolve := func(providerName, raw string) string {
-		if providerName == "qoder-team" {
-			if mapped := lookupCatalogDisplayName(raw, qoderLabels, nil); mapped != "" {
-				return mapped
-			}
-		}
-		return strings.TrimSpace(raw)
-	}
-
-	// Same provider aliases merge, while different providers sharing a model name stay distinct.
-	entries := resolveProviderUsageDisplayNames([]ExitUsageEntry{
-		{Provider: "qoder-team", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "dfmodel", UsageTotals: oauthproxy.UsageTotals{InputTokens: 60000, OutputTokens: 1500, Requests: 3}}},
-		{Provider: "qoder-team", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "dfmodel[1m]", UsageTotals: oauthproxy.UsageTotals{InputTokens: 3500, OutputTokens: 500, Requests: 1}}},
-		{Provider: "qoder-team", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "auto", UsageTotals: oauthproxy.UsageTotals{InputTokens: 2000, OutputTokens: 300, Requests: 1}}},
-		{Provider: "cc", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "deepseek-v4.1-flash", UsageTotals: oauthproxy.UsageTotals{InputTokens: 10000, OutputTokens: 800, Requests: 2}}},
-		{Provider: "cc", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "Auto", UsageTotals: oauthproxy.UsageTotals{InputTokens: 1000, OutputTokens: 100, Requests: 1}}},
-	}, resolve)
-
-	out := FormatExitSummary(ExitSummaryInput{
-		Meta:         &ExitMeta{SessionID: "sess-hotswitch", Title: "Hot switch attribution"},
+		Meta: &ExitMeta{
+			SessionID: "sess-hotswitch",
+			Title:     "Hot switch attribution",
+			Usage: &ExitUsage{
+				InputTokens:     76500,
+				OutputTokens:    3200,
+				CacheReadTokens: 40000,
+				Requests:        8,
+				Models: []ExitUsageModel{
+					{Provider: "qoder-team", Model: "DeepSeek-Flash", InputTokens: 60000, OutputTokens: 1500, Requests: 3},
+					{Provider: "qoder-team", Model: "DeepSeek-Flash", InputTokens: 3500, OutputTokens: 500, Requests: 1},
+					{Provider: "qoder-team", Model: "Auto", InputTokens: 2000, OutputTokens: 300, Requests: 1},
+					{Provider: "cc", Model: "deepseek-v4.1-flash", InputTokens: 10000, OutputTokens: 800, Requests: 2},
+					{Provider: "cc", Model: "Auto", InputTokens: 1000, OutputTokens: 100, Requests: 1},
+				},
+			},
+		},
 		ProviderName: "cc",
 		DefaultModel: "deepseek-v4.1-flash",
 		ResumeCmd:    "gbx --provider cc",
-		Usage:        entries,
 	})
 	for _, want := range []string{
 		"Provider: cc (deepseek-v4.1-flash)",
+		"Tokens:   76.5K in (40.0K cached) · 3.2K out (8 reqs)",
 		"            qoder-team / DeepSeek-Flash: 63.5K in / 2.0K out (4 reqs)",
-		"            qoder-team / Auto: 2.0K in / 300 out (1 reqs)",
+		"            qoder-team / Auto: 2.0K in / 300 out (1 req)",
 		"            cc / deepseek-v4.1-flash: 10.0K in / 800 out (2 reqs)",
-		"            cc / Auto: 1.0K in / 100 out (1 reqs)",
+		"            cc / Auto: 1.0K in / 100 out (1 req)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("hot-switch exit summary missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "dfmodel") {
-		t.Fatalf("hot-switch exit summary leaked raw dfmodel:\n%s", out)
-	}
 
 	// Single usage entry whose provider differs from final active ProviderName still renders sub-row.
 	singleDiff := FormatExitSummary(ExitSummaryInput{
-		Meta:         &ExitMeta{SessionID: "sess-diff-prov"},
+		Meta: &ExitMeta{
+			SessionID: "sess-diff-prov",
+			Usage: &ExitUsage{
+				InputTokens:  5000,
+				OutputTokens: 400,
+				Requests:     2,
+				Models: []ExitUsageModel{
+					{Provider: "qoder-team", Model: "DeepSeek-Flash", InputTokens: 5000, OutputTokens: 400, Requests: 2},
+				},
+			},
+		},
 		ProviderName: "cc",
 		DefaultModel: "deepseek-v4.1-flash",
-		Usage: []ExitUsageEntry{
-			{Provider: "qoder-team", UsageModelTotals: oauthproxy.UsageModelTotals{Model: "DeepSeek-Flash", UsageTotals: oauthproxy.UsageTotals{InputTokens: 5000, OutputTokens: 400, Requests: 2}}},
-		},
 	})
 	if !strings.Contains(singleDiff, "            qoder-team / DeepSeek-Flash: 5.0K in / 400 out (2 reqs)") {
 		t.Fatalf("expected provider attribution sub-row when single usage entry differs from active provider:\n%s", singleDiff)
 	}
+
+	// Empty provider falls back to plain <model> without a leading slash.
+	unattributed := FormatExitSummary(ExitSummaryInput{
+		Meta: &ExitMeta{
+			SessionID: "sess-plain",
+			Usage: &ExitUsage{
+				InputTokens:  3500,
+				OutputTokens: 700,
+				Requests:     4,
+				Models: []ExitUsageModel{
+					{Model: "DeepSeek-V4-Flash", InputTokens: 1500, OutputTokens: 300, Requests: 2},
+					{Model: "Sonus", InputTokens: 2000, OutputTokens: 400, Requests: 2},
+				},
+			},
+		},
+	})
+	for _, want := range []string{
+		"            DeepSeek-V4-Flash: 1.5K in / 300 out (2 reqs)",
+		"            Sonus: 2.0K in / 400 out (2 reqs)",
+	} {
+		if !strings.Contains(unattributed, want) {
+			t.Fatalf("unattributed exit summary missing %q:\n%s", want, unattributed)
+		}
+	}
 }
 
-func TestRunWithProfileAndResumeOmitsPreLaunchBannerAndDisplaysWrappedModel(t *testing.T) {
+func TestRunWithProfileAndResumeOmitsPreLaunchBannerAndDisplaysRuntimeUsage(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test requires POSIX sh")
 	}
@@ -231,7 +293,7 @@ func TestRunWithProfileAndResumeOmitsPreLaunchBannerAndDisplaysWrappedModel(t *t
 	scriptPath := filepath.Join(t.TempDir(), "fake-grok")
 	script := `#!/bin/sh
 if [ -n "$GBX_EXIT_META_FILE" ]; then
-  printf '{"session_id":"sess-no-banner","title":"No Banner Test","model":"dfmodel"}\n' > "$GBX_EXIT_META_FILE"
+  printf '{"session_id":"sess-no-banner","title":"No Banner Test","model":"dfmodel","usage":{"input_tokens":585800,"output_tokens":5600,"cache_read_tokens":453200,"requests":10,"models":[{"provider":"%s","model":"DeepSeek-V4-Flash","input_tokens":585800,"output_tokens":5600,"cache_read_tokens":453200,"requests":10}]}}\n' "$GBX_PROVIDER_NAME" > "$GBX_EXIT_META_FILE"
 fi
 exit 0
 `
@@ -278,6 +340,7 @@ exit 0
 		"── gbx ──",
 		"Title:    No Banner Test",
 		"Provider: qoder-banner-test (DeepSeek-V4-Flash)",
+		"Tokens:   585.8K in (453.2K cached) · 5.6K out (10 reqs)",
 		"Resume:   gbx --resume sess-no-banner",
 	} {
 		if !strings.Contains(stderrText, want) {

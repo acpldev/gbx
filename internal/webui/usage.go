@@ -22,8 +22,8 @@ type cachedUsageGateway struct {
 }
 
 // handleUsage serves GET /api/usage with live provider quota, credits, wrapped
-// display model names, and session token usage backed by ControlGateway.Usage
-// and oauthproxy.Runtime.QuotaSnapshot. Raw API keys and OAuth tokens are never
+// display model names, and proxy status backed by ControlGateway.Usage and
+// oauthproxy.Runtime.QuotaSnapshot. Raw API keys and OAuth tokens are never
 // included in the response.
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -57,7 +57,6 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 				Kind:     "native",
 				Protocol: "grok",
 			},
-			Session: groklaunch.SessionUsage{Models: []groklaunch.SessionModelUsage{}},
 		})
 		return
 	}
@@ -82,9 +81,6 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if resp.Error != "" {
 		resp.Error = redactSecrets(resp.Error)
 	}
-	if resp.Session.Models == nil {
-		resp.Session.Models = []groklaunch.SessionModelUsage{}
-	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -106,8 +102,7 @@ func (s *Server) usageForProvider(ctx context.Context, p provider.Provider, refr
 				Protocol:     provider.ProtocolLabelForProvider(p),
 				DefaultModel: s.resolveProviderDisplayDefaultModel(p),
 			},
-			Session: groklaunch.SessionUsage{Models: []groklaunch.SessionModelUsage{}},
-			Error:   redactSecrets(err.Error()),
+			Error: redactSecrets(err.Error()),
 		}
 	}
 	return gw.Usage(ctx, refresh)

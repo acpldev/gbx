@@ -160,8 +160,8 @@ func TestControlGatewayUsageProvidersAndHotSwitch(t *testing.T) {
 	if usage.Credits == nil || usage.Credits.BalanceUSD == nil || *usage.Credits.BalanceUSD != 15.5 {
 		t.Fatalf("unexpected credits: %+v", usage.Credits)
 	}
-	if usage.Session.TotalInputTokens != 1200 || usage.Session.TotalOutputTokens != 300 || usage.ProxyLogPath != "/tmp/gbx-session.log" {
-		t.Fatalf("unexpected session usage: %+v log=%q", usage.Session, usage.ProxyLogPath)
+	if usage.ProxyLogPath != "/tmp/gbx-session.log" {
+		t.Fatalf("unexpected proxy log path: %q", usage.ProxyLogPath)
 	}
 
 	// Second call within TTL hits in-memory cache without re-fetching upstream.
@@ -210,21 +210,23 @@ func TestControlGatewayUsageProvidersAndHotSwitch(t *testing.T) {
 		t.Fatalf("expected /v1/models to route to prov-b after hot switch, got %d: %s", modelsResp.StatusCode, modelsBuf.String())
 	}
 
-	// Cumulative session usage after switching still retains prov-a's earlier tokens and shows prov-b's custom quota.
+	// /gbx/v1/usage after switching shows prov-b's metadata & custom quota without proxy session token interception.
 	afterResp := doReq(http.MethodGet, gw.ControlBaseURL()+"/usage", nil, true)
+	var afterBuf bytes.Buffer
+	_, _ = afterBuf.ReadFrom(afterResp.Body)
+	afterResp.Body.Close()
+	if strings.Contains(afterBuf.String(), `"session":`) {
+		t.Fatalf("/gbx/v1/usage must not emit proxy-intercepted session field: %s", afterBuf.String())
+	}
 	var afterUsage UsageResponse
-	if err := json.NewDecoder(afterResp.Body).Decode(&afterUsage); err != nil {
+	if err := json.Unmarshal(afterBuf.Bytes(), &afterUsage); err != nil {
 		t.Fatal(err)
 	}
-	afterResp.Body.Close()
 	if afterUsage.Provider.Name != "prov-b" || afterUsage.Provider.Plan != "Relay Pro" {
 		t.Fatalf("unexpected provider after switch: %+v", afterUsage.Provider)
 	}
 	if len(afterUsage.Quotas) != 1 || afterUsage.Quotas[0].Label != "5h window" || afterUsage.Quotas[0].UsedPct != 32 {
 		t.Fatalf("unexpected custom quotas after switch: %+v", afterUsage.Quotas)
-	}
-	if afterUsage.Session.TotalInputTokens != 1200 {
-		t.Fatalf("lost archived session tokens after switch: %+v", afterUsage.Session)
 	}
 }
 
@@ -347,14 +349,14 @@ func TestControlGatewayQoderQuotaAndErrorFallback(t *testing.T) {
 	if q1.Label != "Add-on Credits" || q1.Used == nil || *q1.Used != 200 || q1.Total == nil || *q1.Total != 1000 || q1.Remaining == nil || *q1.Remaining != 800 || q1.UsedPct != 20 || q1.Unit != "credits" {
 		t.Fatalf("unexpected add-on quota window: %+v", q1)
 	}
-	if usage.Session.TotalInputTokens != 450 || usage.Session.TotalOutputTokens != 120 {
-		t.Fatalf("unexpected session totals: %+v", usage.Session)
-	}
 	if strings.Contains(rawJSON, "local-test-key") {
 		t.Fatalf("leaked backing key in /usage JSON: %s", rawJSON)
 	}
+	if strings.Contains(rawJSON, `"session":`) {
+		t.Fatalf("unexpected proxy session field in /usage JSON: %s", rawJSON)
+	}
 
-	// 2. Upstream quota failure is non-fatal: falls back to "Qoder", sets error, preserves session totals.
+	// 2. Upstream quota failure is non-fatal: falls back to "Qoder", sets error, preserves proxy log path.
 	failQuota.Store(true)
 	errUsage, _ := fetchUsage("?refresh=1")
 	if errUsage.Provider.Plan != "Qoder" {
@@ -366,8 +368,8 @@ func TestControlGatewayQoderQuotaAndErrorFallback(t *testing.T) {
 	if len(errUsage.Quotas) != 0 {
 		t.Fatalf("expected no quotas on error fallback, got %+v", errUsage.Quotas)
 	}
-	if errUsage.Session.TotalInputTokens != 450 || errUsage.Session.TotalOutputTokens != 120 {
-		t.Fatalf("lost session totals on quota failure: %+v", errUsage.Session)
+	if errUsage.ProxyLogPath != "/tmp/gbx-qoder.log" {
+		t.Fatalf("lost proxy log path on quota failure: %q", errUsage.ProxyLogPath)
 	}
 }
 
@@ -598,14 +600,11 @@ func TestControlGatewayWrappedDisplayModelNames(t *testing.T) {
 		}
 	}
 
-	// 1. /gbx/v1/usage exposes wrapped display names for DefaultModel and Session.Models.
+	// 1. /gbx/v1/usage exposes wrapped display name for DefaultModel.
 	var usage UsageResponse
 	doJSON(http.MethodGet, "/usage", nil, &usage)
 	if usage.Provider.DefaultModel != "DeepSeek-V4-Flash" {
 		t.Fatalf("usage.Provider.DefaultModel = %q, want DeepSeek-V4-Flash", usage.Provider.DefaultModel)
-	}
-	if len(usage.Session.Models) != 2 || usage.Session.Models[0].Model != "DeepSeek-V4-Flash" || usage.Session.Models[1].Model != "Auto" {
-		t.Fatalf("unexpected wrapped session models: %+v", usage.Session.Models)
 	}
 
 	// 2. /gbx/v1/provider/switch keeps raw DefaultModel wire ID and populates DefaultModelName.
@@ -621,14 +620,15 @@ func TestControlGatewayWrappedDisplayModelNames(t *testing.T) {
 		t.Fatalf("SwitchProviderResponse.Provider.DefaultModel = %q, want Sonus", switched.Provider.DefaultModel)
 	}
 
-	// 3. /gbx/v1/usage after switching still resolves archived previous-provider models and new active default.
+	// 3. /gbx/v1/usage after switching reflects new active default model display name
+	// and DisplayModelNameForProvider still resolves previous provider labels.
 	var afterUsage UsageResponse
 	doJSON(http.MethodGet, "/usage", nil, &afterUsage)
 	if afterUsage.Provider.DefaultModel != "Sonus" {
 		t.Fatalf("after switch usage.Provider.DefaultModel = %q, want Sonus", afterUsage.Provider.DefaultModel)
 	}
-	if len(afterUsage.Session.Models) != 2 || afterUsage.Session.Models[0].Model != "DeepSeek-V4-Flash" || afterUsage.Session.Models[1].Model != "Auto" {
-		t.Fatalf("archived models lost wrapped display names after switch: %+v", afterUsage.Session.Models)
+	if got := gw.DisplayModelNameForProvider("qoder-a", "dfmodel"); got != "DeepSeek-V4-Flash" {
+		t.Fatalf("DisplayModelNameForProvider(qoder-a, dfmodel) = %q, want DeepSeek-V4-Flash", got)
 	}
 }
 
@@ -756,7 +756,7 @@ func TestControlGatewayBuiltinMCPAndInProcessAPIs(t *testing.T) {
 
 	// 3. In-process Go control APIs: Usage, Providers, SwitchProvider.
 	usage := gw.Usage(context.Background(), false)
-	if usage.Provider.Name != "prov-a" || usage.Provider.DefaultModel != "DeepSeek-V4-Flash" || usage.Session.TotalInputTokens != 500 {
+	if usage.Provider.Name != "prov-a" || usage.Provider.DefaultModel != "DeepSeek-V4-Flash" {
 		t.Fatalf("in-process Usage = %+v", usage)
 	}
 	providers := gw.Providers(context.Background())
@@ -775,7 +775,7 @@ func TestControlGatewayBuiltinMCPAndInProcessAPIs(t *testing.T) {
 		t.Fatalf("unexpected SwitchProvider response: %+v", switched)
 	}
 	afterUsage := gw.Usage(context.Background(), false)
-	if afterUsage.Provider.Name != "prov-b" || afterUsage.Provider.DefaultModel != "Sonus" || afterUsage.Session.TotalInputTokens != 500 {
+	if afterUsage.Provider.Name != "prov-b" || afterUsage.Provider.DefaultModel != "Sonus" {
 		t.Fatalf("unexpected Usage after in-process SwitchProvider: %+v", afterUsage)
 	}
 }
@@ -1069,7 +1069,7 @@ func TestControlGatewayHelperModelRoutingAndAPI(t *testing.T) {
 	}
 }
 
-func TestControlGatewayStatusCacheHitRetryHeadersAndLogAPI(t *testing.T) {
+func TestControlGatewayStatusRetryHeadersAndLogAPI(t *testing.T) {
 	var mode atomic.Int32
 	var retryHits atomic.Int32
 	fakeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1151,7 +1151,7 @@ func TestControlGatewayStatusCacheHitRetryHeadersAndLogAPI(t *testing.T) {
 
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	// 1. Successful call with prompt cache hit attaches X-GBX-Cache-Hit-Pct header and populates /gbx/v1/status & /gbx/v1/usage.
+	// 1. Successful call emits NO proxy X-GBX-Cache-Hit-Pct header and /gbx/v1/usage omits proxy session tokens.
 	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.Endpoint()+"/responses", strings.NewReader(`{"model":"m1","input":"hi","stream":false}`))
 	req1.Header.Set("Authorization", "Bearer "+gw.APIKey())
 	resp1, err := client.Do(req1)
@@ -1162,8 +1162,8 @@ func TestControlGatewayStatusCacheHitRetryHeadersAndLogAPI(t *testing.T) {
 	if resp1.StatusCode != http.StatusOK {
 		t.Fatalf("call 1 status = %d", resp1.StatusCode)
 	}
-	if gotHdr := resp1.Header.Get("X-GBX-Cache-Hit-Pct"); gotHdr != "80.0" {
-		t.Fatalf("X-GBX-Cache-Hit-Pct = %q, want 80.0", gotHdr)
+	if gotHdr := resp1.Header.Get("X-GBX-Cache-Hit-Pct"); gotHdr != "" {
+		t.Fatalf("X-GBX-Cache-Hit-Pct = %q, want empty (token/cache accounting moved to runtime)", gotHdr)
 	}
 
 	getStatus := func() ProxyStatusResponse {
@@ -1186,15 +1186,16 @@ func TestControlGatewayStatusCacheHitRetryHeadersAndLogAPI(t *testing.T) {
 	if st.Provider != "prov-a" || st.Status.State != oauthproxy.ProxyStateIdle || st.Status.LastErrorKind != "" {
 		t.Fatalf("unexpected idle status: %+v", st)
 	}
-	if st.Status.LastCacheHitPct == nil || *st.Status.LastCacheHitPct != 80.0 || st.Status.SessionCacheHitPct == nil || *st.Status.SessionCacheHitPct != 80.0 {
-		t.Fatalf("unexpected cache hit stats: %+v", st.Status)
-	}
 	if len(st.SuggestedProviders) != 0 {
 		t.Fatalf("expected no suggested_providers when healthy, got %v", st.SuggestedProviders)
 	}
 	usage := gw.Usage(context.Background(), false)
-	if usage.ProxyStatus == nil || usage.ProxyStatus.SessionCacheHitPct == nil || *usage.ProxyStatus.SessionCacheHitPct != 80.0 {
+	if usage.ProxyStatus == nil || usage.ProxyStatus.State != oauthproxy.ProxyStateIdle {
 		t.Fatalf("expected UsageResponse.ProxyStatus populated, got %+v", usage.ProxyStatus)
+	}
+	usageJSON, _ := json.Marshal(usage)
+	if strings.Contains(string(usageJSON), `"session"`) || strings.Contains(string(usageJSON), `"last_cache_hit_pct"`) || strings.Contains(string(usageJSON), `"session_cache_hit_pct"`) {
+		t.Fatalf("UsageResponse leaked removed proxy token/cache fields: %s", usageJSON)
 	}
 
 	// 2. Quota 429 sets quota_exceeded and suggests prov-b, prov-c (excluding active prov-a).
@@ -1330,7 +1331,7 @@ func TestModelOptionCapabilitiesContextWindowAndModalities(t *testing.T) {
 	}
 }
 
-func TestControlGatewayHotSwitchPreservesProviderUsageAndDisplayNames(t *testing.T) {
+func TestControlGatewayHotSwitchPreservesProviderDisplayNamesWithoutProxyUsage(t *testing.T) {
 	fakeQoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
@@ -1395,35 +1396,24 @@ func TestControlGatewayHotSwitchPreservesProviderUsageAndDisplayNames(t *testing
 	}
 	defer gw.Close()
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	sendTurn := func(model string) {
-		t.Helper()
-		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.Endpoint()+"/responses",
-			strings.NewReader(`{"model":"`+model+`","input":"hi","stream":false}`))
-		req.Header.Set("Authorization", "Bearer "+gw.APIKey())
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("model %q status = %d", model, resp.StatusCode)
-		}
-	}
-
-	// 1. Run dfmodel & auto on qoder-demo.
-	sendTurn("dfmodel")
-	sendTurn("auto")
-
-	// 2. Hot-switch to cc and run deepseek-v4.1-flash & auto.
+	// Hot-switch to cc.
 	if _, err := gw.SwitchProvider(context.Background(), SwitchProviderRequest{Provider: "cc"}); err != nil {
 		t.Fatalf("SwitchProvider(cc): %v", err)
 	}
-	sendTurn("deepseek-v4.1-flash")
-	sendTurn("auto")
 
-	// 3. Verify GET /gbx/v1/usage preserves provider attribution and provider-specific display names.
+	// Per-provider display-name lookup keeps qoder-demo and cc strictly isolated.
+	if got := gw.DisplayModelNameForProvider("qoder-demo", "dfmodel"); got != "DeepSeek-Flash" {
+		t.Fatalf("DisplayModelNameForProvider(qoder-demo, dfmodel) = %q, want DeepSeek-Flash", got)
+	}
+	if got := gw.DisplayModelNameForProvider("qoder-demo", "auto"); got != "Auto" {
+		t.Fatalf("DisplayModelNameForProvider(qoder-demo, auto) = %q, want Auto", got)
+	}
+	if got := gw.DisplayModelNameForProvider("cc", "auto"); got != "auto" {
+		t.Fatalf("DisplayModelNameForProvider(cc, auto) = %q, want auto (no cross-provider label leak)", got)
+	}
+
+	// GET /gbx/v1/usage omits proxy-intercepted session tokens.
+	client := &http.Client{Timeout: 5 * time.Second}
 	usageReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, gw.ControlBaseURL()+"/usage", nil)
 	usageReq.Header.Set("Authorization", "Bearer "+gw.APIKey())
 	usageResp, err := client.Do(usageReq)
@@ -1431,53 +1421,9 @@ func TestControlGatewayHotSwitchPreservesProviderUsageAndDisplayNames(t *testing
 		t.Fatal(err)
 	}
 	defer usageResp.Body.Close()
-	var usage UsageResponse
-	if err := json.NewDecoder(usageResp.Body).Decode(&usage); err != nil {
-		t.Fatal(err)
-	}
-
-	wantRows := []struct {
-		provider string
-		model    string
-		in       int64
-		out      int64
-		reqs     int
-	}{
-		{"qoder-demo", "DeepSeek-Flash", 1200, 300, 1},
-		{"qoder-demo", "Auto", 1200, 300, 1},
-		{"cc", "deepseek-v4.1-flash", 2400, 600, 1},
-		{"cc", "auto", 2400, 600, 1},
-	}
-	if len(usage.Session.Models) != len(wantRows) {
-		t.Fatalf("usage.Session.Models = %+v, want %d rows", usage.Session.Models, len(wantRows))
-	}
-	for i, want := range wantRows {
-		got := usage.Session.Models[i]
-		if got.Provider != want.provider || got.Model != want.model || got.InputTokens != want.in || got.OutputTokens != want.out || got.Requests != want.reqs {
-			t.Fatalf("usage.Session.Models[%d] = %+v, want %+v", i, got, want)
-		}
-	}
-
-	// 4. Verify FormatExitSummary using ControlGateway's ProviderUsageSnapshot + DisplayModelNameForProvider.
-	exitUsage := resolveProviderUsageDisplayNames(gw.ProviderUsageSnapshot(), gw.DisplayModelNameForProvider)
-	summary := FormatExitSummary(ExitSummaryInput{
-		Meta:         &ExitMeta{SessionID: "sess-hot-usage", Title: "Provider switch"},
-		ProviderName: "cc",
-		DefaultModel: gw.DisplayModelNameForProvider("cc", "deepseek-v4.1-flash"),
-		ResumeCmd:    "gbx --provider cc",
-		Usage:        exitUsage,
-	})
-	for _, want := range []string{
-		"            qoder-demo / DeepSeek-Flash: 1.2K in / 300 out (1 reqs)",
-		"            qoder-demo / Auto: 1.2K in / 300 out (1 reqs)",
-		"            cc / deepseek-v4.1-flash: 2.4K in / 600 out (1 reqs)",
-		"            cc / auto: 2.4K in / 600 out (1 reqs)",
-	} {
-		if !strings.Contains(summary, want) {
-			t.Fatalf("exit summary missing %q:\n%s", want, summary)
-		}
-	}
-	if strings.Contains(summary, "dfmodel") {
-		t.Fatalf("exit summary leaked raw dfmodel:\n%s", summary)
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(usageResp.Body)
+	if strings.Contains(buf.String(), `"session":`) {
+		t.Fatalf("GET /gbx/v1/usage must not contain session field: %s", buf.String())
 	}
 }

@@ -11,23 +11,6 @@ import (
 	"github.com/acpldev/gbx/internal/providersession"
 )
 
-func TestSubtractUsage(t *testing.T) {
-	before := Usage{InputTokens: 100, OutputTokens: 50, CostUSD: 0.25, DurationMs: 1000}
-	after := Usage{InputTokens: 160, OutputTokens: 80, CostUSD: 0.40, DurationMs: 1800}
-	delta := subtractUsage(after, before)
-	if delta.InputTokens != 60 || delta.OutputTokens != 30 || delta.DurationMs != 800 {
-		t.Fatalf("unexpected delta: %+v", delta)
-	}
-	if delta.CostUSD < 0.1499 || delta.CostUSD > 0.1501 {
-		t.Fatalf("unexpected cost delta: %f", delta.CostUSD)
-	}
-	// Reset / negative deltas clamp to zero.
-	clamped := subtractUsage(Usage{InputTokens: 10, OutputTokens: 5, CostUSD: 0.01, DurationMs: 10}, after)
-	if clamped != (Usage{}) {
-		t.Fatalf("expected clamped zero usage, got %+v", clamped)
-	}
-}
-
 func TestSessionTailCacheAndDiskFallback(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	if err != nil {

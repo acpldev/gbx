@@ -1162,11 +1162,10 @@ func (t *Timeline) pumpPooled(
 	}
 
 	var (
-		promptResp    acp.PromptResponse
-		fallbackUsage func() Usage
-		sessionCost   float64
-		stderrMsg     string
-		runErr        error
+		promptResp  acp.PromptResponse
+		sessionCost float64
+		stderrMsg   string
+		runErr      error
 	)
 
 	for attempt := 0; attempt < 2; attempt++ {
@@ -1228,16 +1227,6 @@ func (t *Timeline) pumpPooled(
 			break
 		}
 
-		if w.control != nil {
-			before := usageFromTotals(w.control.UsageSnapshot())
-			gw := w.control
-			fallbackUsage = func() Usage {
-				return subtractUsage(usageFromTotals(gw.UsageSnapshot()), before)
-			}
-		} else {
-			fallbackUsage = nil
-		}
-
 		needRespawn, turnPromptResp, turnErr := t.runTurnOnWorker(r, session, entry, w, reused, spec, blocks, client, desiredSessionID)
 		sessionCost = client.sessionCostUSD()
 		promptResp = turnPromptResp
@@ -1278,7 +1267,7 @@ func (t *Timeline) pumpPooled(
 	entry.markPromptDone()
 
 	durationMs := time.Since(turnStart).Milliseconds()
-	usage := acpTurnUsage(promptResp.Usage, fallbackUsage, sessionCost, durationMs)
+	usage := acpTurnUsage(promptResp.Usage, sessionCost, durationMs)
 	stopped := cancelled() || promptResp.StopReason == acp.StopReasonCancelled
 
 	result := ResultPayload{

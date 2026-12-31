@@ -225,6 +225,47 @@ func TestBuildGrokProcessEnvInjectsGBXLangAndSkillsDirs(t *testing.T) {
 	}
 }
 
+func TestBuildGrokProcessEnvInjectsAndScrubsGBXProviderName(t *testing.T) {
+	if !ReservedEnvKey("GBX_PROVIDER_NAME") {
+		t.Fatal("GBX_PROVIDER_NAME must be in reservedEnv")
+	}
+	envMap := func(env []string) map[string]string {
+		out := make(map[string]string, len(env))
+		for _, entry := range env {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+
+	p := provider.Provider{
+		Name:     "qoder-team",
+		Endpoint: "http://127.0.0.1:4321/v1",
+		APIKey:   "sk-session",
+		Env: map[string]string{
+			"GBX_PROVIDER_NAME": "spoofed-provider",
+		},
+	}
+	got := envMap(buildGrokProcessEnv([]string{"GBX_PROVIDER_NAME=ambient-stale"}, p, "", ""))
+	if got["GBX_PROVIDER_NAME"] != "qoder-team" {
+		t.Fatalf("GBX_PROVIDER_NAME = %q, want qoder-team", got["GBX_PROVIDER_NAME"])
+	}
+
+	// Empty provider name scrubs ambient GBX_PROVIDER_NAME instead of leaking it.
+	pEmpty := provider.Provider{Endpoint: "http://127.0.0.1:4321/v1", APIKey: "sk-session"}
+	gotEmpty := envMap(buildGrokProcessEnv([]string{"GBX_PROVIDER_NAME=ambient-stale"}, pEmpty, "", ""))
+	if gotEmpty["GBX_PROVIDER_NAME"] != "" {
+		t.Fatalf("expected ambient GBX_PROVIDER_NAME scrubbed, got %q", gotEmpty["GBX_PROVIDER_NAME"])
+	}
+
+	// NativeBrowserEnv also scrubs ambient GBX_PROVIDER_NAME.
+	nativeGot := envMap(NativeBrowserEnv([]string{"PATH=/usr/bin", "GBX_PROVIDER_NAME=ambient-stale"}, "ask"))
+	if nativeGot["GBX_PROVIDER_NAME"] != "" {
+		t.Fatalf("NativeBrowserEnv leaked GBX_PROVIDER_NAME=%q", nativeGot["GBX_PROVIDER_NAME"])
+	}
+}
+
 func TestBrowserEnvironmentFailClosedAllowlist(t *testing.T) {
 	inherited := []string{
 		"PATH=/usr/bin",

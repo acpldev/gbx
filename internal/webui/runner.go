@@ -60,9 +60,6 @@ type LaunchSpec struct {
 	Attachments []LaunchAttachment
 	// attachmentViews is what the stored user message shows of them.
 	attachmentViews []Attachment
-	// runtimeUsage is populated by DefaultLauncher when a managed gbx runtime
-	// serves the turn, providing fallback token counts if ACP omits Usage.
-	runtimeUsage *func() Usage
 	// routeDefaults is populated by DefaultLauncher for configured providers so
 	// resumed turns reset model/effort back to provider/model defaults when the
 	// user selects Auto/Default.
@@ -239,14 +236,12 @@ func defaultLauncherWithPool(ctx context.Context, spec LaunchSpec, pool *runtime
 	}
 	var launch *groklaunch.Launch
 	var release func()
-	var exclusive func() bool
 	if pool != nil {
-		session, rel, excl, acqErr := pool.AcquireWithExclusivity(ctx, p)
+		session, rel, _, acqErr := pool.AcquireWithExclusivity(ctx, p)
 		if acqErr != nil {
 			return nil, nil, acqErr
 		}
 		release = rel
-		exclusive = excl
 		launch, err = groklaunch.PrepareBrowserWithSession(grokPath, session, gbxGrokHome, mode)
 		if err != nil {
 			release()
@@ -256,16 +251,6 @@ func defaultLauncherWithPool(ctx context.Context, spec LaunchSpec, pool *runtime
 		launch, err = groklaunch.PrepareBrowserWithMode(ctx, grokPath, p, gbxGrokHome, mode)
 		if err != nil {
 			return nil, nil, err
-		}
-	}
-	if spec.runtimeUsage != nil && launch.Session != nil && launch.Session.Runtime != nil {
-		rt := launch.Session.Runtime
-		before := usageFromRuntime(rt)
-		*spec.runtimeUsage = func() Usage {
-			if exclusive != nil && !exclusive() {
-				return Usage{}
-			}
-			return subtractUsage(usageFromRuntime(rt), before)
 		}
 	}
 	if spec.onRuntimeCatalog != nil && launch.Session != nil && launch.Session.Runtime != nil {
@@ -395,26 +380,6 @@ func pickManagedEffort(levels []string, target string) string {
 		return clamped
 	}
 	return levels[0]
-}
-
-func usageFromTotals(totals []oauthproxy.UsageModelTotals) Usage {
-	var out Usage
-	for _, item := range totals {
-		out.InputTokens += item.InputTokens + item.CacheReadTokens + item.CacheWriteTokens
-		out.OutputTokens += item.OutputTokens
-	}
-	return out
-}
-
-func usageFromRuntime(rt *oauthproxy.Runtime) Usage {
-	if rt == nil {
-		return Usage{}
-	}
-	totals, ok := rt.Usage().Snapshot()
-	if !ok {
-		return Usage{}
-	}
-	return usageFromTotals(totals)
 }
 
 // buildArgs is the Grok Build ACP command line for one turn.
@@ -844,8 +809,6 @@ func (t *Timeline) launch(r *Runner, session *Session, entry *turn, spec LaunchS
 		return t.launchPooled(r, session, entry, spec, blocks, ctx, cancel, relinquish)
 	}
 
-	var fallbackUsage func() Usage
-	spec.runtimeUsage = &fallbackUsage
 	var routeDefaults acpRouteDefaults
 	spec.routeDefaults = &routeDefaults
 	spec.onRuntimeCatalog = r.OnRuntimeCatalog
@@ -909,7 +872,7 @@ func (t *Timeline) launch(r *Runner, session *Session, entry *turn, spec LaunchS
 		t.cancelEntry(entry, true)
 	}
 
-	go t.pump(r, session, entry, spec, blocks, client, conn, stderr, fallbackUsage, cleanup, cancel, relinquish)
+	go t.pump(r, session, entry, spec, blocks, client, conn, stderr, cleanup, cancel, relinquish)
 	return nil
 }
 
@@ -1047,7 +1010,6 @@ func (t *Timeline) pump(
 	client *acpTurnClient,
 	conn *acp.ClientSideConnection,
 	stderr io.Reader,
-	fallbackUsage func() Usage,
 	cleanup func(),
 	cancel context.CancelFunc,
 	relinquish func(),
@@ -1236,7 +1198,7 @@ func (t *Timeline) pump(
 	}()
 
 	durationMs := time.Since(turnStart).Milliseconds()
-	usage := acpTurnUsage(promptResp.Usage, fallbackUsage, client.sessionCostUSD(), durationMs)
+	usage := acpTurnUsage(promptResp.Usage, client.sessionCostUSD(), durationMs)
 
 	entry.closeStdin()
 	waitDone := make(chan error, 1)
@@ -1304,7 +1266,7 @@ func (t *Timeline) pump(
 	_ = session.Touch()
 }
 
-func acpTurnUsage(reported *acp.Usage, fallback func() Usage, sessionCostUSD float64, durationMs int64) Usage {
+func acpTurnUsage(reported *acp.Usage, sessionCostUSD float64, durationMs int64) Usage {
 	out := Usage{DurationMs: durationMs, CostUSD: sessionCostUSD}
 	if reported != nil && (reported.InputTokens > 0 || reported.OutputTokens > 0) {
 		out.InputTokens = int64(reported.InputTokens)
@@ -1315,15 +1277,6 @@ func acpTurnUsage(reported *acp.Usage, fallback func() Usage, sessionCostUSD flo
 			out.InputTokens += int64(*reported.CachedWriteTokens)
 		}
 		out.OutputTokens = int64(reported.OutputTokens)
-		return out
-	}
-	if fallback != nil {
-		fb := fallback()
-		out.InputTokens = fb.InputTokens
-		out.OutputTokens = fb.OutputTokens
-		if out.CostUSD == 0 {
-			out.CostUSD = fb.CostUSD
-		}
 	}
 	return out
 }
