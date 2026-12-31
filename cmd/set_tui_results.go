@@ -136,6 +136,7 @@ func (m *AdvancedConfigModel) applyModelDetectionResultWithSource(detectedType, 
 	m.reconcileDefaultModelWithPool()
 	if m.source == sourceCustom && m.modelsText != nil {
 		m.modelsText.Set(m.p.Model)
+		m.modelsCursor.resetToEnd(m.p.Model)
 		m.live().inputModels = m.p.Model
 		m.live().detectedInputModels = m.p.Model
 	}
@@ -473,11 +474,17 @@ func (m *AdvancedConfigModel) handleAvailabilityDone(msg modelAvailabilityDoneMs
 // A single timer watcher drives both cadences.
 func (m *AdvancedConfigModel) handleFetchTick() {
 	now := time.Now()
+	clearedCopied := false
 	if m.keyCopied && now.Sub(m.lastKeyCopyAt) >= 2*time.Second {
 		m.keyCopied = false
+		clearedCopied = true
 	}
 	if m.urlCopied && now.Sub(m.lastUrlCopyAt) >= 2*time.Second {
 		m.urlCopied = false
+		clearedCopied = true
+	}
+	if clearedCopied {
+		m.markDirty()
 	}
 	if m.runtimeLoading {
 		m.runtimeFrame++

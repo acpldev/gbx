@@ -140,6 +140,7 @@ func (m *AdvancedConfigModel) openModelsDevPicker() {
 	m.modelsDevCursor = 0
 	m.modelsDevWindow = 0
 	m.modelsDevText.Set("")
+	m.modelsDevFilterCursor.resetToEnd("")
 }
 
 func (m *AdvancedConfigModel) closeModelsDevPicker() {
@@ -223,8 +224,11 @@ func (m *AdvancedConfigModel) switchSource(target connectionSource) {
 
 	m.urlText.Set(m.live().inputEndpoint)
 	m.keyText.Set(m.live().inputAPIKey)
+	m.urlCursor.resetToEnd(m.live().inputEndpoint)
+	m.keyCursor.resetToEnd(m.live().inputAPIKey)
 	if m.modelsText != nil {
 		m.modelsText.Set(m.live().inputModels)
+		m.modelsCursor.resetToEnd(m.live().inputModels)
 	}
 	m.urlFocused = false
 	m.keyFocused = false
@@ -277,6 +281,8 @@ func (m *AdvancedConfigModel) applyModelsDevProvider(p modelsdev.Provider) {
 	d.hadLocalModelPool = countCSV(draft.Model) > 0
 	m.urlText.Set(d.inputEndpoint)
 	m.keyText.Set(d.inputAPIKey)
+	m.urlCursor.resetToEnd(d.inputEndpoint)
+	m.keyCursor.resetToEnd(d.inputAPIKey)
 	m.urlFocused = false
 	m.keyFocused = true
 	m.modelsFocused = false

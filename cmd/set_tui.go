@@ -217,11 +217,14 @@ type AdvancedConfigModel struct {
 	lastUrlCopyAt time.Time
 
 	// The text inputs (endpoint, API key, manual model pool, models.dev filter)
-	// are hand-rolled line editors: each owns a State[string] plus a focused flag.
-	// The API key editor is multi-line (Enter inserts a newline).
+	// are hand-rolled line editors: each owns a State[string], a rune cursor,
+	// and a focused flag.
 	urlText       *tui.State[string]
 	keyText       *tui.State[string]
 	modelsText    *tui.State[string]
+	urlCursor     textEditCursor
+	keyCursor     textEditCursor
+	modelsCursor  textEditCursor
 	urlFocused    bool
 	keyFocused    bool
 	modelsFocused bool
@@ -240,21 +243,23 @@ type AdvancedConfigModel struct {
 
 	// models.dev picker overlay, opened from the Connection section. It lets the
 	// user pick a models.dev provider instead of typing an endpoint URL.
-	modelsDevPicker   bool
-	modelsDevText     *tui.State[string]
-	modelsDevFiltered []modelsdev.Provider
-	modelsDevItems    []modelsdev.Provider
-	modelsDevCursor   int
-	modelsDevWindow   int
-	modelsDevLoading  bool
-	modelsDevError    error
+	modelsDevPicker       bool
+	modelsDevText         *tui.State[string]
+	modelsDevFilterCursor textEditCursor
+	modelsDevFiltered     []modelsdev.Provider
+	modelsDevItems        []modelsdev.Provider
+	modelsDevCursor       int
+	modelsDevWindow       int
+	modelsDevLoading      bool
+	modelsDevError        error
 
 	// Default model picker overlay, opened from the Models section.
-	defaultModelPicker   bool
-	defaultModelText     *tui.State[string]
-	defaultModelFiltered []string
-	defaultModelCursor   int
-	defaultModelWindow   int
+	defaultModelPicker       bool
+	defaultModelText         *tui.State[string]
+	defaultModelFilterCursor textEditCursor
+	defaultModelFiltered     []string
+	defaultModelCursor       int
+	defaultModelWindow       int
 
 	// Save state
 	IsActiveChosen bool
@@ -736,6 +741,11 @@ func NewAdvancedConfigModel(p *provider.Provider) *AdvancedConfigModel {
 		oauthDone:         make(chan oauthRuntimeDoneMsg, 2),
 		oauthStartDone:    make(chan struct{}),
 	}
+	m.urlCursor.resetToEnd(p.Endpoint)
+	m.keyCursor.resetToEnd(p.APIKey)
+	m.modelsCursor.resetToEnd(active.inputModels)
+	m.modelsDevFilterCursor.resetToEnd("")
+	m.defaultModelFilterCursor.resetToEnd("")
 
 	// An existing provider already carries a model pool (p.Model) and a
 	// connection. Load the pool for display but do NOT mark it discovered: the
@@ -1251,6 +1261,7 @@ func (m *AdvancedConfigModel) togglePoolModelOneM(baseID string) {
 	m.p.Model = strings.Join(out, ",")
 	if m.source == sourceCustom && m.modelsText != nil {
 		m.modelsText.Set(m.p.Model)
+		m.modelsCursor.resetToEnd(m.p.Model)
 		m.live().inputModels = m.p.Model
 		if !m.live().connectionDirty {
 			m.live().detectedInputModels = m.p.Model
@@ -1368,6 +1379,7 @@ func (m *AdvancedConfigModel) openDefaultModelPicker() {
 	} else {
 		m.defaultModelText.Set("")
 	}
+	m.defaultModelFilterCursor.resetToEnd("")
 	m.updateDefaultModelFilter()
 	m.defaultModelCursor = 0
 	if want := stripOneMSuffix(m.p.DefaultModel); want != "" {

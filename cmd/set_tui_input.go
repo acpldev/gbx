@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/oauthproxy"
@@ -12,6 +14,214 @@ import (
 	"github.com/atotto/clipboard"
 	tui "github.com/grindlemire/go-tui"
 )
+
+// Testable clipboard hooks so unit tests can exercise copy/paste without
+// mutating the host desktop clipboard.
+var (
+	clipboardReadAll  = clipboard.ReadAll
+	clipboardWriteAll = clipboard.WriteAll
+)
+
+// textEditCursor tracks the rune insertion offset for one State[string] input.
+// Comparing lastText against the State's current value lets external or
+// programmatic State.Set calls automatically resync the cursor to the end of
+// the new text.
+type textEditCursor struct {
+	pos      int
+	lastText string
+	inited   bool
+}
+
+func (c textEditCursor) posFor(text string) int {
+	n := utf8.RuneCountInString(text)
+	if !c.inited || text != c.lastText {
+		return n
+	}
+	return min(max(c.pos, 0), n)
+}
+
+func (c *textEditCursor) resolve(text string) int {
+	pos := c.posFor(text)
+	c.pos = pos
+	c.lastText = text
+	c.inited = true
+	return pos
+}
+
+func (c *textEditCursor) resetToEnd(text string) {
+	c.pos = utf8.RuneCountInString(text)
+	c.lastText = text
+	c.inited = true
+}
+
+func (c *textEditCursor) move(text string, pos int) {
+	n := utf8.RuneCountInString(text)
+	c.pos = min(max(pos, 0), n)
+	c.lastText = text
+	c.inited = true
+}
+
+func (c *textEditCursor) set(state *tui.State[string], text string, pos int) {
+	n := utf8.RuneCountInString(text)
+	c.pos = min(max(pos, 0), n)
+	c.lastText = text
+	c.inited = true
+	state.Set(text)
+}
+
+// handleKey applies cursor movement and mid-string editing operations to state.
+// handled reports whether ke belonged to the text editor; changed reports
+// whether the underlying text value was modified.
+func (c *textEditCursor) handleKey(state *tui.State[string], ke tui.KeyEvent, allowNewline bool) (handled, changed bool) {
+	if state == nil {
+		return false, false
+	}
+	text := state.Get()
+	runes := []rune(text)
+	pos := c.resolve(text)
+
+	// Ctrl shortcuts (go-tui normalizes Ctrl+letter to {KeyRune, letter, ModCtrl}).
+	if ke.IsRune() && ke.Mod == tui.ModCtrl {
+		switch unicode.ToLower(ke.Rune) {
+		case 'b':
+			if pos > 0 {
+				pos--
+			}
+			c.move(text, pos)
+			return true, false
+		case 'f':
+			if pos < len(runes) {
+				pos++
+			}
+			c.move(text, pos)
+			return true, false
+		case 'a':
+			c.move(text, 0)
+			return true, false
+		case 'e':
+			c.move(text, len(runes))
+			return true, false
+		case 'h':
+			if pos == 0 {
+				c.move(text, 0)
+				return true, false
+			}
+			next := string(append(append([]rune(nil), runes[:pos-1]...), runes[pos:]...))
+			c.set(state, next, pos-1)
+			return true, true
+		case 'd':
+			if pos >= len(runes) {
+				c.move(text, len(runes))
+				return true, false
+			}
+			next := string(append(append([]rune(nil), runes[:pos]...), runes[pos+1:]...))
+			c.set(state, next, pos)
+			return true, true
+		case 'u':
+			if pos == 0 {
+				c.move(text, 0)
+				return true, false
+			}
+			next := string(runes[pos:])
+			c.set(state, next, 0)
+			return true, true
+		case 'k':
+			if pos >= len(runes) {
+				c.move(text, len(runes))
+				return true, false
+			}
+			next := string(runes[:pos])
+			c.set(state, next, pos)
+			return true, true
+		case 'w':
+			if pos == 0 {
+				c.move(text, 0)
+				return true, false
+			}
+			start := pos
+			for start > 0 && unicode.IsSpace(runes[start-1]) {
+				start--
+			}
+			for start > 0 && !unicode.IsSpace(runes[start-1]) {
+				start--
+			}
+			next := string(append(append([]rune(nil), runes[:start]...), runes[pos:]...))
+			c.set(state, next, start)
+			return true, true
+		case 'v':
+			pasted, err := clipboardReadAll()
+			if err != nil || pasted == "" {
+				c.move(text, pos)
+				return true, false
+			}
+			pasted = strings.ReplaceAll(pasted, "\r\n", "\n")
+			pasted = strings.ReplaceAll(pasted, "\r", "\n")
+			if !allowNewline {
+				pasted = strings.ReplaceAll(pasted, "\n", "")
+			}
+			if pasted == "" {
+				c.move(text, pos)
+				return true, false
+			}
+			ins := []rune(pasted)
+			next := make([]rune, 0, len(runes)+len(ins))
+			next = append(next, runes[:pos]...)
+			next = append(next, ins...)
+			next = append(next, runes[pos:]...)
+			c.set(state, string(next), pos+len(ins))
+			return true, true
+		default:
+			return false, false
+		}
+	}
+
+	switch ke.Key {
+	case tui.KeyLeft:
+		if pos > 0 {
+			pos--
+		}
+		c.move(text, pos)
+		return true, false
+	case tui.KeyRight:
+		if pos < len(runes) {
+			pos++
+		}
+		c.move(text, pos)
+		return true, false
+	case tui.KeyHome:
+		c.move(text, 0)
+		return true, false
+	case tui.KeyEnd:
+		c.move(text, len(runes))
+		return true, false
+	case tui.KeyBackspace:
+		if pos == 0 {
+			c.move(text, 0)
+			return true, false
+		}
+		next := string(append(append([]rune(nil), runes[:pos-1]...), runes[pos:]...))
+		c.set(state, next, pos-1)
+		return true, true
+	case tui.KeyDelete:
+		if pos >= len(runes) {
+			c.move(text, len(runes))
+			return true, false
+		}
+		next := string(append(append([]rune(nil), runes[:pos]...), runes[pos+1:]...))
+		c.set(state, next, pos)
+		return true, true
+	}
+
+	if ke.IsRune() && (ke.Mod == tui.ModNone || ke.Mod == tui.ModShift) && ke.Rune != 0 {
+		next := make([]rune, 0, len(runes)+1)
+		next = append(next, runes[:pos]...)
+		next = append(next, ke.Rune)
+		next = append(next, runes[pos:]...)
+		c.set(state, string(next), pos+1)
+		return true, true
+	}
+	return false, false
+}
 
 // handleModelsDevPickerKey handles a key press while the models.dev overlay is
 // open. Enter applies the selected provider and closes the overlay; esc/ctrl+c
@@ -48,15 +258,8 @@ func (m *AdvancedConfigModel) handleModelsDevPickerKey(ke tui.KeyEvent) {
 			m.applyModelsDevProvider(m.modelsDevFiltered[m.modelsDevCursor])
 			m.closeModelsDevPicker()
 		}
-	case tui.KeyBackspace:
-		t := m.modelsDevText.Get()
-		if t != "" {
-			m.modelsDevText.Set(removeLastRune(t))
-		}
-		m.updateModelsDevFilter()
 	default:
-		if ke.IsRune() && ke.Rune != 0 {
-			m.modelsDevText.Set(m.modelsDevText.Get() + string(ke.Rune))
+		if _, changed := m.modelsDevFilterCursor.handleKey(m.modelsDevText, ke, false); changed {
 			m.updateModelsDevFilter()
 		}
 	}
@@ -99,15 +302,8 @@ func (m *AdvancedConfigModel) handleDefaultModelPickerKey(ke tui.KeyEvent) {
 			m.applyDefaultModelChoice(m.defaultModelFiltered[m.defaultModelCursor])
 			m.closeDefaultModelPicker()
 		}
-	case tui.KeyBackspace:
-		t := m.defaultModelText.Get()
-		if t != "" {
-			m.defaultModelText.Set(removeLastRune(t))
-		}
-		m.updateDefaultModelFilter()
 	default:
-		if ke.IsRune() && ke.Rune != 0 {
-			m.defaultModelText.Set(m.defaultModelText.Get() + string(ke.Rune))
+		if _, changed := m.defaultModelFilterCursor.handleKey(m.defaultModelText, ke, false); changed {
 			m.updateDefaultModelFilter()
 		}
 	}
@@ -227,23 +423,34 @@ func (m *AdvancedConfigModel) handleFocusRow(row configRowKind) {
 		now := time.Now()
 		double := row == m.lastCopyClickRow && now.Sub(m.lastCopyClickAt) < 500*time.Millisecond
 		m.lastCopyClickRow = row
-		m.lastCopyClickAt = now
+		if double {
+			m.lastCopyClickAt = time.Time{}
+		} else {
+			m.lastCopyClickAt = now
+		}
+		focus := rowAPIKey
+		if row == rowCopyURL {
+			focus = rowEndpoint
+		}
+		wasKeyRow := m.usesModelsDev() && m.currentRow() == rowAPIKey
+		if idx := m.mainRowIndex(focus); idx >= 0 {
+			m.cursor = idx
+			m.keepCursorVisible()
+		}
+		m.urlFocused = focus == rowEndpoint
+		m.keyFocused = focus == rowAPIKey
+		m.modelsFocused = false
+		if wasKeyRow && focus != rowAPIKey {
+			m.startModelsDevVerification()
+		}
 		if !double {
-			focus := rowAPIKey
-			if row == rowCopyURL {
-				focus = rowEndpoint
-			}
-			m.cursor = m.mainRowIndex(focus)
-			m.urlFocused = false
-			m.keyFocused = false
-			m.modelsFocused = false
 			m.markDirty()
 			return
 		}
 		if row == rowCopyKey {
 			m.keyCopied = true
 			m.lastKeyCopyAt = now
-			if err := clipboard.WriteAll(m.keyText.Get()); err != nil {
+			if err := clipboardWriteAll(m.keyText.Get()); err != nil {
 				setDebugf("copy key to clipboard failed: %v", err)
 			}
 			setDebugf("key copied to clipboard")
@@ -252,7 +459,7 @@ func (m *AdvancedConfigModel) handleFocusRow(row configRowKind) {
 		}
 		m.urlCopied = true
 		m.lastUrlCopyAt = now
-		if err := clipboard.WriteAll(m.urlText.Get()); err != nil {
+		if err := clipboardWriteAll(m.urlText.Get()); err != nil {
 			setDebugf("copy url to clipboard failed: %v", err)
 		}
 		setDebugf("url copied to clipboard")
@@ -434,7 +641,10 @@ func (m *AdvancedConfigModel) handleKey(ke tui.KeyEvent) {
 		return
 
 	case tui.KeyLeft:
-		if inputHasKeyboard && ke.IsRune() {
+		if inputHasKeyboard {
+			if m.handleActiveTextInputKey(ke) {
+				m.markDirty()
+			}
 			return
 		}
 		switch m.currentRow() {
@@ -445,7 +655,10 @@ func (m *AdvancedConfigModel) handleKey(ke tui.KeyEvent) {
 		return
 
 	case tui.KeyRight:
-		if inputHasKeyboard && ke.IsRune() {
+		if inputHasKeyboard {
+			if m.handleActiveTextInputKey(ke) {
+				m.markDirty()
+			}
 			return
 		}
 		switch m.currentRow() {
@@ -503,73 +716,9 @@ func (m *AdvancedConfigModel) handleKey(ke tui.KeyEvent) {
 		return
 	}
 
-	// 文本输入路由：光标在 Endpoint / API Key / Model Pool 行时，可打印字符进入对应文本。
-	if ke.IsRune() && ke.Mod == 0 && ke.Rune != 0 {
-		ch := string(ke.Rune)
-		switch {
-		case m.currentRow() == rowEndpoint && !m.usesOAuth():
-			m.urlFocused = true
-			m.keyFocused = false
-			m.modelsFocused = false
-			m.urlText.Set(m.urlText.Get() + ch)
-			m.refreshConnectionDirty()
-		case m.currentRow() == rowAPIKey && !m.usesOAuth():
-			m.urlFocused = false
-			m.keyFocused = true
-			m.modelsFocused = false
-			m.keyText.Set(m.keyText.Get() + ch)
-			m.refreshConnectionDirty()
-			if m.usesModelsDev() {
-				m.invalidateModelsDevKeyIfChanged()
-			}
-		case m.currentRow() == rowModelPool && m.source == sourceCustom:
-			m.urlFocused = false
-			m.keyFocused = false
-			m.modelsFocused = true
-			if m.modelsText == nil {
-				m.modelsText = tui.NewState("")
-			}
-			m.modelsText.Set(m.modelsText.Get() + ch)
-			m.onCustomModelsEdited()
-		default:
-			// 光标在按钮或只读行上时，取消输入框的焦点。
-			if !inputHasKeyboard {
-				m.urlFocused = false
-				m.keyFocused = false
-				m.modelsFocused = false
-			}
-		}
-		m.markDirty()
-		return
-	}
-
-	if ke.Key == tui.KeyBackspace {
-		switch {
-		case m.currentRow() == rowEndpoint && !m.usesOAuth():
-			t := m.urlText.Get()
-			if t != "" {
-				m.urlText.Set(removeLastRune(t))
-			}
-			m.refreshConnectionDirty()
-		case m.currentRow() == rowAPIKey && !m.usesOAuth():
-			before := m.keyText.Get()
-			t := before
-			if t != "" {
-				m.keyText.Set(removeLastRune(t))
-			}
-			m.refreshConnectionDirty()
-			if m.usesModelsDev() && m.keyText.Get() != before {
-				m.invalidateModelsDevKeyIfChanged()
-			}
-		case m.currentRow() == rowModelPool && m.source == sourceCustom:
-			if m.modelsText != nil {
-				t := m.modelsText.Get()
-				if t != "" {
-					m.modelsText.Set(removeLastRune(t))
-				}
-				m.onCustomModelsEdited()
-			}
-		}
+	// 文本输入路由：光标在 Endpoint / API Key / Model Pool 行时，处理光标移动、
+	// 行内编辑（插入、退格、Delete、Home/End、Ctrl+A/B/D/E/F/H/K/U/V/W）与可打印字符。
+	if inputHasKeyboard && m.handleActiveTextInputKey(ke) {
 		m.markDirty()
 		return
 	}
@@ -580,6 +729,55 @@ func (m *AdvancedConfigModel) handleKey(ke tui.KeyEvent) {
 		m.keyFocused = false
 		m.modelsFocused = false
 		m.markDirty()
+	}
+}
+
+func (m *AdvancedConfigModel) handleActiveTextInputKey(ke tui.KeyEvent) bool {
+	switch {
+	case m.currentRow() == rowEndpoint && !m.usesOAuth():
+		handled, changed := m.urlCursor.handleKey(m.urlText, ke, false)
+		if !handled {
+			return false
+		}
+		m.urlFocused = true
+		m.keyFocused = false
+		m.modelsFocused = false
+		if changed {
+			m.refreshConnectionDirty()
+		}
+		return true
+	case m.currentRow() == rowAPIKey && !m.usesOAuth():
+		handled, changed := m.keyCursor.handleKey(m.keyText, ke, true)
+		if !handled {
+			return false
+		}
+		m.urlFocused = false
+		m.keyFocused = true
+		m.modelsFocused = false
+		if changed {
+			m.refreshConnectionDirty()
+			if m.usesModelsDev() {
+				m.invalidateModelsDevKeyIfChanged()
+			}
+		}
+		return true
+	case m.currentRow() == rowModelPool && m.source == sourceCustom:
+		if m.modelsText == nil {
+			m.modelsText = tui.NewState("")
+		}
+		handled, changed := m.modelsCursor.handleKey(m.modelsText, ke, false)
+		if !handled {
+			return false
+		}
+		m.urlFocused = false
+		m.keyFocused = false
+		m.modelsFocused = true
+		if changed {
+			m.onCustomModelsEdited()
+		}
+		return true
+	default:
+		return false
 	}
 }
 

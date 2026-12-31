@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/acpldev/gbx/internal/locale"
 	tui "github.com/grindlemire/go-tui"
@@ -109,41 +110,155 @@ func fitElementText(e *tui.Element, width int) {
 	e.SetRichText(fit...)
 }
 
-// editViewport keeps the end and insertion cursor visible for the append-only
-// editors; the full value remains in state and is saved unchanged.
+// editViewport keeps the trailing insertion cursor visible; the full value
+// remains in state and is saved unchanged.
 func editViewport(text string, width int) string {
-	lines := strings.Split(text, "\n")
+	return editViewportAt(text, utf8.RuneCountInString(text), width)
+}
+
+// editViewportAt renders text with the insertion cursor at rune index cursor
+// (clamped to [0, len([]rune(text))]), sliding the horizontal and vertical
+// viewport windows so the cursor stays visible within width terminal cells.
+func editViewportAt(text string, cursor, width int) string {
+	runes := []rune(text)
+	cursor = min(max(cursor, 0), len(runes))
+
+	lines := [][]rune{{}}
+	cursorLine := 0
+	cursorCol := 0
+	for i, r := range runes {
+		if i == cursor {
+			cursorLine = len(lines) - 1
+			cursorCol = len(lines[cursorLine])
+		}
+		if r == '\n' {
+			lines = append(lines, nil)
+			continue
+		}
+		lines[len(lines)-1] = append(lines[len(lines)-1], r)
+	}
+	if cursor == len(runes) {
+		cursorLine = len(lines) - 1
+		cursorCol = len(lines[cursorLine])
+	}
+
 	if len(lines) > 3 {
-		lines = lines[len(lines)-3:]
-	}
-	for i, line := range lines {
-		cursor := ""
-		if i == len(lines)-1 {
-			cursor = "▏"
+		startLine := max(cursorLine-2, 0)
+		if startLine+3 > len(lines) {
+			startLine = len(lines) - 3
 		}
-		budget := max(width-tui.StringWidth(cursor), 0)
-		if tui.StringWidth(line) > budget {
-			var tail string
-			runes := []rune(line)
-			for j := len(runes) - 1; j >= 0; j-- {
-				candidate := string(runes[j]) + tail
-				if tui.StringWidth(candidate) > max(budget-1, 0) {
-					break
-				}
-				tail = candidate
-			}
-			line = "…" + tail
-		}
-		lines[i] = line + cursor
+		lines = lines[startLine : startLine+3]
+		cursorLine -= startLine
 	}
-	return strings.Join(lines, "\n")
+
+	out := make([]string, len(lines))
+	for i, lineRunes := range lines {
+		if i != cursorLine {
+			out[i] = truncateMiddle(string(lineRunes), max(width, 0))
+			continue
+		}
+		out[i] = formatCursorLineViewport(lineRunes, cursorCol, width)
+	}
+	return strings.Join(out, "\n")
+}
+
+func formatCursorLineViewport(runes []rune, cursorCol, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	const cursorGlyph = "▏"
+	const ellipsis = "…"
+	cursorW := tui.StringWidth(cursorGlyph)
+	if width <= cursorW {
+		return cursorGlyph
+	}
+	n := len(runes)
+	cursorCol = min(max(cursorCol, 0), n)
+	budget := width - cursorW
+
+	widths := make([]int, n)
+	totalW := 0
+	for i, r := range runes {
+		w := tui.StringWidth(string(r))
+		widths[i] = w
+		totalW += w
+	}
+	if totalW <= budget {
+		return string(runes[:cursorCol]) + cursorGlyph + string(runes[cursorCol:])
+	}
+
+	ellipsisW := tui.StringWidth(ellipsis)
+	avail := func(lo, hi int) int {
+		rem := budget
+		if lo > 0 {
+			rem -= ellipsisW
+		}
+		if hi < n {
+			rem -= ellipsisW
+		}
+		return rem
+	}
+
+	lo, hi := cursorCol, cursorCol
+	used := 0
+	usedLeft := 0
+	leftTarget := max((budget-2*ellipsisW)/2, 1)
+
+	// 1. Expand left up to a balanced share of the viewport.
+	for lo > 0 {
+		w := widths[lo-1]
+		if usedLeft+w > leftTarget || used+w > avail(lo-1, hi) {
+			break
+		}
+		lo--
+		used += w
+		usedLeft += w
+	}
+	// 2. Expand right to fill the remaining budget after the cursor.
+	for hi < n {
+		w := widths[hi]
+		if used+w > avail(lo, hi+1) {
+			break
+		}
+		hi++
+		used += w
+	}
+	// 3. When the cursor is near the end (hi == n), reclaim remaining space on the left.
+	for lo > 0 {
+		w := widths[lo-1]
+		if used+w > avail(lo-1, hi) {
+			break
+		}
+		lo--
+		used += w
+	}
+
+	var b strings.Builder
+	renderedW := cursorW + used
+	if lo > 0 && renderedW+ellipsisW <= width {
+		b.WriteString(ellipsis)
+		renderedW += ellipsisW
+	}
+	b.WriteString(string(runes[lo:cursorCol]))
+	b.WriteString(cursorGlyph)
+	b.WriteString(string(runes[cursorCol:hi]))
+	if hi < n && renderedW+ellipsisW <= width {
+		b.WriteString(ellipsis)
+	}
+	return b.String()
 }
 
 // editSingleLineViewport formats a single-line text editor so the trailing
 // insertion cursor stays visible without wrapping onto extra lines.
 func editSingleLineViewport(text string, width int) string {
+	return editSingleLineViewportAt(text, utf8.RuneCountInString(text), width)
+}
+
+// editSingleLineViewportAt formats a single-line text editor with the cursor at
+// rune index cursor without wrapping onto extra lines.
+func editSingleLineViewportAt(text string, cursor, width int) string {
 	text = strings.NewReplacer("\n", " ", "\r", " ").Replace(text)
-	return editViewport(text, width)
+	return editViewportAt(text, cursor, width)
 }
 
 func (m *AdvancedConfigModel) wrapPicker(body *tui.Element) *tui.Element {

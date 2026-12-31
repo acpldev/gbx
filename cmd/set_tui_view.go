@@ -91,7 +91,7 @@ func taggedBodyLine(elem *tui.Element, kind configRowKind) bodyLine {
 // each line is its own element so the mouse hit-test rows stay stable. A
 // focused field swaps the label for the accent style and the "> " cursor
 // prefix, matching the stepper rows below.
-func credentialField(label, value string, focused bool, labelKind, copyKind configRowKind, hasValue bool) []bodyLine {
+func credentialField(label, badge, value string, focused bool, labelKind, copyKind configRowKind, hasValue bool) []bodyLine {
 	prefix := "  "
 	labelStyle := stPurple
 	valueStyle := stGray
@@ -100,8 +100,12 @@ func credentialField(label, value string, focused bool, labelKind, copyKind conf
 		labelStyle = stSelected
 		valueStyle = stSelected
 	}
+	labelSpans := []tui.TextSpan{span(prefix, labelStyle), span(label, labelStyle)}
+	if badge != "" {
+		labelSpans = append(labelSpans, span("  "+badge, stAvailable))
+	}
 	rows := []bodyLine{
-		taggedBodyLine(line(span(prefix, labelStyle), span(label, labelStyle)), labelKind),
+		taggedBodyLine(line(labelSpans...), labelKind),
 	}
 	valueKind := labelKind
 	if hasValue {
@@ -249,19 +253,19 @@ func (m *AdvancedConfigModel) viewConnectionSection() []bodyLine {
 		)...)
 	}
 
-	copiedHint := ""
+	keyCopiedBadge := ""
 	if m.keyCopied {
-		copiedHint = "  " + locale.T("✓ 已复制", "✓ copied")
+		keyCopiedBadge = locale.T("✓ 已复制", "✓ copied")
 	}
-	urlCopiedHint := ""
+	urlCopiedBadge := ""
 	if m.urlCopied {
-		urlCopiedHint = "  " + locale.T("✓ 已复制", "✓ copied")
+		urlCopiedBadge = locale.T("✓ 已复制", "✓ copied")
 	}
 	// Endpoint and API Key render identically: unfocused they are grey text
 	// (so the two fields match), and only when focused do they show the live
 	// input view with its cursor. Double-clicking a value row copies the full
-	// value. Trailing blank lines from the textarea's fixed height are
-	// trimmed so the field does not consume extra rows in the panel.
+	// value and displays the copied badge on the label row immediately even
+	// while the field stays focused.
 	idleWidth := max(m.bodyWidth()-2, 1)
 
 	// Source stepper: single-value ‹ › toggle between Custom and models.dev,
@@ -288,19 +292,19 @@ func (m *AdvancedConfigModel) viewConnectionSection() []bodyLine {
 		rows = append(rows, plainBodyLine(m.kvRow(locale.T("端点", "Endpoint"), span(truncateMiddle(m.p.Endpoint, idleWidth), stCyan))))
 	} else {
 		rawURL := m.urlText.Get()
-		urlValue := truncateMiddle(rawURL, idleWidth) + urlCopiedHint
+		urlValue := truncateMiddle(rawURL, idleWidth)
 		if m.currentRow() == rowEndpoint {
-			urlValue = editViewport(rawURL, idleWidth)
+			urlValue = editViewportAt(rawURL, m.urlCursor.posFor(rawURL), idleWidth)
 		}
-		rows = append(rows, credentialField(locale.T("端点 URL", "Endpoint URL"), urlValue, m.cursor == m.mainRowIndex(rowEndpoint), rowEndpoint, rowCopyURL, strings.TrimSpace(rawURL) != "")...)
+		rows = append(rows, credentialField(locale.T("端点 URL", "Endpoint URL"), urlCopiedBadge, urlValue, m.cursor == m.mainRowIndex(rowEndpoint), rowEndpoint, rowCopyURL, strings.TrimSpace(rawURL) != "")...)
 	}
 
 	rawKey := m.keyText.Get()
-	keyValue := truncateMiddle(rawKey, idleWidth) + copiedHint
+	keyValue := truncateMiddle(rawKey, idleWidth)
 	if m.currentRow() == rowAPIKey {
-		keyValue = editViewport(rawKey, idleWidth)
+		keyValue = editViewportAt(rawKey, m.keyCursor.posFor(rawKey), idleWidth)
 	}
-	rows = append(rows, credentialField("API Key", keyValue, m.cursor == m.mainRowIndex(rowAPIKey), rowAPIKey, rowCopyKey, strings.TrimSpace(rawKey) != "")...)
+	rows = append(rows, credentialField("API Key", keyCopiedBadge, keyValue, m.cursor == m.mainRowIndex(rowAPIKey), rowAPIKey, rowCopyKey, strings.TrimSpace(rawKey) != "")...)
 
 	// Protocol moved up from Runtime: Chat/Responses/Anthropic is selectable
 	// for a manual Custom gateway; fixed and per-model runtimes stay read-only.
@@ -534,8 +538,8 @@ func (m *AdvancedConfigModel) customModelPoolRow(pool []string, ready bool) *tui
 		pad := max(tui.StringWidth(label)+1, 9)
 		budget := max(m.bodyWidth()-pad-3, 1)
 		if selected {
-			val := editSingleLineViewport(raw, budget)
-			if strings.TrimSpace(raw) == "" {
+			val := editSingleLineViewportAt(raw, m.modelsCursor.posFor(raw), budget)
+			if raw == "" {
 				val = "▏"
 			}
 			return line(span("> ", stSelected), span(label+strings.Repeat(" ", pad-tui.StringWidth(label))+" ", stSelected), span(val, stSelected))
@@ -558,11 +562,11 @@ func (m *AdvancedConfigModel) customModelPoolRow(pool []string, ready bool) *tui
 	labelText := label + strings.Repeat(" ", max(labelPad-tui.StringWidth(label), 0)) + " "
 	budget := max(m.bodyWidth()-tui.StringWidth(labelText)-2, 1)
 	if selected {
-		if strings.TrimSpace(raw) == "" {
+		if raw == "" {
 			hint := truncateMiddle(locale.T("输入模型 ID（逗号分隔，按 Enter 验证）", "type model IDs, comma-separated, Enter to verify"), max(budget-1, 0))
 			return line(span("> ", stSelected), span(labelText, stSelected), span("▏", stSelected), span(hint, stGray))
 		}
-		return line(span("> ", stSelected), span(labelText, stSelected), span(editSingleLineViewport(raw, budget), stSelected))
+		return line(span("> ", stSelected), span(labelText, stSelected), span(editSingleLineViewportAt(raw, m.modelsCursor.posFor(raw), budget), stSelected))
 	}
 	if len(pool) == 0 {
 		return line(span("  ", tui.NewStyle()), span(labelText, stPurple), span(truncateMiddle(locale.T("(未检测 · 无 /models 网关可在此手动输入)", "(not detected · or type model IDs here)"), budget), stGray))
@@ -890,9 +894,10 @@ func (m *AdvancedConfigModel) viewModelsDevPicker() *tui.Element {
 	root := tui.New(tui.WithDisplay(tui.DisplayFlex), tui.WithDirection(tui.Column), tui.WithWrap(false), tui.WithPadding(1))
 	root.AddChild(tui.New(tui.WithText(locale.T("从 models.dev 选择 Provider", "Choose a provider from models.dev")), tui.WithTextStyle(stTitle)))
 	root.AddChild(plainLine(""))
+	modelsDevFilter := m.modelsDevText.Get()
 	root.AddChild(line(
 		span(locale.T("🔍 过滤: ", "🔍 Filter: "), stFilter),
-		span(editViewport(m.modelsDevText.Get(), max(m.bodyWidth()-14, 1)), tui.NewStyle()),
+		span(editViewportAt(modelsDevFilter, m.modelsDevFilterCursor.posFor(modelsDevFilter), max(m.bodyWidth()-14, 1)), tui.NewStyle()),
 	))
 	root.AddChild(plainLine(""))
 
@@ -951,7 +956,7 @@ func (m *AdvancedConfigModel) viewDefaultModelPicker() *tui.Element {
 	}
 	root.AddChild(line(
 		span(locale.T("🔍 过滤: ", "🔍 Filter: "), stFilter),
-		span(editViewport(filterText, max(m.bodyWidth()-14, 1)), tui.NewStyle()),
+		span(editViewportAt(filterText, m.defaultModelFilterCursor.posFor(filterText), max(m.bodyWidth()-14, 1)), tui.NewStyle()),
 	))
 	root.AddChild(plainLine(""))
 
