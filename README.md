@@ -7,13 +7,13 @@
 >
 > `gbx` is an independent, unofficial open-source launcher and local provider proxy. It is **not** affiliated with, endorsed by, sponsored by, or an official distribution channel of X.AI LLC (xAI), OpenAI, or any other third-party provider. "Grok" and "Grok Build" are trademarks or product names of X.AI LLC, and all other third-party names belong to their respective owners; they are mentioned solely to describe compatibility.
 >
-> `gbx` 是独立的非官方开源启动器与本地协议代理，与 X.AI LLC（xAI）、OpenAI 或其他任何第三方服务商均**无隶属、授权或背书关系**，亦**非**任何官方分发渠道。文中提及的 “Grok”、“Grok Build”、“Codex” 等均为各自权利人的商标或产品名称，仅用于说明兼容性。
+> `gbx` 是独立的非官方开源启动器与本地协议代理，与 X.AI LLC（xAI）、OpenAI 或其他任何第三方服务商均**无隶属、授权或背书关系**，亦**非**任何官方分发渠道。文中提及的 “Grok”、“Grok Build” 等均为各自权利人的商标或产品名称，仅用于说明兼容性。
 
 ---
 
 ## 中文
 
-`gbx` 是一个独立的非官方第三方启动器与本地协议代理，为深度定制的开源运行时 [gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb)（fork 自开源 [xai-org/grok-build](https://github.com/xai-org/grok-build)）与 Codex 接入 OpenAI / Anthropic 兼容的 API Key 网关并通过本地代理转换协议（另支持 OpenAI 官方 Sign in with ChatGPT 与非核心试验性订阅 OAuth）。
+`gbx` 是一个独立的非官方第三方启动器与本地协议代理，面向深度定制的开源运行时 [gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb)（fork 自开源 [xai-org/grok-build](https://github.com/xai-org/grok-build)），提供终端 CLI、浏览器 WebUI（`gbx serve`）、IDE ACP 代理（`gbx acp`）、MCP 服务（`gbx mcp-server`）与内置 Skills（`gbx skills`），并支持为 Grok Build 接入 OpenAI / Anthropic 兼容的 API Key 网关、OpenAI 官方 Sign in with ChatGPT 与非核心试验性订阅 OAuth。
 
 ### 开源运行时（`haiboyuwen/gbx-runtime-gb`）
 
@@ -80,7 +80,6 @@ gbx doctor                         # 只读体检；加 --probe 才会逐个测�
 | `gbx acp [ls\|reload\|restart\|logs]` | ACP v1 IDE 代理（GoLand / Zed 等），原生 4 模式与无重启原地热刷新 |
 | `gbx serve [run\|start\|status\|stop]` | 本地浏览器 WebUI（默认关页面自动退出，`start` 后台常驻） |
 | `gbx mcp-server [-w <dir>]` | 独立 MCP `stdio` 本地编码、桌面/移动 Computer Use 与原生 CDP 服务 |
-| `gbx codex [run\|start\|status\|stop]` | Codex / ChatGPT 桌面端与 CLI 代理接入 |
 | `gbx cloud login\|push\|pull\|status\|remote\|tag\|logout` | 加密云同步（Google Drive / iCloud） |
 | `gbx oauth <name> [alias]` / `gbx oauth prune` | OpenAI Sign in with ChatGPT（`gpt`）与试验性订阅登录 / 清理未使用凭据 |
 | `gbx skills [list\|install\|remove\|show\|path]` | 管理内置平台 Agent Skills（Android / iOS / macOS / Windows / Chrome / Local Coding） |
@@ -180,21 +179,6 @@ gbx serve status / gbx serve stop
 - **内置回环 Computer Use MCP（`/gbx/mcp`）**：托管模式下的 `gbx` CLI、`gbx acp` 与 `gbx serve` 直接在 `ControlGateway` 的本机回环 `/gbx/mcp` 上提供 MCP Streamable HTTP（`2025-03-26`，Bearer 鉴权）并通过 `GBX_BUILTIN_MCP_URL` + `GBX_BUILTIN_MCP_NAME=gbx-computer-use` 注入运行时——零 `~/.grok/config.toml` 修改、零每轮 `gbx mcp-server` stdio 子进程（设 `GBX_NO_COMPUTER_USE=1` 全局关闭）。
 - **独立 `gbx mcp-server`**：无需配置模型即可通过 MCP `stdio` 向外部 AI 宿主（如 Gemini App）暴露本地工作区编码工具（文件读写/搜索、Git、worktree、命令执行、`read_batch`/`run_batch`），并可通过 `--enable-computer-use` / `--computer-use-only` 开启 macOS / Windows 后台桌面控制（`ui_*`）、Android / iOS 移动设备控制（`mobile_*`）以及**零依赖纯 Go 原生 CDP 浏览器自动化**（`browser_cdp`、`browser_tab`、`browser_read_page`、`browser_eval`，无需 Node.js / Playwright / Puppeteer，默认持久化 `~/.gbx/cdp-profile`）。
 
-### Codex 模型接入
-
-```bash
-gbx codex run              # 接入当前 provider 并打开桌面端（退出应用自动停止并还原）
-gbx codex run deepseek -r  # 指定 provider；若应用已运行则平滑重启
-gbx codex run -i           # 独立模式（--independent / --solo，不依赖 OpenAI 账号 / 额度）
-gbx codex run -a codex     # 指定打开 Codex.app（默认优先 ChatGPT.app）
-gbx codex start            # 后台模式（适合 Codex CLI / IDE / Linux）
-gbx codex stop             # 停止代理并还原 ~/.codex/config.toml
-```
-
-- **首次使用**：先打开一次 Codex / ChatGPT 生成配置；代理仅管理 `~/.codex/config.toml`（支持 `CODEX_HOME`），`gbx use` 不影响运行中的代理。
-- **共享 / 独立模式**：共享模式（默认）保留原生 OpenAI 登录与模型，仅第三方模型走本地代理；额度耗尽或无 OpenAI 账号时用 `-i` 切独立模式，`-s` 切回共享。历史会话绑定创建时的模式，跨模式继续请新开或分叉会话。
-- **多 Provider、上下文与菜单栏**：用 `-w <name>`（可重复，`-w ''` 清空）挂载多个 provider，`-R` 重新探测模型；沿用 provider 上下文预设（Default 200K / `[1m]` 1M，Balanced 500K / 800K，85% 压缩）；macOS 状态栏提供快捷切换与断开（无桌面环境设 `GBX_PROXY_NO_MENUBAR=1`）；排查日志见 `~/.gbx/proxy/proxy.log`。
-
 ### 云同步
 
 `gbx cloud login`（默认 Google Drive；macOS 也可 `gbx cloud login icloud`）之后使用 `gbx cloud push` / `pull`。无浏览器环境（SSH、Cloud Shell、无图形界面的 Linux）自动改为打印授权链接并在终端粘贴回 `127.0.0.1` 跳转地址（`--no-browser` / `--no-browser=false` 可强制指定）。同步 `config.yaml` 与 `auth/*.json`，gzip 压缩后以 AES-256-GCM 加密（Google Drive 仅申请 `drive.appdata` 权限）；密钥随云端 profile 保存，新设备登录同一账号即可 `pull`，冲突时停止而不静默覆盖。
@@ -208,7 +192,7 @@ gbx codex stop             # 停止代理并还原 ~/.codex/config.toml
 - **Provider 协议与模型配置**：
   - API Key provider 的 `type` 可选 `openai`（Chat Completions）或 `openai_responses`（OAuth provider 由其后端决定）。
   - 默认模型通过 `gbx set -m <model>` 或 TUI 设置；辅助模型通过 `gbx set --helper-model <model>` 或会话内 `/helper-model` 设置，亦可在 YAML 中通过 `helperModels:` 按角色覆写（配置 `helperModel` 或 `helperModels.summary` 后自动开启 `GBX_GROK_PROMPT_SUGGESTIONS=true` 与 `GBX_GROK_TURN_SUMMARY=1`，未配置时默认关闭，均可由环境变量显式覆盖）。
-  - Codex 上下文预设支持 `Default`、`Balanced 500K` 与 `Balanced 800K`；可用 `gbx preview` 查看实际传给运行时的模型与推理强度。
+  - 上下文预设支持 `Default`、`Balanced 500K` 与 `Balanced 800K`；可用 `gbx preview` 查看实际传给运行时的模型与推理强度。
 
 ```yaml
 providers:
@@ -258,7 +242,7 @@ go build -o /tmp/gbx-verify .
 
 ## English
 
-`gbx` is an independent, unofficial third-party launcher and local provider proxy connecting our customized open-source runtime [gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) (forked from open-source [xai-org/grok-build](https://github.com/xai-org/grok-build)) and Codex to OpenAI / Anthropic-compatible API-key gateways (plus official OpenAI Sign in with ChatGPT and experimental, non-core subscription OAuth backends).
+`gbx` is an independent, unofficial third-party launcher and local provider proxy built for our customized open-source runtime [gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) (forked from open-source [xai-org/grok-build](https://github.com/xai-org/grok-build)), spanning terminal CLI, browser WebUI (`gbx serve`), IDE ACP (`gbx acp`), MCP server (`gbx mcp-server`), and bundled Skills (`gbx skills`), connecting Grok Build to OpenAI / Anthropic-compatible API-key gateways, official OpenAI Sign in with ChatGPT, and experimental subscription OAuth backends.
 
 ### Open-source runtime (`haiboyuwen/gbx-runtime-gb`)
 
@@ -325,7 +309,6 @@ Extra arguments pass through to the runtime and can start a billed session. Put 
 | `gbx acp [ls\|reload\|restart\|logs]` | ACP v1 IDE proxy (GoLand / Zed, etc.) with native 4-mode & in-place hot reload |
 | `gbx serve [run\|start\|status\|stop]` | Local browser WebUI (auto-exit on tab close, or `start` detached in background) |
 | `gbx mcp-server [-w <dir>]` | Standalone MCP `stdio` server for coding tools, desktop/mobile Computer Use & native CDP |
-| `gbx codex [run\|start\|status\|stop]` | Connect providers to ChatGPT / Codex desktop apps and CLI |
 | `gbx cloud login\|push\|pull\|status\|remote\|tag\|logout` | Encrypted sync (Google Drive / iCloud) |
 | `gbx oauth <name> [alias]` / `gbx oauth prune` | Official OpenAI Sign in with ChatGPT (`gpt`) & experimental logins / prune unused credentials |
 | `gbx skills [list\|install\|remove\|show\|path]` | Manage bundled platform Agent Skills (Android, iOS, macOS, Windows, Chrome, Local Coding) |
@@ -425,21 +408,6 @@ Provides streaming chat, tool approvals, project file & Git panels, isolated ses
 - **Built-in loopback Computer Use MCP (`/gbx/mcp`)**: managed `gbx` CLI, `gbx acp`, and `gbx serve` launches mount Computer Use directly on `ControlGateway`'s loopback `/gbx/mcp` (MCP Streamable HTTP `2025-03-26`, Bearer auth) via `GBX_BUILTIN_MCP_URL` + `GBX_BUILTIN_MCP_NAME=gbx-computer-use` — zero `~/.grok/config.toml` mutation and zero per-turn `gbx mcp-server` stdio subprocesses (`GBX_NO_COMPUTER_USE=1` disables globally).
 - **Standalone `gbx mcp-server`**: exposes provider-free workspace coding tools over MCP `stdio` to external AI hosts (files, search, Git, worktrees, commands, `read_batch`/`run_batch`), with opt-in `--enable-computer-use` / `--computer-use-only` for macOS/Windows background desktop automation (`ui_*`), Android/iOS mobile automation (`mobile_*`), and **zero-install pure-Go native CDP browser automation** (`browser_cdp`, `browser_tab`, `browser_read_page`, `browser_eval` — no Node.js/Playwright/Puppeteer required; persistent `~/.gbx/cdp-profile` by default).
 
-### Codex model integration
-
-```bash
-gbx codex run              # connect active provider & open desktop app (auto-stop on quit)
-gbx codex run deepseek -r  # select provider and gently restart if already open
-gbx codex run -i           # independent mode (--independent / --solo), no OpenAI login
-gbx codex run -a codex     # explicitly open Codex.app (default prefers ChatGPT.app)
-gbx codex start            # background mode for Codex CLI / IDE / Linux
-gbx codex stop             # manual disconnect & restore ~/.codex/config.toml
-```
-
-- **First run**: open Codex / ChatGPT once so its profile exists; the proxy manages only `~/.codex/config.toml` (honors `CODEX_HOME`), and `gbx use` does not mutate a running proxy.
-- **Shared vs. independent mode**: shared mode (default) preserves native OpenAI login and routes only third-party models through the proxy; `-i` switches to independent mode and `-s` restores shared mode. Existing chats stay bound to the mode they were created in.
-- **Multi-provider, context & menu bar**: attach extra providers with `-w <name>` (repeatable; `-w ''` clears), `-R` rediscovers models; inherits provider context presets (Default 200K / `[1m]` 1M, Balanced 500K / 800K, compacting at 85%); macOS menu bar offers quick switching and disconnect (`GBX_PROXY_NO_MENUBAR=1` in headless setups); diagnostics in `~/.gbx/proxy/proxy.log`.
-
 ### Cloud sync
 
 `gbx cloud login` (Google Drive by default; `gbx cloud login icloud` on macOS), then `gbx cloud push` / `pull`. Headless hosts (SSH, Cloud Shell, Linux without a display) print the authorization URL and accept the pasted `127.0.0.1` redirect URL (`--no-browser` / `--no-browser=false`). Syncs `config.yaml` and `auth/*.json`, gzip-compressed and AES-256-GCM encrypted (`drive.appdata` scope only); the profile key is stored with the cloud profile so a new device only needs `gbx cloud login` before `pull`, and conflicts stop rather than overwrite.
@@ -453,7 +421,7 @@ gbx codex stop             # manual disconnect & restore ~/.codex/config.toml
 - **Protocols, models & presets**:
   - API-key provider `type`: `openai` (Chat Completions) or `openai_responses` (OAuth backends choose their own protocol).
   - Pin default model with `gbx set -m <model>` and helper model with `gbx set --helper-model <model>` or in-session `/helper-model`; optional `helperModels:` overrides individual roles (`summary`, `compact`, `classifier`, `subagent`). Configuring `helperModel` or `helperModels.summary` auto-enables `GBX_GROK_PROMPT_SUGGESTIONS=true` and `GBX_GROK_TURN_SUMMARY=1` (off by default when unset; always overridable via env).
-  - Codex context presets: `Default`, `Balanced 500K`, and `Balanced 800K`. Use `gbx preview` to inspect effective model and effort overlays.
+  - Context presets: `Default`, `Balanced 500K`, and `Balanced 800K`. Use `gbx preview` to inspect effective model and effort overlays.
 
 ```yaml
 providers:
