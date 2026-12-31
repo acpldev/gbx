@@ -13,28 +13,28 @@
 
 ## 中文
 
-`gbx` 是一个独立的非官方第三方启动器与本地协议代理，面向深度定制的开源运行时 [gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb)（fork 自开源 [xai-org/grok-build](https://github.com/xai-org/grok-build)），提供终端 CLI、浏览器 WebUI（`gbx serve`）、IDE ACP 代理（`gbx acp`）、MCP 服务（`gbx mcp-server`）与内置 Skills（`gbx skills`），并支持为 Grok Build 接入 OpenAI / Anthropic 兼容的 API Key 网关、OpenAI 官方 Sign in with ChatGPT 与非核心试验性订阅 OAuth。
+`gbx` 是一个独立的非官方第三方启动器与本地协议代理，面向深度定制的开源运行时 [gbx-runtime-gb](https://github.com/acpldev/gbx-runtime-gb)（fork 自开源 [xai-org/grok-build](https://github.com/xai-org/grok-build)），提供终端 CLI、浏览器 WebUI（`gbx serve`）、IDE ACP 代理（`gbx acp`）、MCP 服务（`gbx mcp-server`）与内置 Skills（`gbx skills`），并支持为 Grok Build 接入 OpenAI / Anthropic 兼容的 API Key 网关、OpenAI 官方 Sign in with ChatGPT 与非核心试验性订阅 OAuth。
 
-### 开源运行时（`haiboyuwen/gbx-runtime-gb`）
+### 开源运行时（`acpldev/gbx-runtime-gb`）
 
 **gbx 与它运行的编程 agent 全部开源，不包含任何闭源组件。**
 
 | 组件 | 许可 | 源码 |
 |---|---|---|
 | `gbx`（启动器、协议代理、WebUI、MCP） | MIT | [acpldev/gbx](https://github.com/acpldev/gbx) |
-| `gbx-runtime-gb`（开源 Grok Build 运行时） | Apache-2.0 | [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb)（fork 自 [xai-org/grok-build](https://github.com/xai-org/grok-build)），固定在 [`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) |
+| `gbx-runtime-gb`（开源 Grok Build 运行时） | Apache-2.0 | [acpldev/gbx-runtime-gb](https://github.com/acpldev/gbx-runtime-gb)（fork 自 [xai-org/grok-build](https://github.com/xai-org/grok-build)），固定在 [`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) |
 
 上游开源仓库自 2026-09-29 起停留在 **1.0.45**，而 `x.ai/cli` 分发并自动更新的闭源二进制已无法审计源码。`gbx` 的应对方式：
 
-- **从源码编译并对齐开源基线**：每个运行时版本都在 [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) 的公开 GitHub Actions 中编译并附带 `manifest.json`、`SHA256SUMS`、`LICENSE` 与 `THIRD-PARTY-NOTICES`。标签采用 `<上游开源版本>` / `<上游开源版本>-<迭代>`：`v1.0.45` 为对齐上游开源 `xai-org/grok-build` 的纯净基线，**`v1.0.45-1`+** 加入完整的 `Distribution::GBX` 隔离与控制面定制，绝不固定闭源上游二进制。
+- **从源码编译并对齐开源基线**：每个运行时版本都在 [acpldev/gbx-runtime-gb](https://github.com/acpldev/gbx-runtime-gb) 的公开 GitHub Actions 中编译并附带 `manifest.json`、`SHA256SUMS`、`LICENSE` 与 `THIRD-PARTY-NOTICES`。标签采用 `<上游开源版本>` / `<上游开源版本>-<迭代>`：`v1.0.45` 为对齐上游开源 `xai-org/grok-build` 的纯净基线，**`v1.0.45-1`+** 加入完整的 `Distribution::GBX` 隔离与控制面定制，绝不固定闭源上游二进制。
 - **钉死、校验与实时下载进度**：[`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) 钉死目标运行时标签；发布构建校验 `manifest.json` 中提交与四平台归档 SHA-256 并写入二进制。首次启动时打印直连 GitHub Release URL 与实时进度条，下载校验到 `~/.gbx/grok/<标签>-<提交>/`（校验失败拒绝运行；支持 `GBX_GROK_DOWNLOAD_URL` 镜像或手动下载后通过 `GBX_GROK_BIN` 指定）。运行时版本未变时升级 `gbx` 无需重复下载。
-- **全面隔离 xAI / Grok 官方专有服务（`v1.0.45-1+`）**：以 `Distribution::GBX` 构建，禁用反馈评分（`/feedback`、`feedback.jsonl`）、xAI 计费与 SuperGrok 推广、自动更新与在线变更日志（`/release-notes`）、云端配置/策略/公告（`/announcements`）、内置遥测/崩溃上报/Mixpanel、xAI 官方登录/受管连接器（`/login`、`/logout`）、云端会话同步/分享/远程工作区（`/share`、Remote Control）、xAI 媒体/语音/在线文档（`/imagine`、`/imagine-video`、`/voice`、`/docs`）以及 `/etc/grok` / macOS `ai.x.grok` MDM；统一替换欢迎界面、终端标题、桌面通知与 OTel tracer（`gbx-runtime`）。完整禁用模块、拦截端点与替代行为清单见 [haiboyuwen/gbx-runtime-gb — Disabled & Restricted Upstream Grok Build Features](https://github.com/haiboyuwen/gbx-runtime-gb#disabled--restricted-upstream-grok-build-features-xai--grok-api-isolation)。
+- **全面隔离 xAI / Grok 官方专有服务（`v1.0.45-1+`）**：以 `Distribution::GBX` 构建，禁用反馈评分（`/feedback`、`feedback.jsonl`）、xAI 计费与 SuperGrok 推广、自动更新与在线变更日志（`/release-notes`）、云端配置/策略/公告（`/announcements`）、内置遥测/崩溃上报/Mixpanel、xAI 官方登录/受管连接器（`/login`、`/logout`）、云端会话同步/分享/远程工作区（`/share`、Remote Control）、xAI 媒体/语音/在线文档（`/imagine`、`/imagine-video`、`/voice`、`/docs`）以及 `/etc/grok` / macOS `ai.x.grok` MDM；统一替换欢迎界面、终端标题、桌面通知与 OTel tracer（`gbx-runtime`）。完整禁用模块、拦截端点与替代行为清单见 [acpldev/gbx-runtime-gb — Disabled & Restricted Upstream Grok Build Features](https://github.com/acpldev/gbx-runtime-gb#disabled--restricted-upstream-grok-build-features-xai--grok-api-isolation)。
 - **与官方 `grok` 零冲突**：运行时仅读取 `GBX_` 前缀变量并自动清除无前缀 `GROK_*` / `XAI_API_KEY`；托管主目录隔离在 `~/.gbx/grok`（`sessions` 软链至 `~/.gbx/sessions` 统一 CLI / ACP / Serve 会话；独立运行 `gbx-runtime-gb` 默认落盘至 `~/.gbx/runtime`）。随时可用 `gbx version` / `gbx doctor` 核对当前版本与来源：
 
 ```text
 $ gbx version
 gbx version v1.0.1-1
-Grok Build 1.0.45-1 (haiboyuwen/gbx-runtime-gb@<commit>)
+Grok Build 1.0.45-1 (acpldev/gbx-runtime-gb@<commit>)
 ```
 
 ### 安装与快速开始
@@ -236,34 +236,34 @@ go build -o /tmp/gbx-verify .
 
 - 勿把 `gbx` 当测试工具直接运行（未知参数会启动计费会话）；使用 `go test` 与 `--help`，并隔离 `HOME` / `USERPROFILE`。
 - 开发文档：[AGENTS.md](AGENTS.md)、[docs/development-architecture.md](docs/development-architecture.md)、[docs/computer-use-optimizations.md](docs/computer-use-optimizations.md)、`internal/oauthproxy/doc.go`、[docs/cloud-sync-v2-design.md](docs/cloud-sync-v2-design.md)。
-- 许可：`gbx` 采用 MIT；开源运行时（`haiboyuwen/gbx-runtime-gb`，fork 自 `xai-org/grok-build`）采用 Apache-2.0（[`third_party/grok-build/LICENSE`](third_party/grok-build/LICENSE)）；其他第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 许可：`gbx` 采用 MIT；开源运行时（`acpldev/gbx-runtime-gb`，fork 自 `xai-org/grok-build`）采用 Apache-2.0（[`third_party/grok-build/LICENSE`](third_party/grok-build/LICENSE)）；其他第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
 ## English
 
-`gbx` is an independent, unofficial third-party launcher and local provider proxy built for our customized open-source runtime [gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) (forked from open-source [xai-org/grok-build](https://github.com/xai-org/grok-build)), spanning terminal CLI, browser WebUI (`gbx serve`), IDE ACP (`gbx acp`), MCP server (`gbx mcp-server`), and bundled Skills (`gbx skills`), connecting Grok Build to OpenAI / Anthropic-compatible API-key gateways, official OpenAI Sign in with ChatGPT, and experimental subscription OAuth backends.
+`gbx` is an independent, unofficial third-party launcher and local provider proxy built for our customized open-source runtime [gbx-runtime-gb](https://github.com/acpldev/gbx-runtime-gb) (forked from open-source [xai-org/grok-build](https://github.com/xai-org/grok-build)), spanning terminal CLI, browser WebUI (`gbx serve`), IDE ACP (`gbx acp`), MCP server (`gbx mcp-server`), and bundled Skills (`gbx skills`), connecting Grok Build to OpenAI / Anthropic-compatible API-key gateways, official OpenAI Sign in with ChatGPT, and experimental subscription OAuth backends.
 
-### Open-source runtime (`haiboyuwen/gbx-runtime-gb`)
+### Open-source runtime (`acpldev/gbx-runtime-gb`)
 
 **Both `gbx` and the coding agent it runs are fully open source, with zero closed-source components.**
 
 | Component | License | Source |
 |---|---|---|
 | `gbx` (launcher, proxy, WebUI, MCP) | MIT | [acpldev/gbx](https://github.com/acpldev/gbx) |
-| `gbx-runtime-gb` (open-source Grok Build runtime) | Apache-2.0 | [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) (forked from [xai-org/grok-build](https://github.com/xai-org/grok-build)), pinned in [`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) |
+| `gbx-runtime-gb` (open-source Grok Build runtime) | Apache-2.0 | [acpldev/gbx-runtime-gb](https://github.com/acpldev/gbx-runtime-gb) (forked from [xai-org/grok-build](https://github.com/xai-org/grok-build)), pinned in [`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) |
 
 Because upstream open-source Grok Build has remained at **1.0.45** since 2026-09-29 while the self-updating `x.ai/cli` binary has no published source, `gbx` takes a strict open-source approach:
 
-- **Built from source with upstream-aligned versioning**: every runtime release is built in public GitHub Actions on [haiboyuwen/gbx-runtime-gb](https://github.com/haiboyuwen/gbx-runtime-gb) with `manifest.json`, `SHA256SUMS`, `LICENSE`, and `THIRD-PARTY-NOTICES`. Tags follow `<upstream>` / `<upstream>-<fork>`: `v1.0.45` is the clean upstream-aligned open-source baseline, while **`v1.0.45-1`+** adds full `Distribution::GBX` isolation and control-plane customizations — never pinning closed-source upstream binaries.
+- **Built from source with upstream-aligned versioning**: every runtime release is built in public GitHub Actions on [acpldev/gbx-runtime-gb](https://github.com/acpldev/gbx-runtime-gb) with `manifest.json`, `SHA256SUMS`, `LICENSE`, and `THIRD-PARTY-NOTICES`. Tags follow `<upstream>` / `<upstream>-<fork>`: `v1.0.45` is the clean upstream-aligned open-source baseline, while **`v1.0.45-1`+** adds full `Distribution::GBX` isolation and control-plane customizations — never pinning closed-source upstream binaries.
 - **Pinned, verified & live download progress**: [`third_party/grok-build/VERSION`](third_party/grok-build/VERSION) pins the runtime release tag; release builds verify `manifest.json` commit SHAs and 4-platform archive SHA-256 digests and stamp them into `gbx`. First launch prints the direct GitHub Release URL with a live download progress bar, verifies SHA-256 into `~/.gbx/grok/<tag>-<commit>/`, and refuses mismatched binaries (supports `GBX_GROK_DOWNLOAD_URL` mirrors or manual download via `GBX_GROK_BIN`). Subsequent `gbx` upgrades skip re-downloading when the pinned runtime release is unchanged.
-- **xAI / Grok proprietary services disabled (`v1.0.45-1+`)**: built with `Distribution::GBX`, disabling feedback & ratings (`/feedback`, `feedback.jsonl`), xAI billing & SuperGrok CTAs, self-updater & online changelog (`/release-notes`), remote cloud config/policies/announcements (`/announcements`), built-in xAI telemetry/Sentry/Mixpanel, xAI official login & managed connectors (`/login`, `/logout`), cloud session sync/sharing/remote workspaces (`/share`, Remote Control), xAI media/voice/online docs (`/imagine`, `/imagine-video`, `/voice`, `/docs`), and `/etc/grok` / macOS `ai.x.grok` MDM, while rebranding welcome chrome, terminal titles, desktop notifications, and the OTel tracer (`gbx-runtime`) to `gbx`. See the full restriction matrix in [haiboyuwen/gbx-runtime-gb — Disabled & Restricted Upstream Grok Build Features](https://github.com/haiboyuwen/gbx-runtime-gb#disabled--restricted-upstream-grok-build-features-xai--grok-api-isolation).
+- **xAI / Grok proprietary services disabled (`v1.0.45-1+`)**: built with `Distribution::GBX`, disabling feedback & ratings (`/feedback`, `feedback.jsonl`), xAI billing & SuperGrok CTAs, self-updater & online changelog (`/release-notes`), remote cloud config/policies/announcements (`/announcements`), built-in xAI telemetry/Sentry/Mixpanel, xAI official login & managed connectors (`/login`, `/logout`), cloud session sync/sharing/remote workspaces (`/share`, Remote Control), xAI media/voice/online docs (`/imagine`, `/imagine-video`, `/voice`, `/docs`), and `/etc/grok` / macOS `ai.x.grok` MDM, while rebranding welcome chrome, terminal titles, desktop notifications, and the OTel tracer (`gbx-runtime`) to `gbx`. See the full restriction matrix in [acpldev/gbx-runtime-gb — Disabled & Restricted Upstream Grok Build Features](https://github.com/acpldev/gbx-runtime-gb#disabled--restricted-upstream-grok-build-features-xai--grok-api-isolation).
 - **Zero collision with official `grok`**: runtime processes read only `GBX_`-prefixed env vars while `gbx` scrubs unprefixed `GROK_*` / `XAI_API_KEY`; managed launches isolate runtime home at `~/.gbx/grok` (symlinking `sessions` to `~/.gbx/sessions` across CLI, ACP, and Serve; standalone `gbx-runtime-gb` defaults to `~/.gbx/runtime`). Inspect active versions anytime with `gbx version` / `gbx doctor`:
 
 ```text
 $ gbx version
 gbx version v1.0.1-1
-Grok Build 1.0.45-1 (haiboyuwen/gbx-runtime-gb@<commit>)
+Grok Build 1.0.45-1 (acpldev/gbx-runtime-gb@<commit>)
 ```
 
 ### Install & quick start
@@ -465,4 +465,4 @@ go build -o /tmp/gbx-verify .
 
 - Do not use `gbx` itself as a test harness (unknown args start a billed session); use `go test` and `--help` with a throwaway `HOME` / `USERPROFILE`.
 - References: [AGENTS.md](AGENTS.md), [docs/development-architecture.md](docs/development-architecture.md), [docs/computer-use-optimizations.md](docs/computer-use-optimizations.md), `internal/oauthproxy/doc.go`, [docs/cloud-sync-v2-design.md](docs/cloud-sync-v2-design.md).
-- License: `gbx` is MIT-licensed; the open-source runtime (`haiboyuwen/gbx-runtime-gb`, forked from `xai-org/grok-build`) is Apache-2.0 ([`third_party/grok-build/LICENSE`](third_party/grok-build/LICENSE)); third-party notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- License: `gbx` is MIT-licensed; the open-source runtime (`acpldev/gbx-runtime-gb`, forked from `xai-org/grok-build`) is Apache-2.0 ([`third_party/grok-build/LICENSE`](third_party/grok-build/LICENSE)); third-party notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

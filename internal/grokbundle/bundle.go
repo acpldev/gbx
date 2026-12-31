@@ -1,6 +1,6 @@
 // Package grokbundle manages the open-source agent runtime that a gbx release
 // pins. Releases consume prebuilt archives published by
-// haiboyuwen/gbx-runtime-gb at the tag in third_party/grok-build/VERSION and
+// acpldev/gbx-runtime-gb at the tag in third_party/grok-build/VERSION and
 // stamp the tag, version, commit, and each platform's archive digest into gbx
 // with -ldflags. gbx downloads the archive on first use, so upgrades that keep
 // the same runtime release download nothing.
@@ -30,23 +30,23 @@ import (
 
 // Set with -ldflags -X by scripts/build-release.sh.
 var (
-	// Tag is the GitHub Release tag in haiboyuwen/gbx-runtime-gb (e.g. v1.0.45 or v1.0.45-1).
+	// Tag is the GitHub Release tag in acpldev/gbx-runtime-gb (e.g. v1.0.45 or v1.0.45-1).
 	Tag = ""
 	// Version is the runtime version declared by the pinned release (e.g. 1.0.45 or 1.0.45-1).
 	Version = ""
-	// Revision is the full haiboyuwen/gbx-runtime-gb commit gbx pins.
+	// Revision is the full acpldev/gbx-runtime-gb commit gbx pins.
 	Revision = ""
 	// SHA256 is the digest of this platform's gbx-runtime-<platform>.gz archive.
 	SHA256 = ""
 )
 
 // SourceRepository is where the pinned runtime source lives.
-const SourceRepository = "https://github.com/haiboyuwen/gbx-runtime-gb"
+const SourceRepository = "https://github.com/acpldev/gbx-runtime-gb"
 
 // DownloadEnv overrides the release download base, for mirrors and tests.
 const DownloadEnv = "GBX_GROK_DOWNLOAD_URL"
 
-const defaultDownloadBase = "https://github.com/haiboyuwen/gbx-runtime-gb/releases/download"
+const defaultDownloadBase = "https://github.com/acpldev/gbx-runtime-gb/releases/download"
 
 // maxBinaryBytes caps the unpacked size of a download.
 var maxBinaryBytes int64 = 512 << 20
@@ -89,7 +89,7 @@ func ShortRevision() string {
 	return Revision
 }
 
-// ReleaseTag names the GitHub release in haiboyuwen/gbx-runtime-gb that hosts
+// ReleaseTag names the GitHub release in acpldev/gbx-runtime-gb that hosts
 // this runtime's binaries.
 func ReleaseTag() string {
 	if tag := strings.TrimSpace(Tag); tag != "" {
@@ -131,7 +131,7 @@ func Describe() string {
 	if version == "" {
 		version = "unknown"
 	}
-	return fmt.Sprintf("%s (haiboyuwen/gbx-runtime-gb@%s)", version, ShortRevision())
+	return fmt.Sprintf("%s (acpldev/gbx-runtime-gb@%s)", version, ShortRevision())
 }
 
 // Dir is where the pinned binary lives: ~/.gbx/grok/<tag>-<commit>/.
@@ -224,7 +224,7 @@ func Path(ctx context.Context) (string, error) {
 	}
 	url := DownloadURL()
 	out := progressWriter()
-	fmt.Fprintf(out, "gbx: downloading open-source runtime %s (haiboyuwen/gbx-runtime-gb@%s) — once per runtime release\n", runtimeVersionLabel(), ShortRevision())
+	fmt.Fprintf(out, "gbx: downloading open-source runtime %s (acpldev/gbx-runtime-gb@%s) — once per runtime release\n", runtimeVersionLabel(), ShortRevision())
 	fmt.Fprintf(out, "  from: %s\n", url)
 	if err := download(ctx, url, path); err != nil {
 		return "", formatDownloadError(ReleaseTag(), url, err)

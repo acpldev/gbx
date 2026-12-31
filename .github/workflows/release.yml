@@ -51,7 +51,7 @@ jobs:
           sparse-checkout: |
             third_party/grok-build/VERSION
 
-      # Fetch and verify the prebuilt runtime manifest from haiboyuwen/gbx-runtime-gb.
+      # Fetch and verify the prebuilt runtime manifest from acpldev/gbx-runtime-gb.
       # Runtime binaries are compiled and published independently in that repository,
       # so gbx releases only validate and stamp their checksums.
       - name: Fetch pinned runtime manifest
@@ -64,7 +64,7 @@ jobs:
           fi
 
           mkdir -p pins
-          manifest_url="https://github.com/haiboyuwen/gbx-runtime-gb/releases/download/${runtime_tag}/manifest.json"
+          manifest_url="https://github.com/acpldev/gbx-runtime-gb/releases/download/${runtime_tag}/manifest.json"
           echo "Downloading runtime manifest: $manifest_url"
           curl -fsSL --retry 3 --retry-delay 2 "$manifest_url" -o pins/manifest.json
 

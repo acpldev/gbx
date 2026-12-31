@@ -23,7 +23,7 @@ go test ./internal/oauthproxy ./internal/groklaunch ./cmd
 
 Release binary (matches CI): `scripts/build-release.sh` with `GOOS`/`GOARCH`/`OUTPUT`/`VERSION`; uses `-trimpath -ldflags="-s -w -X github.com/acpldev/gbx/cmd.Version=..."`. `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` inject the Google Drive Desktop client (required by the release workflow; dev builds use `GBX_GOOGLE_OAUTH_CLIENT_ID/_SECRET`).
 
-Pinned runtime: `third_party/grok-build/VERSION` pins a GitHub Release tag from open-source `haiboyuwen/gbx-runtime-gb` (forked from `xai-org/grok-build`). `.github/workflows/release.yml` fetches that release's `manifest.json`, and `scripts/build-release.sh` with `GROK_TAG`/`GROK_VERSION`/`GROK_REVISION`/`GROK_SHA256` stamps the pin into `internal/grokbundle`; gbx downloads `gbx-runtime-<os>-<arch>.gz` on first launch and only again when the pinned release changes. Plain `go build` pins nothing and uses a system `grok`. Never pin a closed-source upstream binary.
+Pinned runtime: `third_party/grok-build/VERSION` pins a GitHub Release tag from open-source `acpldev/gbx-runtime-gb` (forked from `xai-org/grok-build`). `.github/workflows/release.yml` fetches that release's `manifest.json`, and `scripts/build-release.sh` with `GROK_TAG`/`GROK_VERSION`/`GROK_REVISION`/`GROK_SHA256` stamps the pin into `internal/grokbundle`; gbx downloads `gbx-runtime-<os>-<arch>.gz` on first launch and only again when the pinned release changes. Plain `go build` pins nothing and uses a system `grok`. Never pin a closed-source upstream binary.
 
 ### Do not run the `gbx` binary as a test harness
 

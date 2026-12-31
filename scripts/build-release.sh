@@ -21,7 +21,7 @@ if [[ -n "${GOOGLE_OAUTH_CLIENT_SECRET:-}" ]]; then
   LDFLAGS="$LDFLAGS -X github.com/acpldev/gbx/internal/cloudsync.googleOAuthClientSecret=$GOOGLE_OAUTH_CLIENT_SECRET"
 fi
 # GROK_TAG / GROK_VERSION / GROK_REVISION / GROK_SHA256: the open-source runtime
-# release this gbx pins, published by haiboyuwen/gbx-runtime-gb (see
+# release this gbx pins, published by acpldev/gbx-runtime-gb (see
 # third_party/grok-build/VERSION). gbx downloads and verifies it on first use;
 # without them gbx uses a system Grok Build.
 root="$(cd "$(dirname "$0")/.." && pwd)"

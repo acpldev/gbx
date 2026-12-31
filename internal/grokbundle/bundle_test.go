@@ -143,7 +143,7 @@ func TestPathRejectsAnArchiveWithTheWrongChecksum(t *testing.T) {
 
 func TestDescribeAndUnpinnedBuilds(t *testing.T) {
 	pin(t, t.TempDir(), "v1.0.45-1", "1.0.45-1", testRevision, gz(t, "grok"))
-	if got := Describe(); got != "1.0.45-1 (haiboyuwen/gbx-runtime-gb@665f1da765cd)" {
+	if got := Describe(); got != "1.0.45-1 (acpldev/gbx-runtime-gb@665f1da765cd)" {
 		t.Fatalf("Describe() = %q", got)
 	}
 	goos = "windows"
@@ -248,7 +248,7 @@ func TestDownloadProgressKnownLengthTTYAndNonTTY(t *testing.T) {
 
 	ttyOut := runCase(t, true)
 	for _, want := range []string{
-		"gbx: downloading open-source runtime 1.0.45-1 (haiboyuwen/gbx-runtime-gb@665f1da765cd)",
+		"gbx: downloading open-source runtime 1.0.45-1 (acpldev/gbx-runtime-gb@665f1da765cd)",
 		"  from: http://",
 		"/v1.0.45-1/gbx-runtime-linux-amd64.gz",
 		"\r  [",
