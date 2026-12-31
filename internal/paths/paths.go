@@ -80,6 +80,24 @@ func RunDir() (string, error) {
 	return filepath.Join(dir, "run"), nil
 }
 
+// ACPDir returns ~/.gbx/run/acp, holding per-instance ACP control descriptors.
+func ACPDir() (string, error) {
+	dir, err := RunDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "acp"), nil
+}
+
+// ACPLogDir returns ~/.gbx/logs/acp, holding per-instance ACP diagnostic logs.
+func ACPLogDir() (string, error) {
+	dir, err := LogDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "acp"), nil
+}
+
 // ServeDir returns ~/.gbx/serve.
 func ServeDir() (string, error) {
 	dir, err := GBXDir()

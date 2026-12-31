@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,12 +29,14 @@ const (
 )
 
 type acpOptions struct {
+	id             string
 	providerName   string
 	mode           string
 	model          string
 	effort         string
 	noLeader       bool
 	sharedSessions bool
+	logFile        string
 	debugLog       string
 }
 
@@ -41,17 +44,39 @@ func newACPCommand() *cobra.Command {
 	opts := &acpOptions{}
 	cmd := &cobra.Command{
 		Use:   "acp [flags]",
-		Short: acpLocaleT("作为 ACP stdio 代理启动 Grok Build（兼容 IDE Session Mode）", "Run Grok Build as an ACP stdio proxy with IDE Session Mode support"),
+		Short: acpLocaleT("作为 ACP stdio 代理启动 Grok Build（支持 --id 实例控制、热刷新与日志）", "Run Grok Build as an ACP stdio proxy with instance control, live reload, and diagnostics"),
 		Long: acpLocaleT(`通过标准输入输出（stdio）以 ACP 协议代理启动 Grok Build，供 JetBrains GoLand/IDEA、Zed 等支持 ACP 的编辑器接入。
 
-除了注入 gbx 的 Provider、模型与代理环境外，还会自动补齐标准 ACP Session Mode（Default mode / Auto Edit / Plan / YOLO），并在会话内支持实时切换权限模式而无需重启进程。`, `Run Grok Build over ACP stdio for editors such as JetBrains GoLand/IDEA and Zed.
+除了注入 gbx 的 Provider、模型与代理环境外，还会自动补齐标准 ACP Session Mode（Default mode / Auto Edit / Plan / YOLO），并在会话内支持实时切换权限模式而无需重启进程。
 
-In addition to injecting gbx provider, model, and proxy settings, gbx acp exposes standard ACP Session Modes (Default mode / Auto Edit / Plan / YOLO) and enforces live permission mode switches without restarting the worker.`),
-		Example: acpLocaleT(`  gbx acp                         # 使用当前激活 Provider 启动 ACP 代理
-  gbx acp --mode yolo             # 默认以 YOLO 模式启动（仍可在 IDE 中切换）
-  gbx acp -p my-provider          # 指定 Provider 启动 ACP 代理`, `  gbx acp                         # Start ACP proxy with the active provider
-  gbx acp --mode yolo             # Start in YOLO mode by default (switchable in IDE)
-  gbx acp -p my-provider          # Start ACP proxy with a specific provider`),
+通过 --id 为实例命名后，可在后台终端随时查询状态、热刷新配置、重启进程或查看日志：
+  • 控制端点：仅监听 127.0.0.1 随机端口（Bearer Token 鉴权），元数据写入 ~/.gbx/run/acp/<id>.json
+  • 诊断日志：默认写入 ~/.gbx/logs/acp/<id>.log（满 5 MiB 自动轮转为 .log.1，不记录密钥与提示词）
+  • 热刷新（reload）：不断开 IDE 连接，重建底层 grok worker 与代理运行时，自动恢复活跃会话与 MCP`, `Run Grok Build over ACP stdio for editors such as JetBrains GoLand/IDEA and Zed.
+
+In addition to injecting gbx provider, model, and proxy settings, gbx acp exposes standard ACP Session Modes (Default mode / Auto Edit / Plan / YOLO) and enforces live permission mode switches without restarting the worker.
+
+Pass --id to name an instance for background control and diagnostics from any terminal:
+  • Control endpoint: loopback 127.0.0.1 with per-instance Bearer token (~/.gbx/run/acp/<id>.json)
+  • Diagnostic logs:  ~/.gbx/logs/acp/<id>.log (auto-rotates at 5 MiB; never logs secrets or prompts)
+  • Live reload:      rebuilds grok worker & proxy without dropping IDE stdio, restoring active sessions & MCP`),
+		Example: acpLocaleT(`  gbx acp --id goland                    # 以 ID "goland" 启动 ACP 代理（自动写诊断日志）
+  gbx acp --id goland --mode yolo        # 默认以 YOLO 模式启动（仍可在 IDE 中实时切换）
+  gbx acp --id goland -p my-provider     # 指定 Provider 启动 ACP 代理
+  gbx acp ls                             # 列出所有运行中的 ACP 实例及日志路径
+  gbx acp reload goland                  # 不断连热刷新配置、Provider、MCP、skills 与后端进程
+  gbx acp reload goland -p other         # 不断连原地切换到另一个 Provider
+  gbx acp restart goland                 # 强制重建底层 grok worker（不断开 IDE）
+  gbx acp restart goland --exit          # 优雅退出代理进程，让 IDE 自动拉起升级后的新版 gbx
+  gbx acp logs goland -f                 # 实时追踪诊断日志`, `  gbx acp --id goland                    # Start ACP proxy named "goland" (writes diagnostic logs)
+  gbx acp --id goland --mode yolo        # Start in YOLO mode by default (switchable live in IDE)
+  gbx acp --id goland -p my-provider     # Start ACP proxy with a specific provider
+  gbx acp ls                             # List all running ACP instances and log paths
+  gbx acp reload goland                  # Hot-reload config, provider, MCP, skills, and worker without dropping IDE stdio
+  gbx acp reload goland -p other         # Switch a running instance to another provider in place
+  gbx acp restart goland                 # Rebuild the underlying grok worker without disconnecting the IDE
+  gbx acp restart goland --exit          # Gracefully exit so the IDE respawns an upgraded gbx binary
+  gbx acp logs goland -f                 # Follow instance diagnostic logs`),
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -59,13 +84,22 @@ In addition to injecting gbx provider, model, and proxy settings, gbx acp expose
 		},
 	}
 
+	cmd.Flags().StringVar(&opts.id, "id", "", acpLocaleT("为当前 ACP 实例指定名称（也可通过 GBX_ACP_ID 设置，便于 gbx acp reload/restart/logs 管理）", "Instance ID for this ACP proxy (or set GBX_ACP_ID; used by gbx acp ls/reload/restart/logs)"))
 	cmd.Flags().StringVarP(&opts.providerName, "provider", "p", "", acpLocaleT("使用的 Provider 名称（默认跟随当前激活 Provider）", "Provider name to use (defaults to active provider)"))
 	cmd.Flags().StringVar(&opts.mode, "mode", "", acpLocaleT("初始 Session Mode：default | auto | plan | yolo", "Initial Session Mode: default | auto | plan | yolo"))
 	cmd.Flags().StringVarP(&opts.model, "model", "m", "", acpLocaleT("指定默认模型 ID", "Default model ID to pass to Grok Build"))
 	cmd.Flags().StringVar(&opts.effort, "effort", "", acpLocaleT("指定默认推理强度（none|minimal|low|medium|high|xhigh|max）", "Default reasoning effort (none|minimal|low|medium|high|xhigh|max)"))
 	cmd.Flags().BoolVar(&opts.noLeader, "no-leader", true, acpLocaleT("向 grok agent 传递 --no-leader，隔离独立进程（默认开启，可设 --no-leader=false 关闭）", "Pass --no-leader to grok agent for an isolated process (default true; pass --no-leader=false to disable)"))
 	cmd.Flags().BoolVar(&opts.sharedSessions, "shared-sessions", false, acpLocaleT("与独立 grok / IDE 内置 Grok ACP 共享 ~/.grok 会话历史（默认关闭，使用 ~/.gbx/sessions 统一存放 gbx 会话以避免 GoLand 等 IDE 中出现重复会话）", "Share ~/.grok session history with standalone grok / IDE built-in Grok ACP (default false; stores gbx sessions under ~/.gbx/sessions to avoid duplicate chats in JetBrains/Zed)"))
+	cmd.Flags().StringVar(&opts.logFile, "log-file", "", acpLocaleT("诊断日志文件路径（也可设 GBX_ACP_LOG_FILE；默认写入 ~/.gbx/logs/acp/<id>.log）", "Diagnostic log file path (or set GBX_ACP_LOG_FILE; defaults to ~/.gbx/logs/acp/<id>.log)"))
 	cmd.Flags().StringVar(&opts.debugLog, "debug-log", "", acpLocaleT("将 ACP 关键协议帧写入指定日志文件（也可通过 GBX_ACP_DEBUG_LOG 设置）", "Write key ACP JSON-RPC frames to a debug log file (or set GBX_ACP_DEBUG_LOG)"))
+
+	cmd.AddCommand(
+		newACPLSCommand(),
+		newACPReloadCommand(false),
+		newACPReloadCommand(true),
+		newACPLogsCommand(),
+	)
 	return cmd
 }
 
@@ -138,9 +172,103 @@ func buildACPGrokArgs(opts *acpOptions) []string {
 	return args
 }
 
+func startGrokACPWorker(ctx context.Context, opts *acpOptions, logger *acpLogger) (*acpWorker, error) {
+	grokArgs := buildACPGrokArgs(opts)
+	prep, err := prepareGrokACP(ctx, opts.providerName, grokArgs, opts.sharedSessions)
+	if err != nil {
+		return nil, err
+	}
+
+	cmd := prep.cmd
+	agentIn, err := cmd.StdinPipe()
+	if err != nil {
+		prep.cleanup()
+		return nil, fmt.Errorf("open agent stdin: %w", err)
+	}
+	agentOut, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = agentIn.Close()
+		prep.cleanup()
+		return nil, fmt.Errorf("open agent stdout: %w", err)
+	}
+	cmd.Stderr = newACPWorkerStderrTee(os.Stderr, logger)
+	process.ConfigureGroup(cmd)
+
+	if err := cmd.Start(); err != nil {
+		_ = agentIn.Close()
+		_ = agentOut.Close()
+		prep.cleanup()
+		return nil, fmt.Errorf("start grok agent stdio: %w", err)
+	}
+
+	workerPID := 0
+	if cmd.Process != nil {
+		workerPID = cmd.Process.Pid
+	}
+	logger.Infof("started grok worker pid=%d provider=%s managed=%v bypass=%v grok_home=%q args=%v",
+		workerPID, prep.providerName, prep.managedProvider, prep.bypassEnabled, prep.grokHome, grokArgs)
+
+	var (
+		reapMu   sync.Mutex
+		reaped   bool
+		waitDone = make(chan error, 1)
+		stopOnce sync.Once
+	)
+	go func() {
+		wErr := cmd.Wait()
+		reapMu.Lock()
+		reaped = true
+		reapMu.Unlock()
+		waitDone <- wErr
+		close(waitDone)
+	}()
+
+	w := newACPWorker(agentIn, agentOut, workerPID, prep.providerName, prep.managedProvider, prep.bypassEnabled, func(timeout time.Duration) error {
+		var waitErr error
+		stopOnce.Do(func() {
+			_ = agentIn.Close()
+			reapMu.Lock()
+			alreadyReaped := reaped
+			reapMu.Unlock()
+			if !alreadyReaped && cmd.Process != nil {
+				_ = cmd.Process.Signal(os.Interrupt)
+			}
+			if timeout <= 0 {
+				timeout = 2 * time.Second
+			}
+			timer := time.NewTimer(timeout)
+			select {
+			case waitErr = <-waitDone:
+				timer.Stop()
+			case <-timer.C:
+				reapMu.Lock()
+				stillRunning := !reaped
+				reapMu.Unlock()
+				if stillRunning {
+					process.KillTree(cmd)
+				}
+				waitErr = <-waitDone
+			}
+			_ = agentOut.Close()
+			prep.cleanup()
+			logger.Infof("stopped grok worker pid=%d provider=%s wait_err=%v", workerPID, prep.providerName, waitErr)
+		})
+		return waitErr
+	})
+	w.waitDone = waitDone
+	return w, nil
+}
+
 func runACPCommand(ctx context.Context, opts *acpOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	requestedID := strings.TrimSpace(opts.id)
+	if requestedID == "" {
+		requestedID = strings.TrimSpace(os.Getenv("GBX_ACP_ID"))
+	}
+	if _, err := validateACPInstanceID(requestedID); err != nil {
+		return err
 	}
 	if strings.TrimSpace(opts.mode) != "" {
 		if _, err := resolveACPInitialMode(opts.mode, false); err != nil {
@@ -151,75 +279,176 @@ func runACPCommand(ctx context.Context, opts *acpOptions) error {
 		return err
 	}
 
-	grokArgs := buildACPGrokArgs(opts)
-	cmd, bypassEnabled, managedProvider, cleanup, err := prepareGrokACPCommand(ctx, opts.providerName, grokArgs, opts.sharedSessions)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
-	initialMode, err := resolveACPInitialMode(opts.mode, bypassEnabled)
-	if err != nil {
-		return err
-	}
-
-	agentIn, err := cmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("open agent stdin: %w", err)
-	}
-	agentOut, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = agentIn.Close()
-		return fmt.Errorf("open agent stdout: %w", err)
-	}
-	cmd.Stderr = os.Stderr
-	process.ConfigureGroup(cmd)
-
-	if err := cmd.Start(); err != nil {
-		_ = agentIn.Close()
-		return fmt.Errorf("start grok agent stdio: %w", err)
-	}
-
-	var (
-		reapMu    sync.Mutex
-		reaped    bool
-		reapedCh  = make(chan struct{})
-		stdinOnce sync.Once
-	)
-	closeAgentStdin := func() {
-		stdinOnce.Do(func() {
-			_ = agentIn.Close()
-		})
-	}
-	terminateAgent := func() {
-		closeAgentStdin()
-		reapMu.Lock()
-		if !reaped && cmd.Process != nil {
-			_ = cmd.Process.Signal(os.Interrupt)
-		}
-		reapMu.Unlock()
-		go func() {
-			timer := time.NewTimer(2 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-reapedCh:
-			case <-timer.C:
-				reapMu.Lock()
-				if !reaped {
-					process.KillTree(cmd)
-				}
-				reapMu.Unlock()
-			}
-		}()
+	cwd, _ := os.Getwd()
+	explicitLogPath := strings.TrimSpace(opts.logFile)
+	if explicitLogPath == "" {
+		explicitLogPath = strings.TrimSpace(os.Getenv("GBX_ACP_LOG_FILE"))
 	}
 
 	runCtx, stopSignals := acpSignalContext(ctx)
 	defer stopSignals()
-	stopCancelHook := context.AfterFunc(runCtx, terminateAgent)
-	defer stopCancelHook()
+	proxyCtx, cancelProxy := context.WithCancel(runCtx)
+	defer cancelProxy()
 
-	proxy := newACPProxy(os.Stdin, os.Stdout, agentIn, agentOut, initialMode)
-	proxy.autoAuthAPIKey = managedProvider
+	// Track live launch options so reload/restart can re-read config or apply overrides.
+	var (
+		stateMu   sync.Mutex
+		curOpts   = *opts
+		proxyRef  *acpProxy
+		loggerRef *acpLogger
+	)
+
+	// Open an early logger if explicit log path was provided; otherwise open
+	// ~/.gbx/logs/acp/<resolved-id>.log right after control registration claims the ID.
+	var logger *acpLogger
+	if explicitLogPath != "" {
+		var lerr error
+		logger, lerr = openACPLogger(explicitLogPath)
+		if lerr != nil {
+			fmt.Fprintf(os.Stderr, "gbx acp: open log file %s: %v\n", explicitLogPath, lerr)
+		}
+	}
+
+	ctrl, ctrlErr := startACPControlServer(requestedID, cwd, explicitLogPath, acpControlHandlers{
+		status: func() acpInstanceStatus {
+			stateMu.Lock()
+			o := curOpts
+			p := proxyRef
+			l := loggerRef
+			stateMu.Unlock()
+			var st acpInstanceStatus
+			if p != nil {
+				st = p.statusSnapshot()
+			}
+			st.Model = strings.TrimSpace(o.model)
+			st.Effort = strings.TrimSpace(o.effort)
+			st.SharedSessions = o.sharedSessions
+			if l != nil {
+				st.LogFile = l.Path()
+			}
+			return st
+		},
+		reload: func(opCtx context.Context, action string, req acpReloadRequest) (acpReloadResponse, error) {
+			stateMu.Lock()
+			nextOpts := curOpts
+			p := proxyRef
+			l := loggerRef
+			stateMu.Unlock()
+
+			if p == nil {
+				return acpReloadResponse{}, errors.New("ACP proxy is still starting")
+			}
+			if req.Provider != "" {
+				nextOpts.providerName = req.Provider
+			}
+			if req.Model != "" {
+				nextOpts.model = req.Model
+			}
+			if req.Effort != "" {
+				if _, err := resolveACPEffort(req.Effort); err != nil {
+					return acpReloadResponse{}, err
+				}
+				nextOpts.effort = req.Effort
+			}
+			if req.Mode != "" {
+				if _, err := resolveACPInitialMode(req.Mode, false); err != nil {
+					return acpReloadResponse{}, err
+				}
+				nextOpts.mode = req.Mode
+			}
+
+			l.Infof("control %s requested (provider_override=%q model_override=%q effort_override=%q mode_override=%q force=%v)",
+				action, req.Provider, req.Model, req.Effort, req.Mode, req.Force)
+
+			resp, err := p.swapWorker(opCtx, action, req.Force, func(spawnCtx context.Context) (*acpWorker, string, error) {
+				w, serr := startGrokACPWorker(spawnCtx, &nextOpts, l)
+				if serr != nil {
+					return nil, "", serr
+				}
+				mode, merr := resolveACPInitialMode(nextOpts.mode, w.bypassMode)
+				if merr != nil {
+					_ = w.stop(2 * time.Second)
+					return nil, "", merr
+				}
+				return w, mode, nil
+			})
+			if err != nil {
+				l.Errorf("control %s failed: %v", action, err)
+				return acpReloadResponse{}, err
+			}
+
+			stateMu.Lock()
+			curOpts = nextOpts
+			stateMu.Unlock()
+			l.Infof("control %s succeeded: provider=%s->%s worker_pid=%d->%d mode=%s restored_sessions=%d failed_sessions=%d duration=%dms",
+				action, resp.PreviousProvider, resp.Provider, resp.PreviousWorkerPID, resp.WorkerPID,
+				resp.Mode, resp.RestoredSessions, len(resp.FailedSessions), resp.DurationMS)
+			return resp, nil
+		},
+		exit: func(opCtx context.Context, force bool, _ time.Duration) (acpReloadResponse, error) {
+			stateMu.Lock()
+			p := proxyRef
+			l := loggerRef
+			stateMu.Unlock()
+			if p != nil && !force {
+				if err := p.waitIdle(opCtx); err != nil {
+					return acpReloadResponse{}, err
+				}
+			}
+			l.Infof("control restart --exit accepted (force=%v); shutting down gbx acp so IDE can respawn", force)
+			go func() {
+				time.Sleep(100 * time.Millisecond)
+				cancelProxy()
+			}()
+			return acpReloadResponse{Action: "restart", Exiting: true}, nil
+		},
+	}, logger)
+	if ctrlErr != nil {
+		fmt.Fprintf(os.Stderr, "gbx acp: start control endpoint: %v\n", ctrlErr)
+	} else {
+		defer ctrl.Close()
+		if logger == nil {
+			if logDir, lerr := acpLogDirFunc(); lerr == nil {
+				autoLogPath := filepath.Join(logDir, ctrl.record.ID+".log")
+				if opened, oerr := openACPLogger(autoLogPath); oerr == nil {
+					logger = opened
+					ctrl.UpdateLogFile(autoLogPath)
+				}
+			}
+		}
+		ctrl.logger = logger
+	}
+	if logger != nil {
+		defer logger.Close()
+	}
+
+	stateMu.Lock()
+	loggerRef = logger
+	stateMu.Unlock()
+
+	instanceID := requestedID
+	controlURL := ""
+	if ctrl != nil {
+		instanceID = ctrl.record.ID
+		controlURL = ctrl.record.ControlURL
+	}
+	logger.Infof("gbx acp starting id=%q pid=%d cwd=%q control=%s provider_flag=%q model=%q effort=%q mode_flag=%q shared_sessions=%v",
+		instanceID, os.Getpid(), cwd, controlURL, opts.providerName, opts.model, opts.effort, opts.mode, opts.sharedSessions)
+
+	initialWorker, err := startGrokACPWorker(proxyCtx, opts, logger)
+	if err != nil {
+		logger.Errorf("initial worker startup failed: %v", err)
+		return err
+	}
+
+	initialMode, err := resolveACPInitialMode(opts.mode, initialWorker.bypassMode)
+	if err != nil {
+		_ = initialWorker.stop(2 * time.Second)
+		return err
+	}
+
+	proxy := newACPProxyWithWorker(os.Stdin, os.Stdout, initialWorker, initialMode)
+	proxy.logger = logger
 	debugPath := strings.TrimSpace(opts.debugLog)
 	if debugPath == "" {
 		debugPath = strings.TrimSpace(os.Getenv("GBX_ACP_DEBUG_LOG"))
@@ -233,28 +462,19 @@ func runACPCommand(ctx context.Context, opts *acpOptions) error {
 			proxy.debugOut = f
 		}
 	}
-	proxyErr := proxy.run(runCtx)
 
-	closeAgentStdin()
-	waitDone := make(chan error, 1)
-	go func() {
-		wErr := cmd.Wait()
-		reapMu.Lock()
-		reaped = true
-		reapMu.Unlock()
-		close(reapedCh)
-		waitDone <- wErr
-	}()
+	stateMu.Lock()
+	proxyRef = proxy
+	stateMu.Unlock()
 
+	proxyErr := proxy.run(proxyCtx)
+
+	finalWorker := proxy.currentWorker()
 	var waitErr error
-	exitTimer := time.NewTimer(2 * time.Second)
-	select {
-	case waitErr = <-waitDone:
-		exitTimer.Stop()
-	case <-exitTimer.C:
-		terminateAgent()
-		waitErr = <-waitDone
+	if finalWorker != nil {
+		waitErr = finalWorker.stop(2 * time.Second)
 	}
+	logger.Infof("gbx acp exiting id=%q proxy_err=%v worker_err=%v", instanceID, proxyErr, waitErr)
 	if proxyErr != nil {
 		return proxyErr
 	}
@@ -287,19 +507,103 @@ const (
 	acpPendingSessionLoad
 	acpPendingSetMode
 	acpPendingSetConfigOption
+	acpPendingPrompt
 )
 
 type acpPendingReq struct {
-	kind      acpPendingKind
-	sessionID string
-	mode      string
+	kind       acpPendingKind
+	sessionID  string
+	mode       string
+	cwd        string
+	mcpServers any
+	startedAt  time.Time
 }
 
 type acpSessionState struct {
+	cwd           string
+	mcpServers    any
 	mode          string
 	configOptions []map[string]any
 	nativeModeIDs map[string]bool
 	nativeModeOpt bool
+}
+
+type acpWorker struct {
+	pid        int
+	provider   string
+	managed    bool
+	bypassMode bool
+
+	writeMu     sync.Mutex
+	in          io.Writer
+	inCloser    io.Closer
+	closeInOnce sync.Once
+	reader      *bufio.Reader
+
+	stopFn   func(timeout time.Duration) error
+	waitDone <-chan error
+
+	replaced atomic.Bool
+	cancelMu sync.Mutex
+	cancel   context.CancelFunc
+}
+
+func newACPWorker(in io.Writer, out io.Reader, pid int, providerName string, managed, bypassMode bool, stopFn func(timeout time.Duration) error) *acpWorker {
+	var closer io.Closer
+	if c, ok := in.(io.Closer); ok {
+		closer = c
+	}
+	return &acpWorker{
+		pid:        pid,
+		provider:   providerName,
+		managed:    managed,
+		bypassMode: bypassMode,
+		in:         in,
+		inCloser:   closer,
+		reader:     bufio.NewReaderSize(out, 64*1024),
+		stopFn:     stopFn,
+	}
+}
+
+func (w *acpWorker) writeLine(line []byte) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if _, err := w.in.Write(line); err != nil {
+		return err
+	}
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		_, err := w.in.Write([]byte{'\n'})
+		return err
+	}
+	return nil
+}
+
+func (w *acpWorker) closeIn() {
+	if w == nil {
+		return
+	}
+	w.closeInOnce.Do(func() {
+		if w.inCloser != nil {
+			_ = w.inCloser.Close()
+		}
+	})
+}
+
+func (w *acpWorker) stop(timeout time.Duration) error {
+	if w == nil {
+		return nil
+	}
+	w.cancelMu.Lock()
+	cancel := w.cancel
+	w.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	w.closeIn()
+	if w.stopFn != nil {
+		return w.stopFn(timeout)
+	}
+	return nil
 }
 
 type acpProxy struct {
@@ -308,35 +612,126 @@ type acpProxy struct {
 
 	clientIn  io.Reader
 	clientOut io.Writer
-	agentIn   io.Writer
-	agentOut  io.Reader
 
 	clientWriteMu sync.Mutex
-	agentWriteMu  sync.Mutex
 	debugWriteMu  sync.Mutex
 	debugOut      io.Writer
+	logger        *acpLogger
 
-	mu            sync.Mutex
-	pendingClient map[string]acpPendingReq
-	internalIDs   map[string]struct{}
-	sessions      map[string]*acpSessionState
-	nextInternal  atomic.Int64
+	swapMu   sync.Mutex
+	workerMu sync.RWMutex
+	worker   *acpWorker
+
+	runMu       sync.Mutex
+	runCtx      context.Context
+	runCancel   context.CancelFunc
+	workerErrCh chan error
+	workerWG    sync.WaitGroup
+
+	mu              sync.Mutex
+	initParams      json.RawMessage
+	pendingClient   map[string]acpPendingReq
+	inFlightPrompts map[string]string
+	idleCh          chan struct{}
+	internalIDs     map[string]struct{}
+	sessions        map[string]*acpSessionState
+	reloadCount     int
+	lastReloadAt    time.Time
+	nextInternal    atomic.Int64
 }
 
 func newACPProxy(clientIn io.Reader, clientOut io.Writer, agentIn io.Writer, agentOut io.Reader, defaultMode string) *acpProxy {
+	w := newACPWorker(agentIn, agentOut, 0, "", false, false, nil)
+	return newACPProxyWithWorker(clientIn, clientOut, w, defaultMode)
+}
+
+func newACPProxyWithWorker(clientIn io.Reader, clientOut io.Writer, worker *acpWorker, defaultMode string) *acpProxy {
 	mode, ok := normalizeACPMode(defaultMode)
 	if !ok {
 		mode = acpModeDefault
 	}
-	return &acpProxy{
-		defaultMode:   mode,
-		clientIn:      clientIn,
-		clientOut:     clientOut,
-		agentIn:       agentIn,
-		agentOut:      agentOut,
-		pendingClient: make(map[string]acpPendingReq),
-		internalIDs:   make(map[string]struct{}),
-		sessions:      make(map[string]*acpSessionState),
+	idleCh := make(chan struct{})
+	close(idleCh)
+	p := &acpProxy{
+		defaultMode:     mode,
+		autoAuthAPIKey:  worker != nil && worker.managed,
+		clientIn:        clientIn,
+		clientOut:       clientOut,
+		worker:          worker,
+		workerErrCh:     make(chan error, 4),
+		pendingClient:   make(map[string]acpPendingReq),
+		inFlightPrompts: make(map[string]string),
+		idleCh:          idleCh,
+		internalIDs:     make(map[string]struct{}),
+		sessions:        make(map[string]*acpSessionState),
+	}
+	return p
+}
+
+func (p *acpProxy) currentWorker() *acpWorker {
+	p.workerMu.RLock()
+	defer p.workerMu.RUnlock()
+	return p.worker
+}
+
+func (p *acpProxy) statusSnapshot() acpInstanceStatus {
+	w := p.currentWorker()
+	p.mu.Lock()
+	sessionIDs := make([]string, 0, len(p.sessions))
+	for sid := range p.sessions {
+		sessionIDs = append(sessionIDs, sid)
+	}
+	st := acpInstanceStatus{
+		Mode:            p.defaultMode,
+		Sessions:        len(p.sessions),
+		SessionIDs:      sessionIDs,
+		InFlightPrompts: len(p.inFlightPrompts),
+		ReloadCount:     p.reloadCount,
+		LastReloadAt:    p.lastReloadAt,
+	}
+	p.mu.Unlock()
+	if w != nil {
+		st.WorkerPID = w.pid
+		st.Provider = w.provider
+	}
+	return st
+}
+
+func (p *acpProxy) markPromptStart(idKey, sessionID string) {
+	p.mu.Lock()
+	if len(p.inFlightPrompts) == 0 {
+		p.idleCh = make(chan struct{})
+	}
+	p.inFlightPrompts[idKey] = sessionID
+	p.mu.Unlock()
+}
+
+func (p *acpProxy) markPromptDone(idKey string) {
+	p.mu.Lock()
+	if _, ok := p.inFlightPrompts[idKey]; ok {
+		delete(p.inFlightPrompts, idKey)
+		if len(p.inFlightPrompts) == 0 {
+			close(p.idleCh)
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *acpProxy) waitIdle(ctx context.Context) error {
+	for {
+		p.mu.Lock()
+		if len(p.inFlightPrompts) == 0 {
+			p.mu.Unlock()
+			return nil
+		}
+		ch := p.idleCh
+		p.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return errACPBusyPrompt
+		}
 	}
 }
 
@@ -345,10 +740,9 @@ type acpLineResult struct {
 	err  error
 }
 
-func startACPLineReader(ctx context.Context, r io.Reader) <-chan acpLineResult {
+func startACPLineReaderFromBuf(ctx context.Context, reader *bufio.Reader) <-chan acpLineResult {
 	ch := make(chan acpLineResult, 16)
 	go func() {
-		reader := bufio.NewReaderSize(r, 64*1024)
 		for {
 			line, err := reader.ReadBytes('\n')
 			select {
@@ -364,20 +758,52 @@ func startACPLineReader(ctx context.Context, r io.Reader) <-chan acpLineResult {
 	return ch
 }
 
+func startACPLineReader(ctx context.Context, r io.Reader) <-chan acpLineResult {
+	return startACPLineReaderFromBuf(ctx, bufio.NewReaderSize(r, 64*1024))
+}
+
+func (p *acpProxy) startWorkerPump(parentCtx context.Context, w *acpWorker) {
+	wCtx, wCancel := context.WithCancel(parentCtx)
+	w.cancelMu.Lock()
+	w.cancel = wCancel
+	w.cancelMu.Unlock()
+
+	p.workerWG.Add(1)
+	go func() {
+		defer p.workerWG.Done()
+		defer wCancel()
+		err := p.pumpWorkerToClient(wCtx, w)
+		if w.replaced.Load() {
+			return
+		}
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+			p.logger.Warnf("active worker pid=%d exited with read error: %v", w.pid, err)
+		} else if parentCtx.Err() == nil {
+			p.logger.Infof("active worker pid=%d closed stdout", w.pid)
+		}
+		select {
+		case p.workerErrCh <- err:
+		default:
+		}
+		p.runMu.Lock()
+		cancel := p.runCancel
+		p.runMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}()
+}
+
 func (p *acpProxy) run(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var agentCloseOnce sync.Once
-	closeAgentIn := func() {
-		agentCloseOnce.Do(func() {
-			if closer, ok := p.agentIn.(io.Closer); ok {
-				_ = closer.Close()
-			}
-		})
-	}
+	p.runMu.Lock()
+	p.runCtx = runCtx
+	p.runCancel = cancel
+	p.runMu.Unlock()
 
-	errCh := make(chan error, 2)
+	clientErrCh := make(chan error, 1)
 	var drainTimerMu sync.Mutex
 	var drainTimer *time.Timer
 	defer func() {
@@ -389,33 +815,60 @@ func (p *acpProxy) run(ctx context.Context) error {
 	}()
 
 	go func() {
-		err := p.pumpClientToAgent(ctx)
-		closeAgentIn()
+		err := p.pumpClientToAgent(runCtx)
+		if w := p.currentWorker(); w != nil {
+			w.closeIn()
+		}
 		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
 			cancel()
-		} else if ctx.Err() == nil {
-			// Client closed stdin cleanly; give the agent a bounded window to
-			// flush final JSON-RPC responses and close stdout.
+		} else if runCtx.Err() == nil {
+			// Client closed stdin cleanly; give the active worker a bounded
+			// window to flush final JSON-RPC responses and close stdout.
 			drainTimerMu.Lock()
-			if ctx.Err() == nil {
+			if runCtx.Err() == nil {
 				drainTimer = time.AfterFunc(2*time.Second, cancel)
 			}
 			drainTimerMu.Unlock()
 		}
-		errCh <- err
+		clientErrCh <- err
 	}()
 
-	go func() {
-		err := p.pumpAgentToClient(ctx)
-		cancel()
-		errCh <- err
-	}()
+	if initial := p.currentWorker(); initial != nil {
+		p.startWorkerPump(runCtx, initial)
+	}
 
 	var firstErr error
-	for i := 0; i < 2; i++ {
-		if err := <-errCh; err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && firstErr == nil {
-			firstErr = err
+	clientDone := false
+	workerDone := false
+	for !clientDone || !workerDone {
+		select {
+		case err := <-clientErrCh:
+			clientDone = true
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && firstErr == nil {
+				firstErr = err
+			}
+		case err := <-p.workerErrCh:
+			workerDone = true
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && firstErr == nil {
+				firstErr = err
+			}
+		case <-runCtx.Done():
+			if !workerDone {
+				workerDone = true
+			}
 		}
+	}
+
+	cancel()
+	// Wait briefly for replaced/active worker pumps to wind down cleanly.
+	doneWG := make(chan struct{})
+	go func() {
+		p.workerWG.Wait()
+		close(doneWG)
+	}()
+	select {
+	case <-doneWG:
+	case <-time.After(1 * time.Second):
 	}
 	return firstErr
 }
@@ -430,16 +883,13 @@ func (p *acpProxy) debugf(tag string, payload []byte) {
 }
 
 func (p *acpProxy) writeAgent(line []byte) error {
-	p.agentWriteMu.Lock()
-	defer p.agentWriteMu.Unlock()
-	if _, err := p.agentIn.Write(line); err != nil {
-		return err
+	p.workerMu.RLock()
+	w := p.worker
+	p.workerMu.RUnlock()
+	if w == nil {
+		return errors.New("no active ACP worker")
 	}
-	if len(line) == 0 || line[len(line)-1] != '\n' {
-		_, err := p.agentIn.Write([]byte{'\n'})
-		return err
-	}
-	return nil
+	return w.writeLine(line)
 }
 
 func (p *acpProxy) writeClient(line []byte) error {
@@ -477,15 +927,18 @@ func (p *acpProxy) pumpClientToAgent(ctx context.Context) error {
 	}
 }
 
-func (p *acpProxy) pumpAgentToClient(ctx context.Context) error {
-	ch := startACPLineReader(ctx, p.agentOut)
+func (p *acpProxy) pumpWorkerToClient(ctx context.Context, w *acpWorker) error {
+	ch := startACPLineReaderFromBuf(ctx, w.reader)
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case res := <-ch:
+			if w.replaced.Load() {
+				return nil
+			}
 			if len(res.line) > 0 {
-				if handleErr := p.handleAgentLine(res.line); handleErr != nil {
+				if handleErr := p.handleAgentLine(w, res.line); handleErr != nil {
 					return handleErr
 				}
 			}
@@ -497,6 +950,311 @@ func (p *acpProxy) pumpAgentToClient(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+type acpWarmupSessionResult struct {
+	configOptions []map[string]any
+	nativeModeIDs map[string]bool
+	nativeModeOpt bool
+	mode          string
+	restored      bool
+}
+
+func (p *acpProxy) warmupCall(ctx context.Context, w *acpWorker, method string, params any) (acpJSONRPCMessage, error) {
+	id := fmt.Sprintf("gbx-acp-warmup-%d", p.nextInternal.Add(1))
+	idRaw, _ := json.Marshal(id)
+	wantKey := string(idRaw)
+
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+	}
+	if params != nil {
+		req["params"] = params
+	}
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return acpJSONRPCMessage{}, err
+	}
+	p.debugf("P->A warmup "+method, encoded)
+	if err := w.writeLine(encoded); err != nil {
+		return acpJSONRPCMessage{}, fmt.Errorf("warmup write %s: %w", method, err)
+	}
+
+	lineCh := make(chan acpLineResult, 1)
+	for {
+		go func() {
+			line, rerr := w.reader.ReadBytes('\n')
+			lineCh <- acpLineResult{line: line, err: rerr}
+		}()
+		select {
+		case <-ctx.Done():
+			return acpJSONRPCMessage{}, fmt.Errorf("warmup %s timed out: %w", method, ctx.Err())
+		case res := <-lineCh:
+			if len(res.line) > 0 {
+				trimmed := bytes.TrimSpace(res.line)
+				var msg acpJSONRPCMessage
+				if json.Unmarshal(trimmed, &msg) == nil && msg.hasID() && msg.idKey() == wantKey {
+					p.debugf("A->P warmup "+method, trimmed)
+					return msg, nil
+				}
+				// Notifications (such as session/load history replays) are
+				// intentionally absorbed during warmup so the IDE does not
+				// render duplicate chat messages.
+			}
+			if res.err != nil {
+				return acpJSONRPCMessage{}, fmt.Errorf("warmup %s failed before response: %w", method, res.err)
+			}
+		}
+	}
+}
+
+func (p *acpProxy) swapWorker(ctx context.Context, action string, force bool, spawn func(context.Context) (*acpWorker, string, error)) (acpReloadResponse, error) {
+	start := time.Now()
+	p.swapMu.Lock()
+	defer p.swapMu.Unlock()
+
+	if !force {
+		if err := p.waitIdle(ctx); err != nil {
+			return acpReloadResponse{}, err
+		}
+	}
+
+	newWorker, nextMode, err := spawn(ctx)
+	if err != nil {
+		return acpReloadResponse{}, err
+	}
+
+	// Snapshot protocol state needed to warm up the new worker seamlessly.
+	p.mu.Lock()
+	initParamsCopy := append(json.RawMessage(nil), p.initParams...)
+	type sessionSnap struct {
+		id         string
+		cwd        string
+		mcpServers any
+		mode       string
+	}
+	snaps := make([]sessionSnap, 0, len(p.sessions))
+	for sid, st := range p.sessions {
+		snaps = append(snaps, sessionSnap{
+			id:         sid,
+			cwd:        st.cwd,
+			mcpServers: st.mcpServers,
+			mode:       st.mode,
+		})
+	}
+	p.mu.Unlock()
+
+	restoredMap := make(map[string]acpWarmupSessionResult, len(snaps))
+	var failedSessions []string
+
+	if len(bytes.TrimSpace(initParamsCopy)) > 0 {
+		var initParamsObj any
+		_ = json.Unmarshal(initParamsCopy, &initParamsObj)
+		initResp, ierr := p.warmupCall(ctx, newWorker, "initialize", initParamsObj)
+		if ierr != nil {
+			_ = newWorker.stop(2 * time.Second)
+			return acpReloadResponse{}, fmt.Errorf("initialize new worker: %w", ierr)
+		}
+		if len(bytes.TrimSpace(initResp.Error)) > 0 {
+			_ = newWorker.stop(2 * time.Second)
+			return acpReloadResponse{}, fmt.Errorf("new worker rejected initialize: %s", strings.TrimSpace(string(initResp.Error)))
+		}
+		if newWorker.managed && acpSupportsXaiAPIKeyAuth(initResp.Result) {
+			authResp, aerr := p.warmupCall(ctx, newWorker, "authenticate", map[string]any{
+				"methodId": "xai.api_key",
+				"_meta":    map[string]any{"headless": true},
+			})
+			if aerr != nil {
+				_ = newWorker.stop(2 * time.Second)
+				return acpReloadResponse{}, fmt.Errorf("authenticate new worker: %w", aerr)
+			}
+			if len(bytes.TrimSpace(authResp.Error)) > 0 {
+				p.logger.Warnf("new worker authenticate returned error: %s", strings.TrimSpace(string(authResp.Error)))
+			}
+		}
+
+		for _, s := range snaps {
+			cwd := s.cwd
+			if cwd == "" {
+				cwd, _ = os.Getwd()
+			}
+			mcpServers := s.mcpServers
+			if mcpServers == nil {
+				mcpServers = []any{}
+			}
+			loadParams := map[string]any{
+				"sessionId":  s.id,
+				"cwd":        cwd,
+				"mcpServers": mcpServers,
+				"_meta":      map[string]any{"yoloMode": false},
+			}
+			loadResp, lerr := p.warmupCall(ctx, newWorker, "session/load", loadParams)
+			if lerr != nil || len(bytes.TrimSpace(loadResp.Error)) > 0 {
+				// Fallback to session/resume for workers/sessions that prefer resume.
+				resumeResp, rerr := p.warmupCall(ctx, newWorker, "session/resume", loadParams)
+				if rerr == nil && len(bytes.TrimSpace(resumeResp.Error)) == 0 {
+					loadResp = resumeResp
+					lerr = nil
+				}
+			}
+			if lerr != nil || len(bytes.TrimSpace(loadResp.Error)) > 0 {
+				p.logger.Warnf("failed to restore session %s on new worker: err=%v rpc_err=%s", s.id, lerr, strings.TrimSpace(string(loadResp.Error)))
+				failedSessions = append(failedSessions, s.id)
+				continue
+			}
+
+			var resultMap map[string]any
+			_ = json.Unmarshal(loadResp.Result, &resultMap)
+			nativeIDs := acpExtractNativeModeIDs(resultMap)
+			rawOpts := acpExtractConfigOptionsList(resultMap["configOptions"])
+			hasNativeModeOpt := acpContainsModeConfigOption(rawOpts)
+			effMode := s.mode
+			if effMode == "" {
+				effMode = nextMode
+			}
+			if !hasNativeModeOpt {
+				rawOpts = append([]map[string]any{acpBuildModeConfigOption(effMode)}, acpCloneConfigOptions(rawOpts)...)
+			}
+			if effMode == acpModePlan || (effMode != "" && nativeIDs[effMode]) {
+				_, _ = p.warmupCall(ctx, newWorker, "session/set_mode", map[string]any{
+					"sessionId": s.id,
+					"modeId":    effMode,
+				})
+			}
+			restoredMap[s.id] = acpWarmupSessionResult{
+				configOptions: rawOpts,
+				nativeModeIDs: nativeIDs,
+				nativeModeOpt: hasNativeModeOpt,
+				mode:          effMode,
+				restored:      true,
+			}
+		}
+	}
+
+	// Atomically swap active worker while blocking concurrent client writes.
+	p.workerMu.Lock()
+	if !force {
+		p.mu.Lock()
+		busy := len(p.inFlightPrompts) > 0
+		p.mu.Unlock()
+		if busy {
+			p.workerMu.Unlock()
+			_ = newWorker.stop(2 * time.Second)
+			return acpReloadResponse{}, errACPBusyPrompt
+		}
+	}
+
+	oldWorker := p.worker
+	if oldWorker != nil {
+		oldWorker.replaced.Store(true)
+	}
+	p.worker = newWorker
+
+	var abortedIDs []string
+	var updatedConfigNotifs []struct {
+		sessionID string
+		opts      []map[string]any
+	}
+
+	p.mu.Lock()
+	p.autoAuthAPIKey = newWorker.managed
+	if nextMode != "" {
+		p.defaultMode = nextMode
+	}
+	if force {
+		for idKey := range p.pendingClient {
+			abortedIDs = append(abortedIDs, idKey)
+			delete(p.pendingClient, idKey)
+		}
+		if len(p.inFlightPrompts) > 0 {
+			for idKey := range p.inFlightPrompts {
+				delete(p.inFlightPrompts, idKey)
+			}
+			close(p.idleCh)
+		}
+	}
+	for sid, res := range restoredMap {
+		if st, ok := p.sessions[sid]; ok {
+			st.configOptions = acpCloneConfigOptions(res.configOptions)
+			st.nativeModeIDs = res.nativeModeIDs
+			st.nativeModeOpt = res.nativeModeOpt
+			updatedConfigNotifs = append(updatedConfigNotifs, struct {
+				sessionID string
+				opts      []map[string]any
+			}{sessionID: sid, opts: acpCloneConfigOptions(res.configOptions)})
+		}
+	}
+	p.reloadCount++
+	p.lastReloadAt = time.Now()
+	reloadCount := p.reloadCount
+	curMode := p.defaultMode
+	p.mu.Unlock()
+
+	p.runMu.Lock()
+	runCtx := p.runCtx
+	p.runMu.Unlock()
+	if runCtx != nil {
+		p.startWorkerPump(runCtx, newWorker)
+	}
+	p.workerMu.Unlock()
+
+	// Unblock any force-aborted client requests cleanly.
+	for _, idKey := range abortedIDs {
+		errResp := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(idKey),
+			"error": map[string]any{
+				"code":    -32000,
+				"message": "gbx acp restarted backend worker (--force); please retry",
+			},
+		}
+		if encoded, merr := json.Marshal(errResp); merr == nil {
+			_ = p.writeClient(encoded)
+		}
+	}
+	// Refresh IDE model/config dropdowns for restored sessions.
+	for _, item := range updatedConfigNotifs {
+		if len(item.opts) == 0 {
+			continue
+		}
+		notif := map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": item.sessionID,
+				"update": map[string]any{
+					"sessionUpdate": "config_option_update",
+					"configOptions": item.opts,
+				},
+			},
+		}
+		if encoded, merr := json.Marshal(notif); merr == nil {
+			_ = p.writeClient(encoded)
+		}
+	}
+
+	prevProvider := ""
+	prevPID := 0
+	if oldWorker != nil {
+		prevProvider = oldWorker.provider
+		prevPID = oldWorker.pid
+		_ = oldWorker.stop(2 * time.Second)
+	}
+
+	return acpReloadResponse{
+		Action:            action,
+		PreviousProvider:  prevProvider,
+		Provider:          newWorker.provider,
+		PreviousWorkerPID: prevPID,
+		WorkerPID:         newWorker.pid,
+		Mode:              curMode,
+		RestoredSessions:  len(restoredMap),
+		FailedSessions:    failedSessions,
+		ReloadCount:       reloadCount,
+		DurationMS:        time.Since(start).Milliseconds(),
+	}, nil
 }
 
 func (p *acpProxy) handleClientLine(raw []byte) error {
@@ -513,40 +1271,73 @@ func (p *acpProxy) handleClientLine(raw []byte) error {
 	switch msg.Method {
 	case "initialize":
 		p.debugf("C->A initialize", trimmed)
+		p.mu.Lock()
+		p.initParams = append(json.RawMessage(nil), bytes.TrimSpace(msg.Params)...)
 		if msg.hasID() {
-			p.mu.Lock()
 			p.pendingClient[msg.idKey()] = acpPendingReq{kind: acpPendingInitialize}
-			p.mu.Unlock()
 		}
+		p.mu.Unlock()
+		p.logger.Infof("client initialize received")
 		return p.writeAgent(trimmed)
 
 	case "session/new", "session/fork":
 		p.debugf("C->A "+msg.Method, trimmed)
 		rewritten, initialMode := p.prepareSessionOpenRequest(trimmed, msg, false)
+		cwd := acpExtractStringField(msg.Params, "cwd")
+		mcpServers := acpExtractField(msg.Params, "mcpServers")
 		if msg.hasID() {
 			p.mu.Lock()
 			p.pendingClient[msg.idKey()] = acpPendingReq{
-				kind: acpPendingSessionNew,
-				mode: initialMode,
+				kind:       acpPendingSessionNew,
+				mode:       initialMode,
+				cwd:        cwd,
+				mcpServers: mcpServers,
 			}
 			p.mu.Unlock()
 		}
+		p.logger.Infof("client %s cwd=%q mode=%s", msg.Method, cwd, initialMode)
 		return p.writeAgent(rewritten)
 
 	case "session/load", "session/resume":
 		p.debugf("C->A "+msg.Method, trimmed)
 		rewritten, initialMode := p.prepareSessionOpenRequest(trimmed, msg, true)
 		sessionID := acpExtractStringField(msg.Params, "sessionId")
+		cwd := acpExtractStringField(msg.Params, "cwd")
+		mcpServers := acpExtractField(msg.Params, "mcpServers")
 		if msg.hasID() {
 			p.mu.Lock()
 			p.pendingClient[msg.idKey()] = acpPendingReq{
-				kind:      acpPendingSessionLoad,
-				sessionID: sessionID,
-				mode:      initialMode,
+				kind:       acpPendingSessionLoad,
+				sessionID:  sessionID,
+				mode:       initialMode,
+				cwd:        cwd,
+				mcpServers: mcpServers,
 			}
 			p.mu.Unlock()
 		}
+		p.logger.Infof("client %s session=%s cwd=%q mode=%s", msg.Method, sessionID, cwd, initialMode)
 		return p.writeAgent(rewritten)
+
+	case "session/prompt":
+		sessionID := acpExtractStringField(msg.Params, "sessionId")
+		if msg.hasID() {
+			idKey := msg.idKey()
+			p.mu.Lock()
+			p.pendingClient[idKey] = acpPendingReq{
+				kind:      acpPendingPrompt,
+				sessionID: sessionID,
+				startedAt: time.Now(),
+			}
+			p.mu.Unlock()
+			p.markPromptStart(idKey, sessionID)
+		}
+		p.logger.Infof("prompt started session=%s", sessionID)
+		return p.writeAgent(trimmed)
+
+	case "session/cancel":
+		sessionID := acpExtractStringField(msg.Params, "sessionId")
+		p.logger.Infof("prompt cancel requested session=%s", sessionID)
+		return p.writeAgent(trimmed)
 
 	case "session/set_mode":
 		sessionID := acpExtractStringField(msg.Params, "sessionId")
@@ -568,6 +1359,7 @@ func (p *acpProxy) handleClientLine(raw []byte) error {
 			}
 			p.mu.Unlock()
 		}
+		p.logger.Infof("session mode set session=%s mode=%s", sessionID, mode)
 		return p.writeAgent(rewritten)
 
 	case "session/set_config_option":
@@ -720,7 +1512,10 @@ func (p *acpProxy) emitModeUpdateNotification(sessionID, mode string) error {
 	return p.writeClient(encoded)
 }
 
-func (p *acpProxy) handleAgentLine(raw []byte) error {
+func (p *acpProxy) handleAgentLine(w *acpWorker, raw []byte) error {
+	if w != nil && w.replaced.Load() {
+		return nil
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil
@@ -767,6 +1562,15 @@ func (p *acpProxy) handleAgentLine(raw []byte) error {
 		p.mu.Unlock()
 
 		if hasPending {
+			if pending.kind == acpPendingPrompt {
+				p.markPromptDone(key)
+				dur := time.Since(pending.startedAt).Round(time.Millisecond)
+				if len(bytes.TrimSpace(msg.Error)) > 0 {
+					p.logger.Warnf("prompt failed session=%s duration=%s err=%s", pending.sessionID, dur, strings.TrimSpace(string(msg.Error)))
+				} else {
+					p.logger.Infof("prompt finished session=%s duration=%s", pending.sessionID, dur)
+				}
+			}
 			rewritten, emitModeNotif := p.handlePendingResponse(trimmed, msg, pending)
 			if err := p.writeClient(rewritten); err != nil {
 				return err
@@ -918,13 +1722,25 @@ func (p *acpProxy) enrichSessionOpenResponse(raw []byte, pending acpPendingReq) 
 
 	if sessionID != "" {
 		p.mu.Lock()
+		prev := p.sessions[sessionID]
+		cwd := pending.cwd
+		if cwd == "" && prev != nil {
+			cwd = prev.cwd
+		}
+		mcpServers := pending.mcpServers
+		if mcpServers == nil && prev != nil {
+			mcpServers = prev.mcpServers
+		}
 		p.sessions[sessionID] = &acpSessionState{
+			cwd:           cwd,
+			mcpServers:    mcpServers,
 			mode:          mode,
 			configOptions: acpCloneConfigOptions(rawOpts),
 			nativeModeIDs: nativeIDs,
 			nativeModeOpt: hasNativeModeOpt,
 		}
 		p.mu.Unlock()
+		p.logger.Infof("session ready session=%s cwd=%q mode=%s", sessionID, cwd, mode)
 
 		// Activate Plan (or non-default native modes) on the worker immediately.
 		if mode == acpModePlan && !strings.EqualFold(downstreamMode, acpModePlan) {
@@ -1464,6 +2280,14 @@ func acpExtractStringField(raw json.RawMessage, key string) string {
 	}
 	v, _ := m[key].(string)
 	return strings.TrimSpace(v)
+}
+
+func acpExtractField(raw json.RawMessage, key string) any {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	return m[key]
 }
 
 func acpExtractConfigOptionValue(raw json.RawMessage) string {

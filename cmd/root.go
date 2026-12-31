@@ -29,7 +29,7 @@ Common commands:
   gbx oauth <backend>         [Experimental] Log in with a subscription account (may be removed)
   gbx codex run [-p <name>]   Connect models and open ChatGPT / Codex (auto-stop on quit)
   gbx serve -p <name>         Use Grok Build in a local browser
-  gbx acp [--mode yolo]       Run Grok Build as an ACP stdio proxy with Session Mode
+  gbx acp [--id <name>]       Run Grok Build as an ACP stdio proxy (ls/reload/restart/logs)
   gbx mcp-server [-w <dir>]   Expose local workspace coding tools over MCP stdio
   gbx skills [install|list]   Install and manage bundled platform Agent Skills
   gbx doctor                  Check environment and provider connectivity

@@ -245,10 +245,19 @@ func resolveACPGrokHome(sharedSessions, shareAuth bool) (string, error) {
 	return groklaunch.ResolveGBXGrokHome(shareAuth)
 }
 
-func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string, sharedSessions bool) (*exec.Cmd, bool, bool, func(), error) {
+type preparedGrokACP struct {
+	cmd             *exec.Cmd
+	providerName    string
+	grokHome        string
+	bypassEnabled   bool
+	managedProvider bool
+	cleanup         func()
+}
+
+func prepareGrokACP(ctx context.Context, name string, grokArgs []string, sharedSessions bool) (*preparedGrokACP, error) {
 	cfg, err := loadGBXConfig()
 	if err != nil {
-		return nil, false, false, nil, fmt.Errorf("load gbx config: %w", err)
+		return nil, fmt.Errorf("load gbx config: %w", err)
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -256,14 +265,14 @@ func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string, 
 	}
 	native := provider.IsDefaultProvider(name)
 	if native && strings.TrimSpace(cfg.LegacyClaudeDefault) != "" {
-		return nil, false, false, nil, fmt.Errorf("%s", locale.T(
+		return nil, fmt.Errorf("%s", locale.T(
 			"旧的默认 Claude 账号已退役。请运行 gbx use default 切换到 Grok Build 自身登录，或选择其他 Provider",
 			"the default Claude account has been retired. Run gbx use default to select Grok Build's own login, or choose another provider",
 		))
 	}
 	grokPath, err := groklaunch.LookPathContext(ctx)
 	if err != nil {
-		return nil, false, false, nil, fmt.Errorf("%s", locale.T(
+		return nil, fmt.Errorf("%s", locale.T(
 			"未找到 Grok Build CLI。请先安装 Grok Build（https://x.ai/cli）",
 			"Grok Build CLI not found. Install Grok Build first (https://x.ai/cli)",
 		))
@@ -282,20 +291,27 @@ func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string, 
 		if computerUseDisabledByEnv() {
 			cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
 		}
-		return cmd, cfg.BypassMode, false, func() {}, nil
+		return &preparedGrokACP{
+			cmd:             cmd,
+			providerName:    provider.DefaultProvider,
+			grokHome:        acpGrokHome,
+			bypassEnabled:   cfg.BypassMode,
+			managedProvider: false,
+			cleanup:         func() {},
+		}, nil
 	}
 	p, err := resolveProviderFromConfig(cfg, name)
 	if err != nil {
-		return nil, false, false, nil, err
+		return nil, err
 	}
 	if err := provider.ValidateRuntime(p); err != nil {
-		return nil, false, false, nil, err
+		return nil, err
 	}
 	oauthproxy.ConfigureLogLevel(configuredLogLevel(cfg.LogLevel))
 	launch, err := groklaunch.PrepareWithProfile(ctx, grokPath, p, acpGrokHome)
 	if err != nil {
 		oauthproxy.CloseLog()
-		return nil, false, false, nil, err
+		return nil, err
 	}
 	cleanup := func() {
 		launch.Close()
@@ -305,5 +321,20 @@ func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string, 
 	if computerUseDisabledByEnv() {
 		cmd.Env = withEnvOverride(cmd.Env, envNoComputerUse, "1")
 	}
-	return cmd, cfg.BypassMode, true, cleanup, nil
+	return &preparedGrokACP{
+		cmd:             cmd,
+		providerName:    p.Name,
+		grokHome:        acpGrokHome,
+		bypassEnabled:   cfg.BypassMode,
+		managedProvider: true,
+		cleanup:         cleanup,
+	}, nil
+}
+
+func prepareGrokACPCommand(ctx context.Context, name string, grokArgs []string, sharedSessions bool) (*exec.Cmd, bool, bool, func(), error) {
+	prep, err := prepareGrokACP(ctx, name, grokArgs, sharedSessions)
+	if err != nil {
+		return nil, false, false, nil, err
+	}
+	return prep.cmd, prep.bypassEnabled, prep.managedProvider, prep.cleanup, nil
 }
