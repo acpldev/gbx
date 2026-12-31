@@ -258,111 +258,47 @@ func validateMobileActAction(raw string) error {
 func (s *Server) registerMobileTools() {
 	s.addTool(ToolDef{
 		Name:        "mobile_list_devices",
-		Description: "List connected Android (adb real devices & emulators) and iOS (Xcode simulators & connected physical devices via simctl/devicectl) targets along with detected capabilities (adb, simctl, devicectl, idb, WDA, Xcode DeviceHub/Simulator, iPhone Mirroring). Always start mobile automation here.",
+		Description: "List connected Android (adb) and iOS (simctl/devicectl/WDA/Simulator) devices.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"platform": {
-				Type:        "string",
-				Description: "Filter by platform: 'all' (default), 'android', or 'ios'.",
-				Enum:        []string{"all", "android", "ios"},
-			},
-			"include_offline": {
-				Type:        "boolean",
-				Description: "Also include shutdown simulators, offline devices, and stopped Android AVDs (default false).",
-			},
-			"wda_url": {
-				Type:        "string",
-				Description: "Optional WebDriverAgent URL (e.g. 'http://127.0.0.1:8100'; falls back to GBX_WDA_URL).",
-			},
+			"platform":        {Type: "string", Enum: []string{"all", "android", "ios"}},
+			"include_offline": {Type: "boolean", Description: "Include offline/shutdown devices."},
+			"wda_url":         {Type: "string", Description: "WebDriverAgent URL."},
 		}),
 		Annotations: readOnlyAnnotations("List Mobile Devices"),
 	}, s.toolMobileListDevices)
 
 	s.addTool(ToolDef{
 		Name:        "mobile_inspect",
-		Description: "Inspect an Android or iOS device's semantic Accessibility UI tree (buttons, inputs, labels, resource IDs, device-pixel bounds) and assign short handles (e1, e2, ...) for reliable mobile_act tapping/typing without blind coordinates. Automatically redacts password fields. Uses adb uiautomator on Android, and WDA / idb / macOS Xcode DeviceHub or Simulator iOSContentGroup on iOS.",
+		Description: "Inspect Android/iOS AX tree and issue refs (e1, e2...) for mobile_act. Redacts passwords.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"device_id": {
-				Type:        "string",
-				Description: "Target device_id or name from mobile_list_devices (optional when only one active device exists).",
-			},
-			"platform": {
-				Type:        "string",
-				Description: "Optional platform disambiguator: 'android' or 'ios'.",
-				Enum:        []string{"android", "ios"},
-			},
-			"query": {
-				Type:        "string",
-				Description: "Optional case-insensitive filter across role, resource_id, text, and description.",
-			},
-			"interactive_only": {
-				Type:        "boolean",
-				Description: "Return only interactive controls (buttons, text fields, switches, cells).",
-			},
-			"max_nodes": {
-				Type:        "integer",
-				Description: "Maximum returned nodes (default 150, max 400).",
-			},
-			"ocr_fallback": {
-				Type:        "boolean",
-				Description: "When the Accessibility tree is sparse/empty (WebViews, mini-programs, canvases), run host-native OCR (Apple Vision via the GBX macOS desktop helper) and return recognized text boxes as ocr_elements with refs t1, t2... usable in mobile_act(ref='t1').",
-			},
-			"ocr_languages": {
-				Type:        "array",
-				Description: "OCR recognition languages (default ['zh-Hans', 'en-US']).",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"wda_url": {
-				Type:        "string",
-				Description: "Optional WebDriverAgent URL for physical iOS / Simulator.",
-			},
+			"device_id":        {Type: "string", Description: "Device ID/name."},
+			"platform":         {Type: "string", Enum: []string{"android", "ios"}},
+			"query":            {Type: "string", Description: "Text/role/id filter."},
+			"interactive_only": {Type: "boolean"},
+			"max_nodes":        {Type: "integer", Description: "Default 150, max 400."},
+			"ocr_fallback":     {Type: "boolean", Description: "Host OCR fallback (t1..tN)."},
+			"ocr_languages":    {Type: "array", Description: "Default ['zh-Hans','en-US'].", Items: &JSONSchema{Type: "string"}},
+			"wda_url":          {Type: "string", Description: "iOS WDA URL."},
 		}),
 		Annotations: readOnlyAnnotations("Inspect Mobile UI Tree"),
 	}, s.toolMobileInspect)
 
 	s.addRichTool(ToolDef{
 		Name:        "mobile_screenshot",
-		Description: "Silently capture a background screenshot from an Android (fast raw USB / Wi-Fi gzip / Android CLI CV) or iOS (simctl / devicectl / WDA / iPhone Mirroring) device without stealing macOS focus. Returns an image content block plus exact device_width/device_height, orientation, and scale_x/scale_y for zero-drift coord_space='image' actions in mobile_act. Set annotate=true for Accessibility Set-of-Marks badges (e1, e2...), detect_visual=true for computer-vision UI/object boxes with clickable refs (v1, v2... via Google Android CLI CV when installed or pure-Go CV fallback on Android/iOS), find_colors for color-blob centroids, or grid=true for coordinate grids. Held touch pointers are marked as T0/T1.",
+		Description: "Capture background Android/iOS screenshot with device size & scale_x/scale_y. Supports annotate (e1..), detect_visual (v1..), ocr (t1..), grid, find_colors, sample_points, and full-res save.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"device_id": {
-				Type:        "string",
-				Description: "Target device_id or name from mobile_list_devices (optional when only one active device exists).",
-			},
-			"platform": {
-				Type:        "string",
-				Description: "Optional platform disambiguator: 'android' or 'ios'.",
-				Enum:        []string{"android", "ios"},
-			},
-			"annotate": {
-				Type:        "boolean",
-				Description: "Overlay color-coded Set-of-Marks bounding boxes and ref badges (e1, e2, ...) from Accessibility inspection onto the mobile screenshot and return a compact element legend.",
-			},
-			"detect_visual": {
-				Type:        "boolean",
-				Description: "Run computer-vision element detection (Google Android CLI `android screen capture --annotate` when installed, or built-in pure-Go edge/shape detector on iOS/Android) to detect UI icons/buttons/objects on sparse canvases (WebViews, Flutter, Unity, games) and register clickable refs (v1, v2...) usable directly in mobile_act(ref='v1').",
-			},
-			"min_round": {
-				Type:        "number",
-				Description: "Optional circularity filter (0..1, e.g. 0.7 for circular icons/targets) when detect_visual=true.",
-			},
-			"interactive_only": {
-				Type:        "boolean",
-				Description: "When annotate=true, annotate only interactive controls (default true).",
-			},
-			"query": {
-				Type:        "string",
-				Description: "When annotate=true, optionally filter overlaid elements by substring.",
-			},
-			"grid": {
-				Type:        "boolean",
-				Description: "Overlay a semi-transparent coordinate grid with numbered image-pixel ticks (matching coord_space='image') for high-precision game/canvas targeting.",
-			},
-			"grid_step": {
-				Type:        "integer",
-				Description: "Optional pixel spacing between major grid lines when grid=true (range 20-500; auto-chosen if omitted).",
-			},
+			"device_id":        {Type: "string", Description: "Device ID/name."},
+			"platform":         {Type: "string", Enum: []string{"android", "ios"}},
+			"annotate":         {Type: "boolean", Description: "Overlay AX refs (e1..)."},
+			"detect_visual":    {Type: "boolean", Description: "Detect visual boxes (v1..)."},
+			"min_round":        {Type: "number", Description: "Circularity 0-1."},
+			"interactive_only": {Type: "boolean", Description: "annotate: default true."},
+			"query":            {Type: "string", Description: "annotate: filter."},
+			"grid":             {Type: "boolean", Description: "Overlay pixel grid."},
+			"grid_step":        {Type: "integer", Description: "Grid px (20-500)."},
 			"markers": {
 				Type:        "array",
-				Description: "Optional crosshair markers to draw onto the screenshot for visual coordinate verification.",
+				Description: "Crosshair markers.",
 				Items: &JSONSchema{
 					Type: "object",
 					Properties: map[string]JSONSchema{
@@ -377,7 +313,7 @@ func (s *Server) registerMobileTools() {
 			},
 			"lines": {
 				Type:        "array",
-				Description: "Optional reference guide lines to draw onto the screenshot (e.g. geometry/alignment checks).",
+				Description: "Guide lines.",
 				Items: &JSONSchema{
 					Type: "object",
 					Properties: map[string]JSONSchema{
@@ -391,22 +327,19 @@ func (s *Server) registerMobileTools() {
 					Required: []string{"from_x", "from_y", "to_x", "to_y"},
 				},
 			},
-			"show_touches": {
-				Type:        "boolean",
-				Description: "Draw crosshair indicators (T0/T1) for any currently held touch_down pointers (default true).",
-			},
+			"show_touches": {Type: "boolean", Description: "Mark held touches (default true)."},
 			"find_colors": {
 				Type:        "array",
-				Description: "Optional pure-Go color-region queries to locate connected color blobs (badges, indicators, sliders, icons, canvas objects) and return exact device & image centroids without external CV dependencies.",
+				Description: "Color-blob centroid queries.",
 				Items: &JSONSchema{
 					Type: "object",
 					Properties: map[string]JSONSchema{
 						"name":        {Type: "string"},
-						"hex":         {Type: "string", Description: "Target RGB hex color (e.g. '#FF3B30')."},
-						"tolerance":   {Type: "integer", Description: "Euclidean RGB tolerance (default 28, range 1-200)."},
-						"min_area":    {Type: "integer", Description: "Minimum connected device-pixel area (default 12)."},
-						"max_results": {Type: "integer", Description: "Maximum matching regions to return (default 5, max 20)."},
-						"coord_space": {Type: "string", Description: "Default coord_space for this query's region ('device', 'percent', or 'fraction').", Enum: []string{"device", "percent", "fraction"}},
+						"hex":         {Type: "string", Description: "RGB hex (e.g. '#FF3B30')."},
+						"tolerance":   {Type: "integer", Description: "1-200 (default 28)."},
+						"min_area":    {Type: "integer", Description: "Default 12."},
+						"max_results": {Type: "integer", Description: "Default 5, max 20."},
+						"coord_space": {Type: "string", Enum: []string{"device", "percent", "fraction"}},
 						"region": {
 							Type: "object",
 							Properties: map[string]JSONSchema{
@@ -421,14 +354,10 @@ func (s *Server) registerMobileTools() {
 					Required: []string{"hex"},
 				},
 			},
-			"coord_space": {
-				Type:        "string",
-				Description: "Default coordinate system ('device', 'percent', or 'fraction') applied to region, find_colors[].region, and sample_points when their own coord_space is omitted.",
-				Enum:        []string{"device", "percent", "fraction"},
-			},
+			"coord_space": {Type: "string", Enum: []string{"device", "percent", "fraction"}},
 			"sample_points": {
 				Type:        "array",
-				Description: "Optional fast pixel RGB probes on the clean full-resolution frame (ideal with include_image=false to avoid base64 image transfer when checking tabs/states).",
+				Description: "Full-res RGB probes.",
 				Items: &JSONSchema{
 					Type: "object",
 					Properties: map[string]JSONSchema{
@@ -440,44 +369,17 @@ func (s *Server) registerMobileTools() {
 					Required: []string{"x", "y"},
 				},
 			},
-			"include_image": {
-				Type:        "boolean",
-				Description: "Return the encoded screenshot image block in the MCP response (default true). Set false to skip image encoding/transfer when only sample_points, find_colors, ocr, or save_temp/output_path metadata is needed.",
-			},
-			"save_temp": {
-				Type:        "boolean",
-				Description: "Atomically save the clean, unannotated full-resolution frame under GBX's cache directory (~/.gbx/cache/mobile-frames/<device>-latest.<ext>) and return saved_path, saved_mime_type, saved_width, and saved_height.",
-			},
-			"output_path": {
-				Type:        "string",
-				Description: "Optional absolute local file path to atomically save the clean, unannotated full-resolution frame (avoids overwriting the shared -latest cache file).",
-			},
-			"save_format": {
-				Type:        "string",
-				Description: "File encoding format for save_temp / output_path: 'png' (default, lossless) or 'jpeg'. Reported in saved_mime_type independently of the inline response 'format'.",
-				Enum:        []string{"png", "jpeg"},
-			},
-			"ocr": {
-				Type:        "boolean",
-				Description: "Run host-native OCR (Apple Vision via the GBX macOS desktop helper) on the clean frame (or region) and return ocr_elements with exact device/image boxes, text, confidence, and refs t1, t2... usable in mobile_act(ref='t1'). Combine with annotate=true to draw T1..TN boxes. Failures are reported in ocr_error without failing the screenshot.",
-			},
-			"ocr_languages": {
-				Type:        "array",
-				Description: "OCR recognition languages (default ['zh-Hans', 'en-US']).",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"max_dim": {
-				Type:        "integer",
-				Description: "Maximum pixel width or height after downscaling (default 1280, range 320-2048).",
-			},
-			"format": {
-				Type:        "string",
-				Description: "Image encoding format: 'png' (default) or 'jpeg' (faster/smaller for iterative visual loops).",
-				Enum:        []string{"png", "jpeg"},
-			},
+			"include_image": {Type: "boolean", Description: "Default true."},
+			"save_temp":     {Type: "boolean", Description: "Save full-res to cache."},
+			"output_path":   {Type: "string", Description: "Save full-res absolute path."},
+			"save_format":   {Type: "string", Enum: []string{"png", "jpeg"}},
+			"ocr":           {Type: "boolean", Description: "Host OCR (t1..tN)."},
+			"ocr_languages": {Type: "array", Description: "Default ['zh-Hans','en-US'].", Items: &JSONSchema{Type: "string"}},
+			"max_dim":       {Type: "integer", Description: "320-2048 (default 1280)."},
+			"format":        {Type: "string", Enum: []string{"png", "jpeg"}},
 			"region": {
 				Type:        "object",
-				Description: "Optional crop rectangle (device pixels by default, or coord_space='percent'|'fraction') for zoomed inspection.",
+				Description: "Crop rect.",
 				Properties: map[string]JSONSchema{
 					"x":           {Type: "number"},
 					"y":           {Type: "number"},
@@ -486,125 +388,76 @@ func (s *Server) registerMobileTools() {
 					"coord_space": {Type: "string", Enum: []string{"device", "percent", "fraction"}},
 				},
 			},
-			"wda_url": {
-				Type:        "string",
-				Description: "Optional WebDriverAgent URL for physical iOS / Simulator.",
-			},
+			"wda_url": {Type: "string", Description: "iOS WDA URL."},
 		}),
 		Annotations: readOnlyAnnotations("Capture Mobile Screenshot"),
 	}, s.toolMobileScreenshot)
 
 	s.addRichTool(ToolDef{
 		Name:        "mobile_act",
-		Description: "Perform a mobile UI action on Android or iOS. On Android, integrates Google's official Android CLI (semantic selector tap/type/swipe and scroll --until when installed) with GBX's zero-install persistent on-device touch daemon (<5ms stateful touch_down -> touch_move(dx/dy) -> screenshot_after -> touch_up/touch_cancel, 100Hz smooth touch_path with hold_start_ms/hold_end_ms, two-finger pinch, and Android 7-16 CJK/Emoji text via ADBKeyboard IME or sensitive-flagged clipboard paste). Supports Accessibility refs (e1..), visual refs (v1..) from detect_visual=true, and OCR refs (t1..) from ocr=true / ocr_fallback=true, or ocr_text='...' to tap recognized text directly. swipe accepts from_x/from_y/to_x/to_y, x/y + dx/dy, or direction with optional x/y start and distance. type supports x/y focus tap and method='auto'|'paste'|'keystrokes'|'ime'. action='wait' supports fixed sleep, UI query polling (wait_for_query), OCR text polling (wait_for_ocr), or visual frame-diff waiting (wait_for='stable'|'change'|'settle'). action='status' provides fast device state/orientation telemetry; action='keep_awake' toggles Android Stay Awake; key='wakeup' wakes Android screens. Unknown argument names are rejected.",
+		Description: "Perform Android/iOS UI action. Supports AX/visual/OCR refs (e1/v1/t1), ocr_text, Android CLI selectors, touch_down/move/up/cancel/path, pinch, CJK type, wait (sleep/query/ocr/frame-diff), status, keep_awake. Rejects unknown args.",
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"action": {
 				Type:        "string",
-				Description: "Action to perform. Platform support: tap/double_tap/long_press/swipe/type/key/launch_app/terminate_app/open_url/wait/status work on Android and iOS; touch_down/touch_move/touch_up/touch_cancel/touch_path are Android (GbxTouchAgent, adb motionevent fallback) and iOS host-window/WDA where supported; pinch needs the Android GbxTouchAgent or iOS WDA; keep_awake and key='wakeup' are Android-only. Use 'status' for a fast screen_on/keyguard_locked/current_app/orientation/width/height probe without a full Accessibility dump (iOS reports online + geometry only), and 'keep_awake' (enable=true|false) to toggle Android Stay Awake (svc power stayon).",
+				Description: "keep_awake & key='wakeup' Android-only; touch_*/pinch need GbxTouchAgent or WDA.",
 				Enum:        []string{"tap", "double_tap", "long_press", "swipe", "touch_down", "touch_move", "touch_up", "touch_cancel", "touch_path", "pinch", "type", "key", "launch_app", "terminate_app", "open_url", "wait", "status", "keep_awake"},
 			},
-			"device_id": {
-				Type:        "string",
-				Description: "Target device_id or name from mobile_list_devices (optional when only one active device exists).",
-			},
-			"platform": {
-				Type:        "string",
-				Description: "Optional platform disambiguator: 'android' or 'ios'.",
-				Enum:        []string{"android", "ios"},
-			},
-			"ref": {
-				Type:        "string",
-				Description: "Element handle from mobile_inspect (e.g. 'e3'), mobile_screenshot(detect_visual=true) (e.g. 'v2'), or OCR (e.g. 't1' from mobile_screenshot(ocr=true) / mobile_inspect(ocr_fallback=true)) for tap, double_tap, long_press, touch_down, or type.",
-			},
-			"ocr_text": {
-				Type:        "string",
-				Description: "Locate the target by host-native OCR text (case- and whitespace-insensitive; exact > prefix > substring match) and act on its center. Supported for tap, double_tap, long_press, touch_down, and type (taps the text then types). Optional region restricts OCR. Requires the GBX macOS desktop helper.",
-			},
-			"wait_for_ocr": {
-				Type:        "string",
-				Description: "For action='wait', poll capture + host OCR until this text is present (or gone with wait_until='gone'); registers t1..tN refs from the final frame. Honors timeout_ms (default 8000), poll_ms (default 300), and region.",
-			},
-			"ocr_languages": {
-				Type:        "array",
-				Description: "OCR recognition languages for ocr_text / wait_for_ocr (default ['zh-Hans', 'en-US']).",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"selector": {
-				Type:        "string",
-				Description: "Android CLI semantic UI selector for tap, type, or swipe (e.g. 'text=Submit', 'id=email_input,clickable=true', 'text=/^Save$/i'). Requires Google Android CLI.",
-			},
-			"until_selector": {
-				Type:        "string",
-				Description: "Android CLI target selector for action='swipe': scrolls the container (selector or first scrollable=true) until a matching element appears (e.g. 'text=Settings').",
-			},
-			"match": {
-				Type:        "string",
-				Description: "Match policy for Android CLI selector: 'single' (default, fails if ambiguous) or 'first'.",
-				Enum:        []string{"single", "first"},
-			},
-			"coord_space": {
-				Type:        "string",
-				Description: "Coordinate system for x/y, dx/dy, swipe, and touch_path points: 'device' (default, device pixels), 'image' (pixels on last mobile_screenshot), 'percent' (scale chosen once per call: if any value exceeds 1 all values are 0..100, otherwise 0..1), or 'fraction' (always 0..1).",
-				Enum:        []string{"device", "image", "percent", "fraction"},
-			},
-			"x":            {Type: "number", Description: "X coordinate in coord_space (tap target, swipe start, or type focus point)."},
-			"y":            {Type: "number", Description: "Y coordinate in coord_space (tap target, swipe start, or type focus point)."},
-			"dx":           {Type: "number", Description: "Relative X offset in coord_space for touch_move fine-tuning, or swipe travel from x/y."},
-			"dy":           {Type: "number", Description: "Relative Y offset in coord_space for touch_move fine-tuning, or swipe travel from x/y."},
-			"pointer_id":   {Type: "integer", Description: "Touch pointer ID (0..9, default 0) for stateful touch_down / touch_move / touch_up."},
-			"all_pointers": {Type: "boolean", Description: "For touch_up, lift all currently held pointers at once."},
-			"from_x":       {Type: "number", Description: "Swipe start X in coord_space."},
-			"from_y":       {Type: "number", Description: "Swipe start Y in coord_space."},
-			"to_x":         {Type: "number", Description: "Swipe end X in coord_space."},
-			"to_y":         {Type: "number", Description: "Swipe end Y in coord_space."},
+			"device_id":      {Type: "string", Description: "Device ID/name."},
+			"platform":       {Type: "string", Enum: []string{"android", "ios"}},
+			"ref":            {Type: "string", Description: "Ref (e3/v2/t1)."},
+			"ocr_text":       {Type: "string", Description: "Tap/type by host OCR text."},
+			"wait_for_ocr":   {Type: "string", Description: "wait: poll OCR text."},
+			"ocr_languages":  {Type: "array", Description: "Default ['zh-Hans','en-US'].", Items: &JSONSchema{Type: "string"}},
+			"selector":       {Type: "string", Description: "Android CLI selector (e.g. 'text=Submit')."},
+			"until_selector": {Type: "string", Description: "swipe: scroll until selector."},
+			"match":          {Type: "string", Enum: []string{"single", "first"}},
+			"coord_space":    {Type: "string", Enum: []string{"device", "image", "percent", "fraction"}},
+			"x":              {Type: "number"},
+			"y":              {Type: "number"},
+			"dx":             {Type: "number", Description: "Relative X delta."},
+			"dy":             {Type: "number", Description: "Relative Y delta."},
+			"pointer_id":     {Type: "integer", Description: "0-9 (default 0)."},
+			"all_pointers":   {Type: "boolean", Description: "touch_up: lift all."},
+			"from_x":         {Type: "number"},
+			"from_y":         {Type: "number"},
+			"to_x":           {Type: "number"},
+			"to_y":           {Type: "number"},
 			"points": {
 				Type:        "array",
-				Description: "Ordered waypoints for action='touch_path' (2..64 points; interpolated smoothly at ~100Hz without lifting).",
+				Description: "touch_path waypoints (2-64).",
 				Items: &JSONSchema{
 					Type: "object",
 					Properties: map[string]JSONSchema{
 						"x":           {Type: "number"},
 						"y":           {Type: "number"},
-						"duration_ms": {Type: "integer", Description: "Segment travel duration in ms from previous point."},
-						"hold_ms":     {Type: "integer", Description: "Optional pause in ms at this waypoint while keeping finger down."},
+						"duration_ms": {Type: "integer"},
+						"hold_ms":     {Type: "integer"},
 					},
 					Required: []string{"x", "y"},
 				},
 			},
-			"direction":     {Type: "string", Description: "Directional swipe: 'up', 'down', 'left', or 'right' (from screen center, or from x/y when provided).", Enum: []string{"up", "down", "left", "right"}},
-			"distance":      {Type: "number", Description: "Swipe travel ratio of screen dimension (0.1..0.9, default 0.55)."},
-			"scale":         {Type: "number", Description: "Zoom scale for action='pinch' (>1 zooms in / spreads fingers, <1 zooms out / pinches inward; default 1.6)."},
-			"duration_ms":   {Type: "integer", Description: "Duration in ms for long_press (default 800), swipe (default 300), touch_move glide, touch_path total, or pinch (default 350)."},
-			"hold_start_ms": {Type: "integer", Description: "Optional hold pause in ms after initial touch-down before moving (for swipe / touch_path)."},
-			"hold_end_ms":   {Type: "integer", Description: "Optional hold pause in ms at the final point before releasing so zero fling velocity is emitted (ideal for sliders / drag-and-drop)."},
-			"text":          {Type: "string", Description: "UTF-8/CJK text for action='type'."},
-			"method": {
-				Type:        "string",
-				Description: "Text entry strategy for action='type' on Android: 'auto' (default: keystrokes for short ASCII, sensitive-flagged clipboard paste otherwise), 'paste' (clipboard + KEYCODE_PASTE), 'keystrokes' (virtual keyboard / adb input text, zero clipboard Toast), or 'ime' (ADBKeyboard ADB_INPUT_B64 / ADB_INPUT_TEXT broadcast, zero clipboard Toast).",
-				Enum:        []string{"auto", "paste", "keystrokes", "ime"},
-			},
-			"clear":       {Type: "boolean", Description: "Clear existing field text before typing."},
-			"press_enter": {Type: "boolean", Description: "Press Enter/Return after typing."},
-			"key": {
-				Type:        "string",
-				Description: "Hardware/navigation key for action='key' (wakeup = KEYCODE_WAKEUP 224, Android-only; menu Android-only).",
-				Enum:        []string{"home", "back", "enter", "delete", "escape", "tab", "recents", "volume_up", "volume_down", "power", "lock", "wakeup", "menu"},
-			},
-			"keep_awake": {Type: "boolean", Description: "Legacy: for action='status' on Android, also enable (true) or disable (false) Stay Awake. Prefer action='keep_awake' with enable."},
-			"enable":     {Type: "boolean", Description: "For action='keep_awake' (Android only): true (default) keeps the screen on while powered (svc power stayon usb on USB serials, true on network adb), false restores normal sleep (svc power stayon false)."},
-			"app":        {Type: "string", Description: "Android package (or package/activity) or iOS bundle ID for launch_app / terminate_app."},
-			"url":        {Type: "string", Description: "URL or deep link for open_url."},
-			"wait_ms":    {Type: "integer", Description: "Wait duration in ms (max 10000): sleep duration for action='wait', or unconditional post-action wait after any other action completes (reported as waited_ms and detail.waited_ms; runs before inspect_after/screenshot_after)."},
-			"wait_for": {
-				Type:        "string",
-				Description: "For action='wait', visual frame-diff wait mode: 'stable' (wait until screen/region stops animating for stable_ms), 'change' (wait until visual change exceeds threshold), or 'settle' (wait for visual change first, then continuous stability for stable_ms). Works across all apps, WebViews, and games.",
-				Enum:        []string{"stable", "change", "settle"},
-			},
-			"wait_for_query": {Type: "string", Description: "For action='wait', poll mobile_inspect until a node matching this substring appears (or disappears)."},
-			"wait_until":     {Type: "string", Description: "Condition for wait_for_query / wait_for_ocr: 'present' (default) or 'gone'.", Enum: []string{"present", "gone"}},
+			"direction":      {Type: "string", Enum: []string{"up", "down", "left", "right"}},
+			"distance":       {Type: "number", Description: "Swipe ratio (0.1-0.9, default 0.55)."},
+			"scale":          {Type: "number", Description: "pinch scale (default 1.6)."},
+			"duration_ms":    {Type: "integer", Description: "Gesture ms."},
+			"hold_start_ms":  {Type: "integer", Description: "Pause ms after touch-down."},
+			"hold_end_ms":    {Type: "integer", Description: "Pause ms before release."},
+			"text":           {Type: "string", Description: "UTF-8/CJK text."},
+			"method":         {Type: "string", Description: "Android type method.", Enum: []string{"auto", "paste", "keystrokes", "ime"}},
+			"clear":          {Type: "boolean"},
+			"press_enter":    {Type: "boolean"},
+			"key":            {Type: "string", Enum: []string{"home", "back", "enter", "delete", "escape", "tab", "recents", "volume_up", "volume_down", "power", "lock", "wakeup", "menu"}},
+			"keep_awake":     {Type: "boolean", Description: "Legacy status flag."},
+			"enable":         {Type: "boolean", Description: "keep_awake: true=stay on, false=sleep."},
+			"app":            {Type: "string", Description: "Package or bundle ID."},
+			"url":            {Type: "string", Description: "URL/deep link."},
+			"wait_ms":        {Type: "integer", Description: "Wait/post-action delay ms (max 10000)."},
+			"wait_for":       {Type: "string", Description: "Frame-diff wait.", Enum: []string{"stable", "change", "settle"}},
+			"wait_for_query": {Type: "string", Description: "Poll AX substring."},
+			"wait_until":     {Type: "string", Enum: []string{"present", "gone"}},
 			"region": {
 				Type:        "object",
-				Description: "Optional crop rectangle (device pixels by default, or coord_space='percent'|'fraction') to monitor for wait_for='stable'|'change'|'settle', or to restrict OCR for ocr_text / wait_for_ocr.",
+				Description: "Crop rect for wait_for/OCR.",
 				Properties: map[string]JSONSchema{
 					"x":           {Type: "number"},
 					"y":           {Type: "number"},
@@ -613,16 +466,16 @@ func (s *Server) registerMobileTools() {
 					"coord_space": {Type: "string", Enum: []string{"device", "percent", "fraction"}},
 				},
 			},
-			"threshold":          {Type: "number", Description: "Normalized RGB frame-diff threshold (0.0005..0.5, default 0.008) for wait_for='stable'|'change'."},
-			"stable_ms":          {Type: "integer", Description: "Continuous quiet window in ms required for wait_for='stable' (default 600, range 100-5000)."},
-			"poll_ms":            {Type: "integer", Description: "Frame polling interval in ms for visual wait (default 200, range 50-1000) or wait_for_ocr (default 300, range 50-2000)."},
-			"timeout_ms":         {Type: "integer", Description: "Timeout in ms for wait_for / wait_for_query / wait_for_ocr (default 5000-8000, max 30000)."},
-			"inspect_after":      {Type: "boolean", Description: "Return updated mobile_inspect nodes after the action."},
-			"screenshot_after":   {Type: "boolean", Description: "Capture and return updated mobile screenshot after the action (keeps held pointers down for touch_down/touch_move; reuses final frame after wait_for='stable'|'change')."},
-			"screenshot_grid":    {Type: "boolean", Description: "When screenshot_after=true, overlay the coordinate grid onto the returned screenshot."},
-			"screenshot_format":  {Type: "string", Description: "When screenshot_after=true, image format: 'png' or 'jpeg'.", Enum: []string{"png", "jpeg"}},
-			"screenshot_max_dim": {Type: "integer", Description: "When screenshot_after=true, max image dimension (320..2048)."},
-			"wda_url":            {Type: "string", Description: "Optional WebDriverAgent URL for physical iOS / Simulator."},
+			"threshold":          {Type: "number", Description: "wait_for diff (0.0005-0.5)."},
+			"stable_ms":          {Type: "integer", Description: "wait_for quiet ms (100-5000)."},
+			"poll_ms":            {Type: "integer", Description: "Poll ms (200/300)."},
+			"timeout_ms":         {Type: "integer", Description: "Timeout ms (max 30000)."},
+			"inspect_after":      {Type: "boolean"},
+			"screenshot_after":   {Type: "boolean"},
+			"screenshot_grid":    {Type: "boolean"},
+			"screenshot_format":  {Type: "string", Enum: []string{"png", "jpeg"}},
+			"screenshot_max_dim": {Type: "integer", Description: "320-2048."},
+			"wda_url":            {Type: "string", Description: "iOS WDA URL."},
 		}, "action"),
 		Annotations: mutatingAnnotations("Perform Mobile UI Action", true, false),
 	}, s.toolMobileAct)

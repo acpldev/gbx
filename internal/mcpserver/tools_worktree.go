@@ -41,64 +41,40 @@ type worktreeMeta struct {
 func (s *Server) registerWorktreeTools() {
 	s.addTool(ToolDef{
 		Name:        "worktree_create",
-		Description: "Create an isolated Git worktree on branch gbx/<name> at HEAD so edits and tests do not disturb the main working tree. Pass worktree='<name>' to subsequent file/git/command tools.",
+		Description: "Create an isolated Git worktree on branch gbx/<name> at HEAD.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"workspace": {
-				Type:        "string",
-				Description: "Optional workspace ID, folder name, or path when multiple workspaces are connected.",
-			},
-			"name": {
-				Type:        "string",
-				Description: "Short worktree slug (1-40 lowercase letters, digits, or hyphens, e.g. 'fix-auth-bug').",
-			},
+			"workspace": {Type: "string", Description: "Workspace ID, name, or path."},
+			"name":      {Type: "string", Description: "Worktree slug (1-40 [a-z0-9-], e.g. 'fix-auth')."},
 		}, "name"),
 		Annotations: mutatingAnnotations("Create Worktree", false, false),
 	}, s.toolWorktreeCreate)
 
 	s.addTool(ToolDef{
 		Name:        "worktree_list",
-		Description: "List managed GBX Git worktrees for the workspace along with ahead/behind/dirty counts.",
+		Description: "List managed GBX Git worktrees with ahead/behind/dirty counts.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"workspace": {
-				Type:        "string",
-				Description: "Optional workspace ID, folder name, or path when multiple workspaces are connected.",
-			},
+			"workspace": {Type: "string", Description: "Workspace ID, name, or path."},
 		}),
 		Annotations: readOnlyAnnotations("List Worktrees"),
 	}, s.toolWorktreeList)
 
 	s.addTool(ToolDef{
 		Name:        "worktree_merge",
-		Description: "Merge a clean, committed GBX worktree branch (gbx/<name>) back into its base branch in the main workspace (--no-ff, aborts cleanly on conflict).",
+		Description: "Merge committed gbx/<name> worktree branch into base branch (--no-ff).",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"workspace": {
-				Type:        "string",
-				Description: "Optional workspace ID, folder name, or path when multiple workspaces are connected.",
-			},
-			"name": {
-				Type:        "string",
-				Description: "Worktree name created by worktree_create.",
-			},
+			"workspace": {Type: "string", Description: "Workspace ID, name, or path."},
+			"name":      {Type: "string", Description: "Worktree name."},
 		}, "name"),
 		Annotations: mutatingAnnotations("Merge Worktree", false, false),
 	}, s.toolWorktreeMerge)
 
 	s.addTool(ToolDef{
 		Name:        "worktree_remove",
-		Description: "Remove a managed GBX Git worktree after merging or discarding work.",
+		Description: "Remove a managed GBX Git worktree.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"workspace": {
-				Type:        "string",
-				Description: "Optional workspace ID, folder name, or path when multiple workspaces are connected.",
-			},
-			"name": {
-				Type:        "string",
-				Description: "Worktree name created by worktree_create.",
-			},
-			"force": {
-				Type:        "boolean",
-				Description: "Discard uncommitted changes inside the worktree when removing.",
-			},
+			"workspace": {Type: "string", Description: "Workspace ID, name, or path."},
+			"name":      {Type: "string", Description: "Worktree name."},
+			"force":     {Type: "boolean", Description: "Discard uncommitted changes."},
 		}, "name"),
 		Annotations: mutatingAnnotations("Remove Worktree", true, true),
 	}, s.toolWorktreeRemove)

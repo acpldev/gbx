@@ -24,20 +24,11 @@ const (
 func (s *Server) registerExecTools() {
 	s.addTool(ToolDef{
 		Name:        "run_command",
-		Description: "Run a non-interactive build, test, or linter shell command rooted inside the workspace (or worktree) with process-group timeout protection. Forwards to a running `gbx serve` instance when explicitly configured via --serve-url or --serve-socket (zero LLM/provider calls) so sandboxed desktop hosts can invoke full host toolchains (go, xcodebuild, git, npm).",
+		Description: "Run a non-interactive shell command in the workspace/worktree with process-group timeout (forwards to gbx serve when configured).",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"command": {
-				Type:        "string",
-				Description: "Shell command to execute (e.g. 'go test ./...' or 'npm test').",
-			},
-			"cwd": {
-				Type:        "string",
-				Description: "Optional workspace-relative subdirectory to run the command in.",
-			},
-			"timeout_seconds": {
-				Type:        "integer",
-				Description: "Optional timeout in seconds (default 60, max 300).",
-			},
+			"command":         {Type: "string", Description: "Shell command (e.g. 'go test ./...')."},
+			"cwd":             {Type: "string", Description: "Relative subdirectory."},
+			"timeout_seconds": {Type: "integer", Description: "Timeout seconds (default 60, max 300)."},
 		}), "command"),
 		Annotations: mutatingAnnotations("Run Command", true, false),
 	}, s.toolRunCommand)

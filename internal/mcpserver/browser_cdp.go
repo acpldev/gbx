@@ -8,9 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	_ "image/jpeg"
-	_ "image/png"
+	"image/jpeg"
+	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,15 +25,17 @@ import (
 )
 
 const (
-	defaultCDPCallTimeout  = 15 * time.Second
-	maxCDPConsoleBuffer    = 500
-	maxCDPNetworkBuffer    = 500
-	defaultCDPLogLimit     = 100
-	maxCDPLogLimit         = 500
-	defaultCDPWaitTimeout  = 5000
-	maxCDPWaitTimeout      = 30000
-	defaultCDPNavTimeoutMs = 15000
-	maxCDPNavTimeoutMs     = 45000
+	defaultCDPCallTimeout      = 15 * time.Second
+	maxCDPConsoleBuffer        = 500
+	maxCDPNetworkBuffer        = 500
+	defaultCDPLogLimit         = 100
+	maxCDPLogLimit             = 500
+	defaultCDPWaitTimeout      = 5000
+	maxCDPWaitTimeout          = 30000
+	defaultCDPNavTimeoutMs     = 15000
+	maxCDPNavTimeoutMs         = 45000
+	maxCDPEvalTimeoutMs        = 120000
+	defaultCDPScreenshotMaxDim = 1280
 )
 
 var sensitiveCDPHeaderNames = map[string]bool{
@@ -177,12 +180,13 @@ type cdpEnvelope struct {
 
 // cdpRPCConn multiplexes JSON-RPC calls and async events over one RFC 6455 WebSocket.
 type cdpRPCConn struct {
-	ws      *cdpWSConn
-	nextID  atomic.Int64
-	mu      sync.Mutex
-	pending map[int64]chan cdpEnvelope
-	closed  bool
-	done    chan struct{}
+	ws             *cdpWSConn
+	defaultTimeout time.Duration
+	nextID         atomic.Int64
+	mu             sync.Mutex
+	pending        map[int64]chan cdpEnvelope
+	closed         bool
+	done           chan struct{}
 
 	onEvent func(sessionID, method string, params json.RawMessage)
 	onClose func()
@@ -253,8 +257,12 @@ func (c *cdpRPCConn) Call(ctx context.Context, sessionID, method string, params 
 		ctx = context.Background()
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := c.defaultTimeout
+		if timeout <= 0 {
+			timeout = defaultCDPCallTimeout
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultCDPCallTimeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 
@@ -699,8 +707,9 @@ func (ts *cdpTargetSession) close() {
 
 // nativeCDPBackend implements BrowserCDPBackend using pure-Go HTTP + RFC 6455 WebSocket.
 type nativeCDPBackend struct {
-	isAppAllowed   func(appName, bundleName, bundleID string) bool
-	backgroundOnly bool
+	isAppAllowed       func(appName, bundleName, bundleID string) bool
+	backgroundOnly     bool
+	defaultCallTimeout time.Duration
 
 	mu           sync.Mutex
 	httpURL      string
@@ -873,6 +882,7 @@ func (b *nativeCDPBackend) connectEndpoint(ctx context.Context, rawURL string) e
 				b.handleBrowserConnClosed(wsURL)
 			})
 			if derr == nil {
+				conn.defaultTimeout = b.defaultCallTimeout
 				browserConn = conn
 				if browserName == "" {
 					if rawVer, cerr := browserConn.Call(ctx, "", "Browser.getVersion", nil); cerr == nil {
@@ -1221,6 +1231,7 @@ func (b *nativeCDPBackend) ensureAttached(ctx context.Context, target cdpTargetI
 	if err != nil {
 		return nil, false, fmt.Errorf("attach to CDP target %q: %w", tid, err)
 	}
+	conn.defaultTimeout = b.defaultCallTimeout
 	directTS = newCDPTargetSession(tid, "", conn, true, target.Title, target.URL)
 	b.mu.Lock()
 	b.sessions[tid] = directTS
@@ -1730,7 +1741,9 @@ func (b *nativeCDPBackend) TabAction(ctx context.Context, req BrowserTabRequest)
 			waiter = ts.registerLoadWaiter(true)
 		}
 
-		navRaw, err := ts.call(ctx, "Page.navigate", map[string]any{"url": req.URL})
+		navCtx, navCancel := withCDPActionTimeout(ctx, req.TimeoutMS, 1000, maxCDPNavTimeoutMs)
+		navRaw, err := ts.call(navCtx, "Page.navigate", map[string]any{"url": req.URL})
+		navCancel()
 		if err != nil {
 			return BrowserTabResult{}, err
 		}
@@ -1798,7 +1811,10 @@ func (b *nativeCDPBackend) TabAction(ctx context.Context, req BrowserTabRequest)
 		} else if waitMode == "domcontentloaded" {
 			waiter = ts.registerLoadWaiter(true)
 		}
-		if _, err := ts.call(ctx, "Page.reload", map[string]any{"ignoreCache": req.IgnoreCache}); err != nil {
+		relCtx, relCancel := withCDPActionTimeout(ctx, req.TimeoutMS, 1000, maxCDPNavTimeoutMs)
+		_, err = ts.call(relCtx, "Page.reload", map[string]any{"ignoreCache": req.IgnoreCache})
+		relCancel()
+		if err != nil {
 			return BrowserTabResult{}, err
 		}
 		if waiter != nil {
@@ -1994,8 +2010,10 @@ func findTargetIndex(targets []cdpTargetInfo, targetID string) int {
 func (b *nativeCDPBackend) waitForReadyState(ctx context.Context, ts *cdpTargetSession, waitUntil string, timeoutMS int) {
 	timeout := time.Duration(clampCDPInt(timeoutMS, 500, maxCDPNavTimeoutMs, 8000)) * time.Millisecond
 	deadline := time.Now().Add(timeout)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	for time.Now().Before(deadline) {
-		_, val, _, _, _, err := b.evalInCDPSession(ctx, ts, "document.readyState", 64)
+		_, val, _, _, _, err := b.evalInCDPSession(waitCtx, ts, "document.readyState", 64)
 		if err == nil {
 			state := strings.ToLower(fmt.Sprint(val))
 			if state == "complete" || (waitUntil == "domcontentloaded" && state == "interactive") {
@@ -2003,7 +2021,7 @@ func (b *nativeCDPBackend) waitForReadyState(ctx context.Context, ts *cdpTargetS
 			}
 		}
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			return
 		case <-time.After(120 * time.Millisecond):
 		}
@@ -2037,6 +2055,14 @@ func clampCDPInt(val, minV, maxV, defV int) int {
 		return maxV
 	}
 	return val
+}
+
+func withCDPActionTimeout(ctx context.Context, timeoutMS, minMS, maxMS int) (context.Context, context.CancelFunc) {
+	if timeoutMS <= 0 {
+		return ctx, func() {}
+	}
+	ms := clampCDPInt(timeoutMS, minMS, maxMS, timeoutMS)
+	return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
 }
 
 // HandleAction executes all browser_cdp actions.
@@ -2382,7 +2408,9 @@ func (b *nativeCDPBackend) HandleAction(ctx context.Context, req BrowserCDPReque
 			return BrowserCDPResult{}, nil, errors.New("script is required for browser_cdp action='eval'")
 		}
 		maxC := clampCDPInt(req.MaxChars, minBrowserMaxChars, maxBrowserMaxChars, defaultBrowserMaxChars)
-		resType, val, rawStr, totalChars, truncated, err := b.evalInCDPSession(ctx, ts, req.Script, maxC)
+		evalCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		resType, val, rawStr, totalChars, truncated, err := b.evalInCDPSession(evalCtx, ts, req.Script, maxC)
 		if err != nil {
 			return BrowserCDPResult{}, nil, err
 		}
@@ -2401,7 +2429,9 @@ func (b *nativeCDPBackend) HandleAction(ctx context.Context, req BrowserCDPReque
 		}, nil, nil
 
 	case "read_page":
-		pageRes, err := b.ReadPage(ctx, BrowserReadPageRequest{
+		actCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		pageRes, err := b.ReadPage(actCtx, BrowserReadPageRequest{
 			CDPURL:                req.CDPURL,
 			TargetID:              tid,
 			Selector:              req.Selector,
@@ -2432,28 +2462,42 @@ func (b *nativeCDPBackend) HandleAction(ctx context.Context, req BrowserCDPReque
 		}, nil, nil
 
 	case "screenshot":
-		return b.handleCDPScreenshot(ctx, ts, browserName, target, req)
+		actCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		return b.handleCDPScreenshot(actCtx, ts, browserName, target, req)
 
 	case "click":
-		return b.handleCDPClick(ctx, ts, browserName, target, req)
+		actCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		return b.handleCDPClick(actCtx, ts, browserName, target, req)
 
 	case "fill":
-		return b.handleCDPFill(ctx, ts, browserName, target, req)
+		actCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		return b.handleCDPFill(actCtx, ts, browserName, target, req)
 
 	case "type":
-		return b.handleCDPType(ctx, ts, browserName, target, req)
+		actCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		return b.handleCDPType(actCtx, ts, browserName, target, req)
 
 	case "press_key":
-		return b.handleCDPPressKey(ctx, ts, browserName, target, req)
+		actCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		return b.handleCDPPressKey(actCtx, ts, browserName, target, req)
 
 	case "wait_for":
 		return b.handleCDPWaitFor(ctx, ts, browserName, target, req)
 
 	case "set_files":
-		return b.handleCDPSetFiles(ctx, ts, browserName, target, req)
+		actCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		return b.handleCDPSetFiles(actCtx, ts, browserName, target, req)
 
 	case "emulate":
-		return b.handleCDPEmulate(ctx, ts, browserName, target, req)
+		actCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		return b.handleCDPEmulate(actCtx, ts, browserName, target, req)
 
 	case "send":
 		method := strings.TrimSpace(req.CDPMethod)
@@ -2463,7 +2507,9 @@ func (b *nativeCDPBackend) HandleAction(ctx context.Context, req BrowserCDPReque
 		if blockedRawCDPMethods[strings.ToLower(method)] {
 			return BrowserCDPResult{}, nil, fmt.Errorf("CDP method %q is blocked by privacy policy (cookie reading/injection is disabled)", method)
 		}
-		raw, err := ts.call(ctx, method, req.CDPParams)
+		sendCtx, cancel := withCDPActionTimeout(ctx, req.TimeoutMS, 100, maxCDPEvalTimeoutMs)
+		defer cancel()
+		raw, err := ts.call(sendCtx, method, req.CDPParams)
 		if err != nil {
 			return BrowserCDPResult{}, nil, err
 		}
@@ -2514,18 +2560,19 @@ func (b *nativeCDPBackend) handleCDPScreenshot(ctx context.Context, ts *cdpTarge
 		return BrowserCDPResult{}, nil, fmt.Errorf("invalid screenshot format %q; expected 'png' or 'jpeg'", req.Format)
 	}
 
+	jpegQuality := req.Quality
+	if jpegQuality <= 0 {
+		jpegQuality = defaultJPEGQuality
+	}
+	if jpegQuality > 100 {
+		jpegQuality = 100
+	}
+
 	params := map[string]any{
 		"format": format,
 	}
 	if format == "jpeg" {
-		q := req.Quality
-		if q <= 0 {
-			q = 85
-		}
-		if q > 100 {
-			q = 100
-		}
-		params["quality"] = q
+		params["quality"] = jpegQuality
 	}
 	if req.FullPage {
 		params["captureBeyondViewport"] = true
@@ -2580,11 +2627,8 @@ func (b *nativeCDPBackend) handleCDPScreenshot(ctx context.Context, ts *cdpTarge
 	if err != nil {
 		return BrowserCDPResult{}, nil, fmt.Errorf("decode CDP screenshot base64: %w", err)
 	}
-	w, h := 0, 0
-	if cfg, _, err := image.DecodeConfig(bytes.NewReader(imgBytes)); err == nil {
-		w, h = cfg.Width, cfg.Height
-	}
 
+	// Preserve full resolution on disk when output_path or save_temp is requested.
 	savedPath := ""
 	if outPath := strings.TrimSpace(req.OutputPath); outPath != "" {
 		safe, err := validateSafeCDPOutputPath(outPath)
@@ -2617,6 +2661,17 @@ func (b *nativeCDPBackend) handleCDPScreenshot(ctx context.Context, ts *cdpTarge
 		savedPath = f.Name()
 	}
 
+	// Downscale oversized inline screenshots (default max_dim=1280; 0 disables)
+	// so multi-screenshot contexts stay compact even when output_path is set.
+	maxDim := defaultCDPScreenshotMaxDim
+	if req.MaxDim != nil {
+		maxDim = *req.MaxDim
+	}
+	inlineBytes, inlineB64, w, h, err := downscaleCDPScreenshotInline(imgBytes, shotResp.Data, format, jpegQuality, maxDim)
+	if err != nil {
+		return BrowserCDPResult{}, nil, err
+	}
+
 	mimeType := "image/" + format
 	res := BrowserCDPResult{
 		Action:      "screenshot",
@@ -2628,10 +2683,57 @@ func (b *nativeCDPBackend) handleCDPScreenshot(ctx context.Context, ts *cdpTarge
 		ImageWidth:  w,
 		ImageHeight: h,
 		MimeType:    mimeType,
-		Bytes:       len(imgBytes),
+		Bytes:       len(inlineBytes),
 		SavedPath:   savedPath,
 	}
-	return res, []imageContent{{Data: shotResp.Data, MimeType: mimeType}}, nil
+	return res, []imageContent{{Data: inlineB64, MimeType: mimeType}}, nil
+}
+
+func downscaleCDPScreenshotInline(rawBytes []byte, rawB64, format string, jpegQuality, maxDim int) ([]byte, string, int, int, error) {
+	origW, origH := 0, 0
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(rawBytes)); err == nil {
+		origW, origH = cfg.Width, cfg.Height
+	}
+	if maxDim <= 0 || origW <= 0 || origH <= 0 {
+		return rawBytes, rawB64, origW, origH, nil
+	}
+	longest := origW
+	if origH > longest {
+		longest = origH
+	}
+	if longest <= maxDim {
+		return rawBytes, rawB64, origW, origH, nil
+	}
+
+	srcImg, _, err := image.Decode(bytes.NewReader(rawBytes))
+	if err != nil {
+		return rawBytes, rawB64, origW, origH, nil
+	}
+	ratio := float64(maxDim) / float64(longest)
+	dstW := maxInt(1, int(math.Round(float64(origW)*ratio)))
+	dstH := maxInt(1, int(math.Round(float64(origH)*ratio)))
+	resized := resizeBilinear(srcImg, srcImg.Bounds(), dstW, dstH)
+
+	var buf bytes.Buffer
+	if format == "jpeg" {
+		q := jpegQuality
+		if q <= 0 {
+			q = defaultJPEGQuality
+		}
+		if q > 100 {
+			q = 100
+		}
+		if err := jpeg.Encode(&buf, resized, &jpeg.Options{Quality: q}); err != nil {
+			return nil, "", 0, 0, fmt.Errorf("encode resized CDP jpeg screenshot: %w", err)
+		}
+	} else {
+		enc := png.Encoder{CompressionLevel: png.BestSpeed}
+		if err := enc.Encode(&buf, resized); err != nil {
+			return nil, "", 0, 0, fmt.Errorf("encode resized CDP png screenshot: %w", err)
+		}
+	}
+	out := buf.Bytes()
+	return out, base64.StdEncoding.EncodeToString(out), dstW, dstH, nil
 }
 
 func validateSafeCDPOutputPath(raw string) (string, error) {
@@ -2998,6 +3100,8 @@ func (b *nativeCDPBackend) handleCDPWaitFor(ctx context.Context, ts *cdpTargetSe
 	timeout := time.Duration(clampCDPInt(req.TimeoutMS, 100, maxCDPWaitTimeout, defaultCDPWaitTimeout)) * time.Millisecond
 	start := time.Now()
 	deadline := start.Add(timeout)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 
 	selJSON, _ := json.Marshal(sel)
 	textJSON, _ := json.Marshal(strings.ToLower(wantText))
@@ -3022,7 +3126,7 @@ func (b *nativeCDPBackend) handleCDPWaitFor(ctx context.Context, ts *cdpTargetSe
 	})()`, string(selJSON), string(textJSON), string(stateJSON))
 
 	for {
-		_, val, _, _, _, err := b.evalInCDPSession(ctx, ts, checkJS, 256)
+		_, val, _, _, _, err := b.evalInCDPSession(waitCtx, ts, checkJS, 256)
 		if err == nil {
 			if matched, ok := val.(bool); ok && matched {
 				return BrowserCDPResult{
@@ -3042,6 +3146,8 @@ func (b *nativeCDPBackend) handleCDPWaitFor(ctx context.Context, ts *cdpTargetSe
 		select {
 		case <-ctx.Done():
 			return BrowserCDPResult{}, nil, ctx.Err()
+		case <-waitCtx.Done():
+			return BrowserCDPResult{}, nil, fmt.Errorf("timed out after %dms waiting for selector=%q text=%q state=%q", timeout.Milliseconds(), sel, wantText, state)
 		case <-time.After(120 * time.Millisecond):
 		}
 	}

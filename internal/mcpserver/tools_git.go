@@ -109,60 +109,38 @@ func gitText(ctx context.Context, ws Workspace, args ...string) (string, error) 
 func (s *Server) registerGitTools() {
 	s.addTool(ToolDef{
 		Name:        "git_status",
-		Description: "Inspect Git branch, upstream ahead/behind counts, and staged/unstaged/untracked file changes in the workspace.",
+		Description: "Show Git branch, ahead/behind counts, and changed/untracked files.",
 		InputSchema: objectSchema(workspaceTargetProps()),
 		Annotations: readOnlyAnnotations("Git Status"),
 	}, s.toolGitStatus)
 
 	s.addTool(ToolDef{
 		Name:        "git_diff",
-		Description: "View unified Git diff of unstaged changes, staged changes, or changes against a base ref.",
+		Description: "Show unified Git diff (unstaged, staged, or vs base ref).",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"staged": {
-				Type:        "boolean",
-				Description: "Show staged (--cached) changes instead of unstaged working tree changes.",
-			},
-			"base": {
-				Type:        "string",
-				Description: "Optional commit or branch ref to diff against (e.g. 'HEAD~1' or 'main').",
-			},
-			"path": {
-				Type:        "string",
-				Description: "Optional workspace-relative file or directory path filter.",
-			},
+			"staged": {Type: "boolean", Description: "Show staged (--cached) changes."},
+			"base":   {Type: "string", Description: "Base ref to diff against (e.g. 'HEAD~1', 'main')."},
+			"path":   {Type: "string", Description: "Relative file/dir filter."},
 		})),
 		Annotations: readOnlyAnnotations("Git Diff"),
 	}, s.toolGitDiff)
 
 	s.addTool(ToolDef{
 		Name:        "git_log",
-		Description: "View recent Git commit history in the workspace.",
+		Description: "Show recent Git commit history.",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"limit": {
-				Type:        "integer",
-				Description: "Maximum commits to return (default 20, max 100).",
-			},
-			"path": {
-				Type:        "string",
-				Description: "Optional workspace-relative file or directory path filter.",
-			},
+			"limit": {Type: "integer", Description: "Max commits (default 20, max 100)."},
+			"path":  {Type: "string", Description: "Relative file/dir filter."},
 		})),
 		Annotations: readOnlyAnnotations("Git Log"),
 	}, s.toolGitLog)
 
 	s.addTool(ToolDef{
 		Name:        "git_commit",
-		Description: "Stage specified workspace files (if paths provided) and create a Git commit with the given message.",
+		Description: "Stage optional paths and create a Git commit.",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"message": {
-				Type:        "string",
-				Description: "Commit message.",
-			},
-			"paths": {
-				Type:        "array",
-				Description: "Optional list of workspace-relative paths to stage before committing. Omit to commit already-staged changes.",
-				Items:       &JSONSchema{Type: "string"},
-			},
+			"message": {Type: "string", Description: "Commit message."},
+			"paths":   {Type: "array", Description: "Relative paths to stage (omit for already-staged).", Items: &JSONSchema{Type: "string"}},
 		}), "message"),
 		Annotations: mutatingAnnotations("Git Commit", false, false),
 	}, s.toolGitCommit)

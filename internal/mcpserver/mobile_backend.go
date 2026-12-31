@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/draw"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -3593,12 +3594,8 @@ func resizeBilinear(src image.Image, srcRect image.Rectangle, dstW, dstH int) *i
 	case *image.RGBA:
 		pix, stride, minX, minY = s.Pix, s.Stride, s.Rect.Min.X, s.Rect.Min.Y
 	default:
-		tmp := image.NewNRGBA(image.Rect(0, 0, srcW, srcH))
-		for y := 0; y < srcH; y++ {
-			for x := 0; x < srcW; x++ {
-				tmp.Set(x, y, src.At(srcRect.Min.X+x, srcRect.Min.Y+y))
-			}
-		}
+		tmp := image.NewRGBA(image.Rect(0, 0, srcW, srcH))
+		draw.Draw(tmp, tmp.Bounds(), src, srcRect.Min, draw.Src)
 		pix, stride, minX, minY = tmp.Pix, tmp.Stride, 0, 0
 		srcRect = tmp.Rect
 	}

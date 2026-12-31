@@ -25,54 +25,24 @@ func (s *Server) registerBatchTool() {
 	// Keep the schema compact so LLM constrained decoding compilers (such as
 	// Gemini's FunctionDeclaration FSA) compile tools/list instantaneously
 	// without combinatorial state explosion.
+	const cuaRunStepsDoc = `
+• ui_list_windows/ui_inspect/ui_screenshot: {"window_id","title_contains","web_only","engine":"auto|screencapturekit|screencapture","save_temp":false,"output_path","annotate"}
+• ui_act: {"action":"press|move|drag|scroll|type|key|wait|...","ref":"s1:e1","from_x","from_y","to_x","to_y","steps":4,"unit":"line|pixel","coord_space":"window|image|percent|fraction","key":"enter|escape|tab","on_occluded":"raise|error|warn","wait_ms":500,"wait_for":"stable|change|settle"}
+• browser_read_page/browser_eval/browser_tab/browser_cdp: {"action","backend","cdp_url","target_id","tab_id","selector","script","quality":85,"max_dim":1280,"timeout_ms"}
+• mobile_list_devices/mobile_inspect/mobile_screenshot: {"device_id","include_image":true,"ocr":false,"save_format":"png|jpeg","output_path","sample_points","detect_visual"}
+• mobile_act: {"action":"tap|swipe|type|key|wait|status|keep_awake|...","ref":"s1:e1|v1|t1","ocr_text","wait_for_ocr","method":"auto|paste|keystrokes|ime","key":"back|wakeup","enable":true,"wait_ms":500}`
+
 	var desc string
 	if s.cfg.ComputerUseOnly {
-		desc = `Execute an ordered pipeline of macOS/Windows desktop and Android/iOS mobile Computer Use steps in ONE call (up to 25 steps), halting automatically on failure unless continue_on_error=true. Pass each step's arguments via an inline "arguments" object (preferred) or "args_json" string, and optionally share common fields via top-level "defaults", sleep between steps with "step_delay_ms" (0-5000), or keep desktop focus across foreground ui_act steps with "hold_focus": true.
-Available step tools and their arguments:
-• ui_list_windows: {"app":"Safari","include_offscreen":false,"include_floating":false}
-• ui_inspect: {"scope":"window|menubar|dock","window_id":123,"title_contains":"Inbox","app":"Safari","query":"Save","roles":["textarea","textfield","button"],"interactive_only":false,"web_only":false,"role_root":"AXWebArea|dialog","root_ref":"s1:e42","max_depth":14,"max_nodes":200,"max_text_length":180}
-• ui_screenshot: {"window_id":123,"title_contains":"Inbox","app":"Safari","web_only":false,"engine":"auto|screencapturekit|screencapture","save_temp":false,"output_path":"/tmp/shot.png","annotate":false,"max_dim":1280,"format":"png"}
-• ui_act: {"action":"press|set_value|move_window|resize_window|minimize_window|unminimize_window|close_window|open_app|quit_app|click|double_click|right_click|move|drag|scroll|type|hotkey|key|menu|focus|activate|raise|wait","ref":"s1:e1","window_id":123,"title_contains":"Inbox","x":100,"y":200,"dx":0,"dy":-6,"steps":4,"unit":"line|pixel","width":900,"height":700,"coord_space":"window|image|screen|percent|fraction","text":"...","keys":["cmd","l"],"key":"enter|escape|tab|backspace|space|up|down|left|right|home|end|pageup|pagedown","background":true,"activate":false,"on_occluded":"raise|error|warn","restore_focus":true,"wait_ms":500,"wait_for":"stable|change|settle","timeout_ms":5000,"poll_ms":180,"verify_change":false,"fallback_foreground":false,"inspect_after":false,"screenshot_after":false}
-• browser_read_page: {"browser":"Google Chrome|Safari|Arc|...","backend":"auto|applescript|cdp","cdp_url":"http://127.0.0.1:9222","target_id":"...","window_id":122408,"browser_window_id":"93001297","window_index":1,"tab_id":"93001301","tab_index":1,"url_contains":"...","title_contains":"...","expected_url_contains":"...","selector":"main","format":"text|markdown|html","max_chars":32000,"offset":0,"include_links":false,"list_tabs":false}
-• browser_eval: {"script":"return document.title;","browser":"Google Chrome|Safari|...","backend":"auto|applescript|cdp","cdp_url":"http://127.0.0.1:9222","target_id":"...","window_id":122408,"browser_window_id":"93001297","tab_id":"93001301","url_contains":"...","expected_url_contains":"...","allow_active_tab":false,"max_chars":32000}
-• browser_tab: {"action":"open|activate|navigate|reload|back|forward|close","url":"https://...","browser":"Google Chrome|Safari|...","backend":"auto|applescript|cdp","cdp_url":"http://127.0.0.1:9222","target_id":"...","window_id":122408,"browser_window_id":"93001297","tab_id":"93001301","url_contains":"...","expected_url_contains":"...","active":true,"ignore_cache":false,"wait_until":"load|domcontentloaded|none","allow_active_tab":false}
-• browser_cdp: {"action":"status|connect|launch|close_browser|targets|attach|console|network|eval|read_page|screenshot|click|fill|type|press_key|wait_for|set_files|emulate|send","cdp_url":"http://127.0.0.1:9222","browser":"chrome|edge|brave|chromium","headless":false,"target_id":"...","url_contains":"...","level":"error","failed_only":false,"request_id":"...","include_body":false,"script":"...","selector":"...","text":"...","key":"Enter","files":["/abs/path"],"width":1280,"height":800,"full_page":false,"cdp_method":"...","cdp_params":{}}
-• mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
-• mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false,"ocr_fallback":false}
-• mobile_screenshot: {"device_id":"...","platform":"android|ios","include_image":true,"ocr":false,"ocr_languages":["zh-Hans","en-US"],"annotate":false,"detect_visual":false,"min_round":0.7,"grid":false,"grid_step":100,"save_temp":false,"output_path":"/tmp/frame.png","save_format":"png|jpeg","coord_space":"device|percent|fraction","sample_points":[{"name":"tab","x":50,"y":95}],"find_colors":[{"name":"badge","hex":"#FF3B30","region":{"x":0,"y":0,"width":50,"height":20,"coord_space":"percent"}}],"region":{"x":0,"y":0,"width":100,"height":50,"coord_space":"percent"},"max_dim":1280,"format":"png|jpeg"}
-• mobile_act: {"action":"tap|double_tap|long_press|swipe|touch_down|touch_move|touch_up|touch_cancel|touch_path|pinch|type|key|launch_app|terminate_app|open_url|wait|status|keep_awake","device_id":"...","ref":"s1:e1|v1|t1","selector":"text=Submit","until_selector":"text=Settings","ocr_text":"Submit","wait_for_ocr":"Done","x":100,"y":200,"from_x":50,"from_y":80,"to_x":50,"to_y":20,"dx":5,"dy":-3,"pointer_id":0,"points":[{"x":100,"y":200,"duration_ms":200}],"hold_end_ms":120,"wait_ms":500,"wait_for":"stable|change|settle","coord_space":"device|image|percent|fraction","direction":"up|down|left|right","text":"...","method":"auto|paste|keystrokes|ime","key":"home|back|enter|wakeup","enable":true,"app":"...","url":"...","inspect_after":false,"screenshot_after":false,"screenshot_grid":false,"screenshot_format":"jpeg"}`
+		desc = `Run up to 25 Computer Use steps sequentially (halts on error unless continue_on_error=true). Pass "arguments" (or "args_json"), optional "defaults", "step_delay_ms" (0-5000), "hold_focus":true.` + cuaRunStepsDoc
 	} else {
-		desc = `Execute an ordered pipeline of GBX coding operations in ONE call (up to 25 steps), halting automatically on failure or non-zero command exit unless continue_on_error=true. Pass each step's arguments via an inline "arguments" object (preferred) or "args_json" string, and optionally share common fields via top-level "defaults", sleep between steps with "step_delay_ms" (0-5000), or keep desktop focus across foreground ui_act steps with "hold_focus": true.
-Available step tools and their arguments (all coding tools accept optional "workspace" and "worktree"):
-• workspace_list: {}
-• workspace_add: {"path":"/abs/dir","as_root":true}
-• list_dir: {"path":"subdir"}
-• search_code: {"query":"text","mode":"content|files","path":"subdir","regex":false,"limit":50}
-• read_file: {"path":"file.go","start_line":1,"end_line":200} or {"paths":["a.go","b.go"]}
-• edit_file: {"path":"file.go","old_string":"...","new_string":"...","replace_all":false,"expected_hash":"..."}
-• write_file: {"path":"file.go","content":"...","overwrite":true,"expected_hash":"..."}
-• git_status: {}
-• git_diff: {"staged":false,"base":"HEAD","path":"file.go"}
-• git_log: {"limit":20,"path":"file.go"}
-• git_commit: {"message":"feat: ...","paths":["a.go"]}
-• worktree_create / worktree_merge / worktree_remove: {"name":"fix-slug","force":false}
-• worktree_list: {}
-• run_command: {"command":"go test ./...","cwd":"subdir","timeout_seconds":60}`
+		desc = `Run up to 25 steps sequentially (halts on error unless continue_on_error=true). Pass "arguments" (or "args_json"), optional "defaults", "step_delay_ms" (0-5000), "hold_focus":true.
+Coding (optional "workspace","worktree"): workspace_list/add, list_dir, search_code, read_file, git_status/diff/log/commit, worktree_*, run_command
+• edit_file: {"path","old_string","new_string","expected_hash"}
+• write_file: {"path","content","overwrite","expected_hash"}`
 
 		if s.cfg.EnableComputerUse {
-			desc += `
-• ui_list_windows: {"app":"Safari","include_offscreen":false,"include_floating":false}
-• ui_inspect: {"scope":"window|menubar|dock","window_id":123,"title_contains":"Inbox","app":"Safari","query":"Save","roles":["textarea","textfield","button"],"interactive_only":false,"web_only":false,"role_root":"AXWebArea|dialog","root_ref":"s1:e42","max_depth":14,"max_nodes":200,"max_text_length":180}
-• ui_screenshot: {"window_id":123,"title_contains":"Inbox","app":"Safari","web_only":false,"engine":"auto|screencapturekit|screencapture","save_temp":false,"output_path":"/tmp/shot.png","annotate":false,"max_dim":1280,"format":"png"}
-• ui_act: {"action":"press|set_value|move_window|resize_window|minimize_window|unminimize_window|close_window|open_app|quit_app|click|double_click|right_click|move|drag|scroll|type|hotkey|key|menu|focus|activate|raise|wait","ref":"s1:e1","window_id":123,"title_contains":"Inbox","x":100,"y":200,"dx":0,"dy":-6,"steps":4,"unit":"line|pixel","width":900,"height":700,"coord_space":"window|image|screen|percent|fraction","text":"...","keys":["cmd","l"],"key":"enter|escape|tab|backspace|space|up|down|left|right|home|end|pageup|pagedown","background":true,"activate":false,"on_occluded":"raise|error|warn","restore_focus":true,"wait_ms":500,"wait_for":"stable|change|settle","timeout_ms":5000,"poll_ms":180,"verify_change":false,"fallback_foreground":false,"inspect_after":false,"screenshot_after":false}
-• browser_read_page: {"browser":"Google Chrome|Safari|Arc|...","backend":"auto|applescript|cdp","cdp_url":"http://127.0.0.1:9222","target_id":"...","window_id":122408,"browser_window_id":"93001297","window_index":1,"tab_id":"93001301","tab_index":1,"url_contains":"...","title_contains":"...","expected_url_contains":"...","selector":"main","format":"text|markdown|html","max_chars":32000,"offset":0,"include_links":false,"list_tabs":false}
-• browser_eval: {"script":"return document.title;","browser":"Google Chrome|Safari|...","backend":"auto|applescript|cdp","cdp_url":"http://127.0.0.1:9222","target_id":"...","window_id":122408,"browser_window_id":"93001297","tab_id":"93001301","url_contains":"...","expected_url_contains":"...","allow_active_tab":false,"max_chars":32000}
-• browser_tab: {"action":"open|activate|navigate|reload|back|forward|close","url":"https://...","browser":"Google Chrome|Safari|...","backend":"auto|applescript|cdp","cdp_url":"http://127.0.0.1:9222","target_id":"...","window_id":122408,"browser_window_id":"93001297","tab_id":"93001301","url_contains":"...","expected_url_contains":"...","active":true,"ignore_cache":false,"wait_until":"load|domcontentloaded|none","allow_active_tab":false}
-• browser_cdp: {"action":"status|connect|launch|close_browser|targets|attach|console|network|eval|read_page|screenshot|click|fill|type|press_key|wait_for|set_files|emulate|send","cdp_url":"http://127.0.0.1:9222","browser":"chrome|edge|brave|chromium","headless":false,"target_id":"...","url_contains":"...","level":"error","failed_only":false,"request_id":"...","include_body":false,"script":"...","selector":"...","text":"...","key":"Enter","files":["/abs/path"],"width":1280,"height":800,"full_page":false,"cdp_method":"...","cdp_params":{}}
-• mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
-• mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false,"ocr_fallback":false}
-• mobile_screenshot: {"device_id":"...","platform":"android|ios","include_image":true,"ocr":false,"ocr_languages":["zh-Hans","en-US"],"annotate":false,"detect_visual":false,"min_round":0.7,"grid":false,"grid_step":100,"save_temp":false,"output_path":"/tmp/frame.png","save_format":"png|jpeg","coord_space":"device|percent|fraction","sample_points":[{"name":"tab","x":50,"y":95}],"find_colors":[{"name":"badge","hex":"#FF3B30","region":{"x":0,"y":0,"width":50,"height":20,"coord_space":"percent"}}],"region":{"x":0,"y":0,"width":100,"height":50,"coord_space":"percent"},"max_dim":1280,"format":"png|jpeg"}
-• mobile_act: {"action":"tap|double_tap|long_press|swipe|touch_down|touch_move|touch_up|touch_cancel|touch_path|pinch|type|key|launch_app|terminate_app|open_url|wait|status|keep_awake","device_id":"...","ref":"s1:e1|v1|t1","selector":"text=Submit","until_selector":"text=Settings","ocr_text":"Submit","wait_for_ocr":"Done","x":100,"y":200,"from_x":50,"from_y":80,"to_x":50,"to_y":20,"dx":5,"dy":-3,"pointer_id":0,"points":[{"x":100,"y":200,"duration_ms":200}],"hold_end_ms":120,"wait_ms":500,"wait_for":"stable|change|settle","coord_space":"device|image|percent|fraction","direction":"up|down|left|right","text":"...","method":"auto|paste|keystrokes|ime","key":"home|back|enter|wakeup","enable":true,"app":"...","url":"...","inspect_after":false,"screenshot_after":false,"screenshot_grid":false,"screenshot_format":"jpeg"}`
+			desc += cuaRunStepsDoc
 		}
 	}
 
@@ -82,43 +52,21 @@ Available step tools and their arguments (all coding tools accept optional "work
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"steps": {
 				Type:        "array",
-				Description: "Ordered list of tool steps to execute sequentially.",
+				Description: "Steps to run.",
 				Items: &JSONSchema{
 					Type: "object",
 					Properties: map[string]JSONSchema{
-						"tool": {
-							Type:        "string",
-							Description: "Tool name to execute.",
-							Enum:        allowedNames,
-						},
-						"arguments": {
-							Type:        "object",
-							Description: "Argument object for this tool (shorthand alternative to args_json; avoids double-escaping JSON strings).",
-						},
-						"args_json": {
-							Type:        "string",
-							Description: "JSON object string of arguments for this tool (alternative to arguments; use \"{}\" when no arguments are needed).",
-						},
-						"continue_on_error": {
-							Type:        "boolean",
-							Description: "Keep running remaining steps even if this step fails (default false).",
-						},
+						"tool":              {Type: "string", Enum: allowedNames},
+						"arguments":         {Type: "object", Description: "Step args object."},
+						"args_json":         {Type: "string", Description: "JSON args string."},
+						"continue_on_error": {Type: "boolean"},
 					},
 					Required: []string{"tool"},
 				},
 			},
-			"defaults": {
-				Type:        "object",
-				Description: "Optional default argument values (e.g. device_id, coord_space, window_id, app, workspace, worktree) merged into each step whose tool accepts the key, unless overridden by the step.",
-			},
-			"step_delay_ms": {
-				Type:        "integer",
-				Description: "Optional delay in milliseconds (0-5000) to pause between consecutive executed steps.",
-			},
-			"hold_focus": {
-				Type:        "boolean",
-				Description: "When true, suppresses intermediate restore_focus on ui_act steps (passing restore_focus=false) and restores focus once on the final ui_act step (restore_focus=true) to avoid focus thrashing.",
-			},
+			"defaults":      {Type: "object", Description: "Shared default args."},
+			"step_delay_ms": {Type: "integer", Description: "0-5000 ms."},
+			"hold_focus":    {Type: "boolean", Description: "Restore focus once at end."},
 		}, "steps"),
 		Annotations: mutatingAnnotations("Run Batch Pipeline", !s.cfg.DisableExec || s.cfg.EnableComputerUse, false),
 	}, s.toolRunBatch)
@@ -135,37 +83,18 @@ Available step tools and their arguments (all coding tools accept optional "work
 	}
 	s.readOnlyTools = readOnly
 
+	const cuaReadStepsDoc = `
+• ui_list_windows/ui_inspect/ui_screenshot/browser_read_page: {"window_id","title_contains","web_only","selector","list_tabs"}
+• mobile_list_devices/mobile_inspect/mobile_screenshot: {"device_id","include_image":true,"save_format":"png|jpeg","sample_points","ocr"}`
+
 	var readDesc string
 	if s.cfg.ComputerUseOnly {
-		readDesc = `Run several read-only macOS/Windows desktop or Android/iOS mobile inspection steps in ONE call (up to 25) without modifying anything. Only read-only UI/mobile tools are accepted; use run_batch for ui_act or mobile_act actions. Pass each step's arguments via an inline "arguments" object (preferred) or "args_json" string, and optionally share common fields via top-level "defaults" or pause between steps with "step_delay_ms" (0-5000).
-Step tools and their arguments:
-• ui_list_windows: {"app":"Safari","include_offscreen":false,"include_floating":false}
-• ui_inspect: {"scope":"window|menubar|dock","window_id":123,"title_contains":"Inbox","app":"Safari","query":"Save","roles":["textarea","textfield","button"],"interactive_only":false,"web_only":false,"role_root":"AXWebArea|dialog","root_ref":"s1:e42","max_text_length":180}
-• ui_screenshot: {"window_id":123,"title_contains":"Inbox","app":"Safari","web_only":false,"engine":"auto|screencapturekit|screencapture","save_temp":false,"output_path":"/tmp/shot.png","annotate":false,"max_dim":1280,"format":"png"}
-• browser_read_page: {"browser":"Google Chrome|Safari|Arc|...","backend":"auto|applescript|cdp","cdp_url":"http://127.0.0.1:9222","target_id":"...","window_id":122408,"browser_window_id":"93001297","window_index":1,"tab_id":"93001301","tab_index":1,"url_contains":"...","title_contains":"...","expected_url_contains":"...","selector":"main","format":"text|markdown|html","max_chars":32000,"offset":0,"include_links":false,"list_tabs":false}
-• mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
-• mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false,"ocr_fallback":false}
-• mobile_screenshot: {"device_id":"...","platform":"android|ios","include_image":true,"ocr":false,"ocr_languages":["zh-Hans","en-US"],"annotate":false,"detect_visual":false,"grid":false,"grid_step":100,"save_temp":false,"output_path":"/tmp/frame.png","save_format":"png|jpeg","coord_space":"device|percent|fraction","sample_points":[{"name":"tab","x":50,"y":95}],"region":{"x":0,"y":0,"width":100,"height":50,"coord_space":"percent"},"max_dim":1280,"format":"png|jpeg"}`
+		readDesc = `Run up to 25 read-only Computer Use steps sequentially. Pass "arguments" (or "args_json"), optional "defaults", "step_delay_ms" (0-5000).` + cuaReadStepsDoc
 	} else {
-		readDesc = `Run several read-only inspection steps in ONE call (up to 25) without modifying anything. Only read-only tools are accepted; use run_batch for edits, commits, worktree changes, or commands. Pass each step's arguments via an inline "arguments" object (preferred) or "args_json" string, and optionally share common fields via top-level "defaults" or pause between steps with "step_delay_ms" (0-5000).
-Step tools and their arguments (all coding tools accept optional "workspace" and "worktree"):
-• workspace_list: {}
-• list_dir: {"path":"subdir"}
-• search_code: {"query":"text","mode":"content|files","path":"subdir","regex":false,"limit":50}
-• read_file: {"path":"file.go","start_line":1,"end_line":200} or {"paths":["a.go","b.go"]}
-• git_status: {}
-• git_diff: {"staged":false,"base":"HEAD","path":"file.go"}
-• git_log: {"limit":20,"path":"file.go"}
-• worktree_list: {}`
+		readDesc = `Run up to 25 read-only steps sequentially. Pass "arguments" (or "args_json"), optional "defaults", "step_delay_ms" (0-5000).
+Coding (optional "workspace","worktree"): workspace_list, list_dir, search_code, read_file, git_status, git_diff, git_log, worktree_list.`
 		if s.cfg.EnableComputerUse {
-			readDesc += `
-• ui_list_windows: {"app":"Safari","include_offscreen":false,"include_floating":false}
-• ui_inspect: {"scope":"window|menubar|dock","window_id":123,"title_contains":"Inbox","app":"Safari","query":"Save","roles":["textarea","textfield","button"],"interactive_only":false,"web_only":false,"role_root":"AXWebArea|dialog","root_ref":"s1:e42","max_text_length":180}
-• ui_screenshot: {"window_id":123,"title_contains":"Inbox","app":"Safari","web_only":false,"engine":"auto|screencapturekit|screencapture","save_temp":false,"output_path":"/tmp/shot.png","annotate":false,"max_dim":1280,"format":"png"}
-• browser_read_page: {"browser":"Google Chrome|Safari|Arc|...","backend":"auto|applescript|cdp","cdp_url":"http://127.0.0.1:9222","target_id":"...","window_id":122408,"browser_window_id":"93001297","window_index":1,"tab_id":"93001301","tab_index":1,"url_contains":"...","title_contains":"...","expected_url_contains":"...","selector":"main","format":"text|markdown|html","max_chars":32000,"offset":0,"include_links":false,"list_tabs":false}
-• mobile_list_devices: {"platform":"all|android|ios","include_offline":false}
-• mobile_inspect: {"device_id":"...","platform":"android|ios","query":"Settings","interactive_only":false,"ocr_fallback":false}
-• mobile_screenshot: {"device_id":"...","platform":"android|ios","include_image":true,"ocr":false,"ocr_languages":["zh-Hans","en-US"],"annotate":false,"detect_visual":false,"grid":false,"grid_step":100,"save_temp":false,"output_path":"/tmp/frame.png","save_format":"png|jpeg","coord_space":"device|percent|fraction","sample_points":[{"name":"tab","x":50,"y":95}],"region":{"x":0,"y":0,"width":100,"height":50,"coord_space":"percent"},"max_dim":1280,"format":"png|jpeg"}`
+			readDesc += cuaReadStepsDoc
 		}
 	}
 
@@ -175,39 +104,20 @@ Step tools and their arguments (all coding tools accept optional "workspace" and
 		InputSchema: objectSchema(map[string]JSONSchema{
 			"steps": {
 				Type:        "array",
-				Description: "Ordered list of read-only tool steps to execute sequentially.",
+				Description: "Read-only steps.",
 				Items: &JSONSchema{
 					Type: "object",
 					Properties: map[string]JSONSchema{
-						"tool": {
-							Type:        "string",
-							Description: "Read-only tool name to execute.",
-							Enum:        readNames,
-						},
-						"arguments": {
-							Type:        "object",
-							Description: "Argument object for this tool (shorthand alternative to args_json; avoids double-escaping JSON strings).",
-						},
-						"args_json": {
-							Type:        "string",
-							Description: "JSON object string of arguments for this tool (alternative to arguments; use \"{}\" when no arguments are needed).",
-						},
-						"continue_on_error": {
-							Type:        "boolean",
-							Description: "Keep running remaining steps even if this step fails (default false).",
-						},
+						"tool":              {Type: "string", Enum: readNames},
+						"arguments":         {Type: "object", Description: "Step args object."},
+						"args_json":         {Type: "string", Description: "JSON args string."},
+						"continue_on_error": {Type: "boolean"},
 					},
 					Required: []string{"tool"},
 				},
 			},
-			"defaults": {
-				Type:        "object",
-				Description: "Optional default argument values (e.g. device_id, coord_space, window_id, app, workspace, worktree) merged into each step whose tool accepts the key, unless overridden by the step.",
-			},
-			"step_delay_ms": {
-				Type:        "integer",
-				Description: "Optional delay in milliseconds (0-5000) to pause between consecutive executed steps.",
-			},
+			"defaults":      {Type: "object", Description: "Shared default args."},
+			"step_delay_ms": {Type: "integer", Description: "0-5000 ms."},
 		}, "steps"),
 		Annotations: readOnlyAnnotations("Read Batch"),
 	}, s.toolReadBatch)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 )
@@ -15,7 +16,52 @@ const (
 	maxBrowserMaxChars       = 200000
 	maxBrowserSelectorLength = 1024
 	maxBrowserScriptLength   = 65536
+	defaultJPEGQuality       = 85
 )
+
+// normalizeJPEGQualityInt normalizes JPEG quality expressed either as a 1..100
+// number or a 0..1 fraction (0 < q <= 1 -> int(math.Round(q*100))). Positive
+// values are clamped to 1..100; nil/non-positive/non-finite fall back to defaultQ.
+func normalizeJPEGQualityInt(raw *float64, defaultQ int) int {
+	if raw == nil {
+		return defaultQ
+	}
+	q := *raw
+	if math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 {
+		return defaultQ
+	}
+	var scaled int
+	if q <= 1 {
+		scaled = int(math.Round(q * 100))
+	} else {
+		scaled = int(math.Round(q))
+	}
+	if scaled < 1 {
+		return 1
+	}
+	if scaled > 100 {
+		return 100
+	}
+	return scaled
+}
+
+// normalizeJPEGQualityFloat normalizes JPEG quality to 0.01..1.0 for helpers
+// expecting unit-interval quality (accepting either 0..1 floats or 1..100 numbers).
+func normalizeJPEGQualityFloat(q float64) float64 {
+	if math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 {
+		return float64(defaultJPEGQuality) / 100.0
+	}
+	if q > 1 {
+		q = math.Round(q) / 100.0
+	}
+	if q < 0.01 {
+		return 0.01
+	}
+	if q > 1 {
+		return 1
+	}
+	return q
+}
 
 // BrowserFamily identifies the AppleScript dictionary family used by a browser.
 type BrowserFamily string
@@ -395,6 +441,7 @@ type BrowserCDPRequest struct {
 	Offset                int            `json:"offset,omitempty"`
 	IncludeLinks          bool           `json:"include_links,omitempty"`
 	Quality               int            `json:"quality,omitempty"`
+	MaxDim                *int           `json:"max_dim,omitempty"`
 	FullPage              bool           `json:"full_page,omitempty"`
 	SaveTemp              bool           `json:"save_temp,omitempty"`
 	OutputPath            string         `json:"output_path,omitempty"`
@@ -561,7 +608,8 @@ type browserCDPArgs struct {
 	MaxChars              *int           `json:"max_chars"`
 	Offset                *int           `json:"offset"`
 	IncludeLinks          bool           `json:"include_links"`
-	Quality               *int           `json:"quality"`
+	Quality               *float64       `json:"quality"`
+	MaxDim                *int           `json:"max_dim"`
 	FullPage              bool           `json:"full_page"`
 	SaveTemp              bool           `json:"save_temp"`
 	OutputPath            string         `json:"output_path"`
@@ -599,450 +647,147 @@ var validBrowserCDPActions = []string{
 func (s *Server) registerBrowserTools() {
 	s.addTool(ToolDef{
 		Name:        "browser_read_page",
-		Description: "Read rendered webpage content (text, markdown, or HTML) or list open windows and tabs from a desktop browser in the background without stealing focus or mutating the page. Uses AppleScript on macOS (Google Chrome, Safari, Arc, Brave, Edge, Chromium, Vivaldi, Opera, Orion — zero debug port needed, correlates AX window_id <-> browser_window_id <-> tab_id) and routes automatically to native Chrome DevTools Protocol (CDP) on Windows/Linux or whenever backend='cdp', cdp_url, or target_id is specified. Redacts password inputs and never reads cookies or storage.",
+		Description: "Read webpage (text/markdown/html) or list windows/tabs in background. AppleScript on macOS; CDP on Win/Linux or with backend='cdp'/cdp_url/target_id. Redacts passwords.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"browser": {
-				Type:        "string",
-				Description: "Optional target browser name or bundle ID (e.g. 'Google Chrome', 'chrome', 'Safari', 'Arc', 'Brave Browser', 'Microsoft Edge'). Omit to auto-detect from window_id or the frontmost running supported browser.",
-			},
-			"backend": {
-				Type:        "string",
-				Description: "Optional backend override: 'auto' (default: macOS AppleScript unless cdp_url/target_id is provided or on Windows/Linux), 'applescript', or 'cdp'.",
-				Enum:        []string{"auto", "applescript", "cdp"},
-			},
-			"cdp_url": {
-				Type:        "string",
-				Description: "Optional loopback CDP endpoint (e.g. 'http://127.0.0.1:9222') to read directly via native Chrome DevTools Protocol (cross-platform).",
-			},
-			"target_id": {
-				Type:        "string",
-				Description: "Optional CDP target ID (from browser_cdp targets or browser_tab); routes the read via native CDP.",
-			},
-			"window_id": {
-				Type:        "integer",
-				Description: "Optional macOS AX / CGWindowID from ui_list_windows (e.g. 122408). Stable even when new browser windows open; automatically identifies the owning browser and correlates to its AppleScript window.",
-			},
-			"browser_window_id": {
-				Type:        "string",
-				Description: "Optional stable AppleScript window ID (e.g. Chrome '93001297', returned by browser_read_page list_tabs=true). Immune to window_index drift when new windows open.",
-			},
-			"window_index": {
-				Type:        "integer",
-				Description: "Optional 1-based AppleScript window index (can drift when new windows open; prefer window_id or browser_window_id for multi-window stability).",
-			},
-			"tab_id": {
-				Type:        "string",
-				Description: "Optional stable Chromium AppleScript tab ID (returned by browser_read_page list_tabs=true). Immune to tab_index drift and active-tab switching.",
-			},
-			"tab_index": {
-				Type:        "integer",
-				Description: "Optional 1-based tab index inside the target window (default: active/current tab; prefer tab_id or url_contains for stability).",
-			},
-			"url_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive substring to locate a matching tab by URL (or filter tabs when list_tabs=true).",
-			},
-			"title_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive substring to locate a matching tab by title (or filter tabs when list_tabs=true).",
-			},
-			"expected_url_contains": {
-				Type:        "string",
-				Description: "Optional pre-read safety guard: abort with a clear error (reporting actual tab URL/title/IDs) before executing JavaScript if the resolved tab's URL does not contain this case-insensitive substring.",
-			},
-			"expected_title_contains": {
-				Type:        "string",
-				Description: "Optional pre-read safety guard: abort before executing JavaScript if the resolved tab's title does not contain this case-insensitive substring.",
-			},
-			"selector": {
-				Type:        "string",
-				Description: "Optional CSS selector to extract content from matching elements instead of the entire page (e.g. 'main', 'article', '#content').",
-			},
-			"format": {
-				Type:        "string",
-				Description: "Output content format: 'text' (default, clean visible text), 'markdown' (structured headings/links/lists/tables), or 'html' (sanitized DOM HTML with password values redacted).",
-				Enum:        []string{"text", "markdown", "html"},
-			},
-			"max_chars": {
-				Type:        "integer",
-				Description: "Maximum characters returned in content (default 32000, range 200-200000).",
-			},
-			"offset": {
-				Type:        "integer",
-				Description: "Character offset into extracted content for paginated reading of long pages (default 0).",
-			},
-			"include_links": {
-				Type:        "boolean",
-				Description: "Also extract up to 100 unique page links [{text, href}] (default false).",
-			},
-			"list_tabs": {
-				Type:        "boolean",
-				Description: "List open windows (mapping AX window_id to AppleScript browser_window_id and bounds) and tabs (window_id, browser_window_id, window_index, tab_id, tab_index, active, title, url) without executing JavaScript in any tab (default false).",
-			},
+			"browser":                 {Type: "string", Description: "Browser name/bundle ID."},
+			"backend":                 {Type: "string", Enum: []string{"auto", "applescript", "cdp"}},
+			"cdp_url":                 {Type: "string", Description: "Loopback CDP URL."},
+			"target_id":               {Type: "string", Description: "CDP target ID."},
+			"window_id":               {Type: "integer", Description: "macOS CGWindowID."},
+			"browser_window_id":       {Type: "string", Description: "AppleScript window ID."},
+			"window_index":            {Type: "integer", Description: "1-based window index."},
+			"tab_id":                  {Type: "string", Description: "Stable tab ID."},
+			"tab_index":               {Type: "integer", Description: "1-based tab index."},
+			"url_contains":            {Type: "string", Description: "URL substring filter."},
+			"title_contains":          {Type: "string", Description: "Title substring filter."},
+			"expected_url_contains":   {Type: "string", Description: "Guard: require URL substring."},
+			"expected_title_contains": {Type: "string", Description: "Guard: require title substring."},
+			"selector":                {Type: "string", Description: "CSS selector."},
+			"format":                  {Type: "string", Description: "Default 'text'.", Enum: []string{"text", "markdown", "html"}},
+			"max_chars":               {Type: "integer", Description: "200-200000 (default 32000)."},
+			"offset":                  {Type: "integer", Description: "Char offset (default 0)."},
+			"include_links":           {Type: "boolean", Description: "Extract links (max 100)."},
+			"list_tabs":               {Type: "boolean", Description: "List windows/tabs without JS."},
 		}),
 		Annotations: readOnlyAnnotations("Read Browser Page"),
 	}, s.toolBrowserReadPage)
 
 	s.addTool(ToolDef{
 		Name:        "browser_eval",
-		Description: "Evaluate JavaScript in a pinned desktop browser tab in the background without stealing focus (works under --background-only). Uses macOS AppleScript (synchronous) for everyday Chrome/Safari/Arc tabs and routes automatically to native Chrome DevTools Protocol (CDP, with full async/await Promise support!) on Windows/Linux or whenever backend='cdp', cdp_url, or target_id is specified. Refuses to run blindly against an unverified active tab unless you pass a tab target, expected_url_contains/expected_title_contains guard, or explicit allow_active_tab=true.",
+		Description: "Run JS in pinned browser tab in background. AppleScript on macOS; CDP (async/await) on Win/Linux or with backend='cdp'/cdp_url/target_id. Needs target, expected_* guard, or allow_active_tab=true.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"script": {
-				Type:        "string",
-				Description: "JavaScript expression (e.g. 'document.title', '({w: innerWidth, h: innerHeight})') or function body with 'return' (supports top-level await over CDP). Runs inside a CSP-safe IIFE without polluting globals.",
-			},
-			"browser": {
-				Type:        "string",
-				Description: "Optional target browser name or bundle ID (e.g. 'Google Chrome', 'Safari'). Omit to auto-detect from window_id or across permitted running browsers.",
-			},
-			"backend": {
-				Type:        "string",
-				Description: "Optional backend override: 'auto' (default), 'applescript', or 'cdp'.",
-				Enum:        []string{"auto", "applescript", "cdp"},
-			},
-			"cdp_url": {
-				Type:        "string",
-				Description: "Optional loopback CDP endpoint (e.g. 'http://127.0.0.1:9222') to evaluate JS (including async Promises) via native CDP.",
-			},
-			"target_id": {
-				Type:        "string",
-				Description: "Optional CDP target ID (from browser_cdp targets or browser_tab); routes evaluation via native CDP.",
-			},
-			"window_id": {
-				Type:        "integer",
-				Description: "Optional macOS AX / CGWindowID from ui_list_windows (e.g. 122408). Stable across new window opens; automatically correlates to the browser's AppleScript window.",
-			},
-			"browser_window_id": {
-				Type:        "string",
-				Description: "Optional stable AppleScript window ID (e.g. Chrome '93001297', returned by browser_read_page list_tabs=true).",
-			},
-			"window_index": {
-				Type:        "integer",
-				Description: "Optional 1-based AppleScript window index (prefer window_id or browser_window_id to avoid index drift).",
-			},
-			"tab_id": {
-				Type:        "string",
-				Description: "Optional stable Chromium AppleScript tab ID (returned by browser_read_page list_tabs=true). Preferred for multi-step JS automation against a specific tab.",
-			},
-			"tab_index": {
-				Type:        "integer",
-				Description: "Optional 1-based tab index inside the target window (pair with window_id or browser_window_id; prefer tab_id or url_contains).",
-			},
-			"url_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive substring to locate a matching tab by URL (searches background tabs too without activating them).",
-			},
-			"title_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive substring to locate a matching tab by title.",
-			},
-			"expected_url_contains": {
-				Type:        "string",
-				Description: "Pre-execution safety guard: abort BEFORE executing JS if the resolved tab's URL does not contain this case-insensitive substring (reports actual tab URL/title/IDs).",
-			},
-			"expected_title_contains": {
-				Type:        "string",
-				Description: "Pre-execution safety guard: abort BEFORE executing JS if the resolved tab's title does not contain this case-insensitive substring.",
-			},
-			"allow_active_tab": {
-				Type:        "boolean",
-				Description: "Explicit opt-in to execute against the active tab without tab_id, url_contains, title_contains, expected_url_contains, expected_title_contains, or pinned window+tab_index (default false; emits a warning echoing the actual URL/title).",
-			},
-			"max_chars": {
-				Type:        "integer",
-				Description: "Maximum serialized result length in characters (default 32000, range 200-200000).",
-			},
+			"script":                  {Type: "string", Description: "JS expr or body with return (async over CDP)."},
+			"browser":                 {Type: "string", Description: "Browser name/bundle ID."},
+			"backend":                 {Type: "string", Enum: []string{"auto", "applescript", "cdp"}},
+			"cdp_url":                 {Type: "string", Description: "Loopback CDP URL."},
+			"target_id":               {Type: "string", Description: "CDP target ID."},
+			"window_id":               {Type: "integer", Description: "macOS CGWindowID."},
+			"browser_window_id":       {Type: "string", Description: "AppleScript window ID."},
+			"window_index":            {Type: "integer", Description: "1-based window index."},
+			"tab_id":                  {Type: "string", Description: "Stable tab ID."},
+			"tab_index":               {Type: "integer", Description: "1-based tab index."},
+			"url_contains":            {Type: "string", Description: "URL substring."},
+			"title_contains":          {Type: "string", Description: "Title substring."},
+			"expected_url_contains":   {Type: "string", Description: "Guard: require URL substring."},
+			"expected_title_contains": {Type: "string", Description: "Guard: require title substring."},
+			"allow_active_tab":        {Type: "boolean", Description: "Allow unguarded active tab."},
+			"max_chars":               {Type: "integer", Description: "200-200000 (default 32000)."},
 		}, "script"),
 		Annotations: mutatingAnnotations("Evaluate Browser JavaScript", true, false),
 	}, s.toolBrowserEval)
 
 	s.addTool(ToolDef{
 		Name:        "browser_tab",
-		Description: "Manage desktop browser tab lifecycle in the background without stealing focus: open a new tab, activate/switch tabs, navigate to a URL, reload, go back/forward in history, or close a pinned tab. Works via macOS AppleScript for existing Chrome/Safari/Arc/Brave/Edge windows (zero debug flag needed) and automatically via native Chrome DevTools Protocol (CDP) on Windows/Linux or whenever backend='cdp', cdp_url, or target_id is specified. Enforces expected_url_contains/expected_title_contains pre-flight guards and refuses to blindly close an unverified active tab unless explicitly targeted or allow_active_tab=true.",
+		Description: "Manage browser tabs in background (AppleScript/CDP). Enforces expected_* guards; close needs target, guard, or allow_active_tab=true.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"action": {
-				Type:        "string",
-				Description: "Tab lifecycle action: 'open', 'activate', 'navigate', 'reload', 'back', 'forward', or 'close'.",
-				Enum:        append([]string(nil), validBrowserTabActions...),
-			},
-			"url": {
-				Type:        "string",
-				Description: "Target URL for action='open' or action='navigate' (http://, https://, or about:blank).",
-			},
-			"browser": {
-				Type:        "string",
-				Description: "Optional target browser name or bundle ID (e.g. 'Google Chrome', 'Safari', 'Arc', 'Microsoft Edge').",
-			},
-			"backend": {
-				Type:        "string",
-				Description: "Optional backend override: 'auto' (default), 'applescript', or 'cdp'.",
-				Enum:        []string{"auto", "applescript", "cdp"},
-			},
-			"cdp_url": {
-				Type:        "string",
-				Description: "Optional loopback CDP endpoint (e.g. 'http://127.0.0.1:9222') to perform tab actions over native CDP.",
-			},
-			"target_id": {
-				Type:        "string",
-				Description: "Optional CDP target ID; routes tab action via native CDP.",
-			},
-			"window_id": {
-				Type:        "integer",
-				Description: "Optional macOS AX / CGWindowID from ui_list_windows (correlates to the browser window without index drift).",
-			},
-			"browser_window_id": {
-				Type:        "string",
-				Description: "Optional stable AppleScript window ID (from browser_read_page list_tabs=true).",
-			},
-			"window_index": {
-				Type:        "integer",
-				Description: "Optional 1-based AppleScript window index.",
-			},
-			"tab_id": {
-				Type:        "string",
-				Description: "Optional stable Chromium AppleScript tab ID or CDP target ID.",
-			},
-			"tab_index": {
-				Type:        "integer",
-				Description: "Optional 1-based tab index inside the target window.",
-			},
-			"url_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive URL substring to locate the target tab.",
-			},
-			"title_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive title substring to locate the target tab.",
-			},
-			"expected_url_contains": {
-				Type:        "string",
-				Description: "Pre-action guard: abort if the resolved tab URL does not contain this case-insensitive substring.",
-			},
-			"expected_title_contains": {
-				Type:        "string",
-				Description: "Pre-action guard: abort if the resolved tab title does not contain this case-insensitive substring.",
-			},
-			"active": {
-				Type:        "boolean",
-				Description: "For action='open', whether the new tab becomes active (default true; pass false for a background tab).",
-			},
-			"ignore_cache": {
-				Type:        "boolean",
-				Description: "For action='reload' over CDP, bypass browser cache (default false).",
-			},
-			"wait_until": {
-				Type:        "string",
-				Description: "For CDP 'navigate'/'reload'/'open': 'load' (default), 'domcontentloaded', or 'none'.",
-				Enum:        []string{"load", "domcontentloaded", "none"},
-			},
-			"timeout_ms": {
-				Type:        "integer",
-				Description: "Timeout in ms when waiting for CDP navigation/reload lifecycle events (default 15000, max 45000).",
-			},
-			"auto_launch": {
-				Type:        "boolean",
-				Description: "For CDP action='open', automatically launch a managed local Chromium browser if no CDP endpoint is active (default false).",
-			},
-			"allow_active_tab": {
-				Type:        "boolean",
-				Description: "Explicit opt-in for action='close' to close the active tab without tab_id, url_contains, title_contains, expected_url_contains, or window+tab_index (default false).",
-			},
+			"action":                  {Type: "string", Enum: append([]string(nil), validBrowserTabActions...)},
+			"url":                     {Type: "string", Description: "URL for open/navigate."},
+			"browser":                 {Type: "string", Description: "Browser name/bundle ID."},
+			"backend":                 {Type: "string", Enum: []string{"auto", "applescript", "cdp"}},
+			"cdp_url":                 {Type: "string", Description: "Loopback CDP URL."},
+			"target_id":               {Type: "string", Description: "CDP target ID."},
+			"window_id":               {Type: "integer", Description: "macOS CGWindowID."},
+			"browser_window_id":       {Type: "string", Description: "AppleScript window ID."},
+			"window_index":            {Type: "integer", Description: "1-based window index."},
+			"tab_id":                  {Type: "string", Description: "Tab or CDP target ID."},
+			"tab_index":               {Type: "integer", Description: "1-based tab index."},
+			"url_contains":            {Type: "string", Description: "URL substring."},
+			"title_contains":          {Type: "string", Description: "Title substring."},
+			"expected_url_contains":   {Type: "string", Description: "Guard: require URL substring."},
+			"expected_title_contains": {Type: "string", Description: "Guard: require title substring."},
+			"active":                  {Type: "boolean", Description: "open: activate (default true)."},
+			"ignore_cache":            {Type: "boolean", Description: "CDP reload: bypass cache."},
+			"wait_until":              {Type: "string", Description: "CDP nav wait (default 'load').", Enum: []string{"load", "domcontentloaded", "none"}},
+			"timeout_ms":              {Type: "integer", Description: "CDP nav timeout ms (15000/45000 max)."},
+			"auto_launch":             {Type: "boolean", Description: "CDP open: auto-launch Chromium."},
+			"allow_active_tab":        {Type: "boolean", Description: "close: allow unguarded active tab."},
 		}, "action"),
 		Annotations: mutatingAnnotations("Manage Browser Tab", true, false),
 	}, s.toolBrowserTab)
 
 	s.addRichTool(ToolDef{
 		Name:        "browser_cdp",
-		Description: "Zero-install native Chrome DevTools Protocol (CDP) automation & DevTools diagnostics built directly into GBX (no Node.js, npm, Playwright, or external MCP server needed; works on macOS, Windows, and Linux). Connects to any loopback Chromium/Electron/Android WebView CDP endpoint (auto-discovers GBX_CDP_URL, 127.0.0.1:9222, and Chrome 136+ DevToolsActivePort) or launches an isolated local Chrome/Edge/Brave/Chromium instance in one call (action='launch'). Continuously captures real-time Console logs & uncaught JS exceptions (action='console') and Network requests/status/headers/failures/response bodies with sensitive Authorization/Cookie headers redacted (action='network'). Also supports async Promise JS eval (action='eval'), DOM text/markdown/HTML reading (action='read_page'), full-page or CSS-selector screenshots (action='screenshot'), CSS-selector click/fill/type/press_key/wait_for/set_files, responsive viewport emulation (action='emulate'), and raw CDP commands (action='send'; cookie-dump methods blocked).",
+		Description: "Native cross-platform CDP browser control & DevTools diagnostics. Connects to loopback CDP or launches Chromium; captures Console/Network (redacted), async eval, read_page, screenshots (inline max_dim=1280), DOM actions, emulate, raw send (cookies blocked).",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"action": {
-				Type:        "string",
-				Description: "CDP action to perform.",
-				Enum:        append([]string(nil), validBrowserCDPActions...),
-			},
-			"cdp_url": {
-				Type:        "string",
-				Description: "Optional loopback CDP endpoint URL (e.g. 'http://127.0.0.1:9222' or 'ws://127.0.0.1:...'). Non-loopback hosts are rejected.",
-			},
-			"browser": {
-				Type:        "string",
-				Description: "For action='launch' (or auto_launch=true), preferred local Chromium browser (e.g. 'chrome', 'edge', 'brave', 'chromium', 'arc'). Omit to auto-pick the first installed browser.",
-			},
-			"auto_launch": {
-				Type:        "boolean",
-				Description: "If no local CDP endpoint is active, automatically launch a managed local Chromium browser (default false).",
-			},
-			"headless": {
-				Type:        "boolean",
-				Description: "For action='launch', run Chromium headless (--headless=new). Defaults to false normally, or true under --background-only.",
-			},
-			"ephemeral": {
-				Type:        "boolean",
-				Description: "For action='launch', use a fresh temporary user-data-dir deleted on close (default false: uses persistent ~/.gbx/cdp-profile).",
-			},
-			"user_data_dir": {
-				Type:        "string",
-				Description: "For action='launch', optional explicit absolute profile directory (no '..' or symlinks).",
-			},
-			"url": {
-				Type:        "string",
-				Description: "For action='launch', initial URL to open (default 'about:blank').",
-			},
-			"target_id": {
-				Type:        "string",
-				Description: "Target page ID from action='targets' or browser_tab.",
-			},
-			"tab_id": {
-				Type:        "string",
-				Description: "Alias for target_id.",
-			},
-			"tab_index": {
-				Type:        "integer",
-				Description: "Optional 1-based page target index.",
-			},
-			"url_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive URL substring to select a page target.",
-			},
-			"title_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive title substring to select a page target.",
-			},
-			"expected_url_contains": {
-				Type:        "string",
-				Description: "Pre-action guard: abort if the resolved target URL does not contain this substring.",
-			},
-			"expected_title_contains": {
-				Type:        "string",
-				Description: "Pre-action guard: abort if the resolved target title does not contain this substring.",
-			},
-			"include_all_targets": {
-				Type:        "boolean",
-				Description: "For action='targets', include non-page targets such as iframes, service workers, and extensions (default false).",
-			},
-			"level": {
-				Type:        "string",
-				Description: "For action='console', filter by level (e.g. 'error', 'warn', 'log', 'info', 'debug', 'exception').",
-			},
-			"contains": {
-				Type:        "string",
-				Description: "For action='console', case-insensitive text/URL substring filter.",
-			},
-			"limit": {
-				Type:        "integer",
-				Description: "For action='console' or 'network', maximum recent entries to return (default 100, max 500).",
-			},
-			"clear": {
-				Type:        "boolean",
-				Description: "For action='console'/'network': clear buffered entries after reading (default false). For action='fill': clear existing field value before typing (default true).",
-			},
-			"request_id": {
-				Type:        "string",
-				Description: "For action='network', fetch full details (and optional response body) for one specific request_id.",
-			},
-			"include_body": {
-				Type:        "boolean",
-				Description: "For action='network' with request_id, fetch response body via Network.getResponseBody (bounded by max_chars).",
-			},
-			"include_headers": {
-				Type:        "boolean",
-				Description: "For action='network' list mode, include redacted request/response headers on every row (default false; single request_id always includes them).",
-			},
-			"network_url_contains": {
-				Type:        "string",
-				Description: "For action='network', filter captured requests whose URL contains this case-insensitive substring.",
-			},
-			"method_filter": {
-				Type:        "string",
-				Description: "For action='network', filter captured requests by HTTP method (e.g. 'GET', 'POST').",
-			},
-			"resource_type": {
-				Type:        "string",
-				Description: "For action='network', filter by CDP resource type (e.g. 'XHR', 'Fetch', 'Document', 'Script', 'Stylesheet', 'Image').",
-			},
-			"status_min": {
-				Type:        "integer",
-				Description: "For action='network', minimum HTTP status code filter (e.g. 400 for 4xx/5xx errors).",
-			},
-			"status_max": {
-				Type:        "integer",
-				Description: "For action='network', maximum HTTP status code filter.",
-			},
-			"failed_only": {
-				Type:        "boolean",
-				Description: "For action='network', return only failed requests (network errors or HTTP status >= 400).",
-			},
-			"script": {
-				Type:        "string",
-				Description: "For action='eval', JavaScript expression or async function body (supports await & Promises).",
-			},
-			"selector": {
-				Type:        "string",
-				Description: "CSS selector for action='click', 'fill', 'type', 'wait_for', 'set_files', 'read_page', or element 'screenshot'.",
-			},
-			"format": {
-				Type:        "string",
-				Description: "For action='read_page': 'text'|'markdown'|'html'. For action='screenshot': 'png'|'jpeg'.",
-			},
-			"max_chars": {
-				Type:        "integer",
-				Description: "Maximum text/body characters to return (default 32000, range 200-200000).",
-			},
-			"offset": {
-				Type:        "integer",
-				Description: "Character offset for action='read_page' pagination (default 0).",
-			},
-			"include_links": {
-				Type:        "boolean",
-				Description: "For action='read_page', include extracted page links (default false).",
-			},
-			"quality": {
-				Type:        "integer",
-				Description: "For action='screenshot' with format='jpeg', JPEG quality 1..100 (default 85).",
-			},
-			"full_page": {
-				Type:        "boolean",
-				Description: "For action='screenshot', capture full scrollable page beyond the viewport (default false).",
-			},
-			"save_temp": {
-				Type:        "boolean",
-				Description: "For action='screenshot', save image to a temp file and return saved_path.",
-			},
-			"output_path": {
-				Type:        "string",
-				Description: "For action='screenshot', optional absolute file path to write the captured image.",
-			},
-			"x":           {Type: "number", Description: "Viewport X coordinate for action='click' when selector is omitted."},
-			"y":           {Type: "number", Description: "Viewport Y coordinate for action='click' when selector is omitted."},
-			"button":      {Type: "string", Description: "Mouse button for action='click': 'left' (default), 'right', or 'middle'.", Enum: []string{"left", "right", "middle"}},
-			"click_count": {Type: "integer", Description: "Click count for action='click' (1 = single click, 2 = double click)."},
-			"text":        {Type: "string", Description: "Text payload for action='fill'/'type' (supports UTF-8/CJK) or visible text needle for action='wait_for'."},
-			"press_enter": {Type: "boolean", Description: "Send Enter key after action='fill' or 'type'."},
-			"key":         {Type: "string", Description: "Key name for action='press_key' (e.g. 'Enter', 'Escape', 'Tab', 'Backspace', 'ArrowDown', or single character)."},
-			"modifiers": {
-				Type:        "array",
-				Description: "Optional modifier keys for action='press_key' (e.g. ['ctrl'], ['cmd'], ['shift'], ['alt']).",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"state": {
-				Type:        "string",
-				Description: "For action='wait_for': 'visible' (default), 'attached', 'hidden', or 'detached'.",
-				Enum:        []string{"visible", "attached", "hidden", "detached"},
-			},
-			"timeout_ms": {Type: "integer", Description: "Timeout in ms for action='wait_for' (default 5000, max 30000)."},
-			"files": {
-				Type:        "array",
-				Description: "For action='set_files', absolute paths to local files to attach to <input type='file'>.",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"width":               {Type: "integer", Description: "Viewport/window width in pixels for action='emulate' or 'launch'."},
-			"height":              {Type: "integer", Description: "Viewport/window height in pixels for action='emulate' or 'launch'."},
-			"device_scale_factor": {Type: "number", Description: "Device pixel ratio for action='emulate' (default 1)."},
-			"mobile":              {Type: "boolean", Description: "Enable mobile viewport emulation for action='emulate'."},
-			"user_agent":          {Type: "string", Description: "Optional User-Agent override for action='emulate'."},
-			"reset":               {Type: "boolean", Description: "For action='emulate', clear device metrics override."},
-			"cdp_method":          {Type: "string", Description: "For action='send', raw Chrome DevTools Protocol method name (e.g. 'Performance.getMetrics', 'Emulation.setEmulatedMedia')."},
-			"cdp_params":          {Type: "object", Description: "For action='send', JSON parameters object for cdp_method."},
+			"action":                  {Type: "string", Enum: append([]string(nil), validBrowserCDPActions...)},
+			"cdp_url":                 {Type: "string", Description: "Loopback CDP URL (127.0.0.1)."},
+			"browser":                 {Type: "string", Description: "launch: chrome/edge/brave/chromium/arc."},
+			"auto_launch":             {Type: "boolean", Description: "Auto-launch Chromium if needed."},
+			"headless":                {Type: "boolean", Description: "launch: headless (true in --background-only)."},
+			"ephemeral":               {Type: "boolean", Description: "launch: temp profile."},
+			"user_data_dir":           {Type: "string", Description: "launch: absolute profile dir."},
+			"url":                     {Type: "string", Description: "launch: initial URL."},
+			"target_id":               {Type: "string", Description: "CDP target ID."},
+			"tab_id":                  {Type: "string", Description: "Alias for target_id."},
+			"tab_index":               {Type: "integer", Description: "1-based target index."},
+			"url_contains":            {Type: "string", Description: "Target URL substring."},
+			"title_contains":          {Type: "string", Description: "Target title substring."},
+			"expected_url_contains":   {Type: "string", Description: "Guard: require URL substring."},
+			"expected_title_contains": {Type: "string", Description: "Guard: require title substring."},
+			"include_all_targets":     {Type: "boolean", Description: "targets: include non-page targets."},
+			"level":                   {Type: "string", Description: "console: level filter."},
+			"contains":                {Type: "string", Description: "console: substring filter."},
+			"limit":                   {Type: "integer", Description: "Max entries (100/500 max)."},
+			"clear":                   {Type: "boolean", Description: "console/net: clear; fill: clear first (default true)."},
+			"request_id":              {Type: "string", Description: "network: single request details."},
+			"include_body":            {Type: "boolean", Description: "network(request_id): fetch body."},
+			"include_headers":         {Type: "boolean", Description: "network: include redacted headers."},
+			"network_url_contains":    {Type: "string", Description: "network: URL filter."},
+			"method_filter":           {Type: "string", Description: "network: HTTP method."},
+			"resource_type":           {Type: "string", Description: "network: XHR/Fetch/Document/Script/Image."},
+			"status_min":              {Type: "integer", Description: "network: min status."},
+			"status_max":              {Type: "integer", Description: "network: max status."},
+			"failed_only":             {Type: "boolean", Description: "network: errors or >=400 only."},
+			"script":                  {Type: "string", Description: "eval: JS expr or async body."},
+			"selector":                {Type: "string", Description: "CSS selector."},
+			"format":                  {Type: "string", Description: "read_page: text|markdown|html; screenshot: png|jpeg."},
+			"max_chars":               {Type: "integer", Description: "200-200000 (default 32000)."},
+			"offset":                  {Type: "integer", Description: "read_page offset."},
+			"include_links":           {Type: "boolean", Description: "read_page: extract links."},
+			"quality":                 {Type: "integer", Description: "JPEG quality 1-100 (default 85)."},
+			"max_dim":                 {Type: "integer", Description: "Inline max edge px (default 1280, 0=full)."},
+			"full_page":               {Type: "boolean", Description: "screenshot: full page."},
+			"save_temp":               {Type: "boolean", Description: "screenshot: save full-res temp file."},
+			"output_path":             {Type: "string", Description: "screenshot: save full-res absolute path."},
+			"x":                       {Type: "number", Description: "click: viewport X."},
+			"y":                       {Type: "number", Description: "click: viewport Y."},
+			"button":                  {Type: "string", Enum: []string{"left", "right", "middle"}},
+			"click_count":             {Type: "integer", Description: "click: 1=single, 2=double."},
+			"text":                    {Type: "string", Description: "fill/type text or wait_for needle."},
+			"press_enter":             {Type: "boolean", Description: "Press Enter after fill/type."},
+			"key":                     {Type: "string", Description: "press_key: Enter/Escape/Tab/ArrowDown/char."},
+			"modifiers":               {Type: "array", Description: "ctrl/cmd/shift/alt.", Items: &JSONSchema{Type: "string"}},
+			"state":                   {Type: "string", Description: "wait_for state.", Enum: []string{"visible", "attached", "hidden", "detached"}},
+			"timeout_ms":              {Type: "integer", Description: "ms (wait_for: 5000/30000; eval/cdp: 15000/120000)."},
+			"files":                   {Type: "array", Description: "set_files: absolute paths.", Items: &JSONSchema{Type: "string"}},
+			"width":                   {Type: "integer", Description: "emulate/launch width px."},
+			"height":                  {Type: "integer", Description: "emulate/launch height px."},
+			"device_scale_factor":     {Type: "number", Description: "emulate DPR (default 1)."},
+			"mobile":                  {Type: "boolean", Description: "emulate mobile."},
+			"user_agent":              {Type: "string", Description: "emulate User-Agent."},
+			"reset":                   {Type: "boolean", Description: "emulate: reset."},
+			"cdp_method":              {Type: "string", Description: "send: CDP method name."},
+			"cdp_params":              {Type: "object", Description: "send: params object."},
 		}, "action"),
 		Annotations: mutatingAnnotations("Native Chrome DevTools Protocol (CDP)", true, false),
 	}, s.toolBrowserCDP)
@@ -1583,6 +1328,12 @@ func (s *Server) toolBrowserCDP(ctx context.Context, raw json.RawMessage) (toolO
 	if args.MaxChars != nil && *args.MaxChars <= 0 {
 		return toolOutput{}, fmt.Errorf("max_chars must be a positive integer, got %d", *args.MaxChars)
 	}
+	if args.MaxDim != nil && *args.MaxDim < 0 {
+		return toolOutput{}, fmt.Errorf("max_dim must be >= 0, got %d", *args.MaxDim)
+	}
+	if args.TimeoutMS != nil && *args.TimeoutMS <= 0 {
+		return toolOutput{}, fmt.Errorf("timeout_ms must be a positive integer, got %d", *args.TimeoutMS)
+	}
 	if len(args.Script) > maxBrowserScriptLength {
 		return toolOutput{}, fmt.Errorf("script exceeds maximum length of %d bytes", maxBrowserScriptLength)
 	}
@@ -1627,7 +1378,8 @@ func (s *Server) toolBrowserCDP(ctx context.Context, raw json.RawMessage) (toolO
 		MaxChars:              derefInt(args.MaxChars),
 		Offset:                derefInt(args.Offset),
 		IncludeLinks:          args.IncludeLinks,
-		Quality:               derefInt(args.Quality),
+		Quality:               normalizeJPEGQualityInt(args.Quality, 0),
+		MaxDim:                args.MaxDim,
 		FullPage:              args.FullPage,
 		SaveTemp:              args.SaveTemp,
 		OutputPath:            strings.TrimSpace(args.OutputPath),

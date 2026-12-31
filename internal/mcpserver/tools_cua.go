@@ -288,157 +288,59 @@ func decodeStrictCUAArgs(raw json.RawMessage, dst any) error {
 func (s *Server) registerCUATools() {
 	s.addTool(ToolDef{
 		Name:        "ui_list_windows",
-		Description: "List visible macOS / Windows desktop windows (with window_id, app, bundle_id, title, bounds, z_order, occluded_by, display_scale, screen_locked, frontmost_app, helper_pid, helper_generation) and check Accessibility / UI Automation permission status. Always start desktop automation here.",
+		Description: "List visible macOS/Windows windows (window_id, app, title, bounds, z_order, occluded_by) and AX/Screen permissions.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"app": {
-				Type:        "string",
-				Description: "Optional case-insensitive app name, bundle_id, or title filter.",
-			},
-			"include_offscreen": {
-				Type:        "boolean",
-				Description: "Include off-screen / minimized windows (default false).",
-			},
-			"include_small": {
-				Type:        "boolean",
-				Description: "Include small utility/popover windows under 30x30 points (default false).",
-			},
-			"include_floating": {
-				Type:        "boolean",
-				Description: "Include floating/overlay windows with layer > 0 (default false).",
-			},
+			"app":               {Type: "string", Description: "App/bundle_id/title filter."},
+			"include_offscreen": {Type: "boolean", Description: "Include minimized/off-screen."},
+			"include_small":     {Type: "boolean", Description: "Include <30x30pt."},
+			"include_floating":  {Type: "boolean", Description: "Include layer>0."},
 		}),
 		Annotations: readOnlyAnnotations("List Desktop Windows"),
 	}, s.toolUIListWindows)
 
 	s.addTool(ToolDef{
 		Name:        "ui_inspect",
-		Description: "Inspect a macOS / Windows window's pruned Accessibility / UI Automation semantic tree (or scope='menubar' / scope='dock' for menu bar / system tray and Dock / Taskbar items) and assign generation-qualified handles (s1:e1, s1:e2, ...) for reliable background interaction without blind pixel clicking. Automatically unlocks Chromium/Electron Accessibility trees and redacts password fields. For browser/Electron pages, pass web_only=true (defaults to max_nodes=500) to skip outer browser chrome and inspect web_url/web_title directly, pass role_root='dialog' (or 'modal'/'portal') to jump directly into an open modal/React portal without background-page truncation, pass root_ref='s1:eN' to inspect any specific subtree, or pass roles=['textarea','textfield','input','button'] to locate unlabeled form controls.",
+		Description: "Inspect macOS/Windows AX/UIA tree (or menubar/dock) and issue refs (s1:e1...). Redacts passwords. Use web_only=true for browser pages, role_root='dialog' for modals, root_ref for subtrees.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"scope": {
-				Type:        "string",
-				Description: "Inspection target: 'window' (default), 'menubar' (macOS status bar extras / Windows system tray), or 'dock' (macOS Dock / Windows Taskbar).",
-				Enum:        []string{"window", "menubar", "dock"},
-			},
-			"window_id": {
-				Type:        "integer",
-				Description: "Target window_id from ui_list_windows.",
-			},
-			"app": {
-				Type:        "string",
-				Description: "Target application name or bundle_id when window_id is omitted.",
-			},
-			"pid": {
-				Type:        "integer",
-				Description: "Target process ID when window_id is omitted.",
-			},
-			"title": {
-				Type:        "string",
-				Description: "Optional exact case-insensitive window title selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
-			},
-			"title_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive window title substring selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
-			},
-			"query": {
-				Type:        "string",
-				Description: "Optional case-insensitive text/role filter to locate specific controls (matches title, linked <label>, description, placeholder, help, value, and portable role aliases such as 'textarea', 'input', 'button', 'dialog').",
-			},
-			"roles": {
-				Type:        "array",
-				Description: "Optional list of portable role filters (e.g. ['textarea', 'textfield', 'input', 'button', 'select', 'checkbox', 'radio', 'link', 'dialog']) or raw AX/UIA roles. Ideal for locating unlabeled form inputs like empty <textarea> elements inside modals without hitting max_nodes on static text.",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"interactive_only": {
-				Type:        "boolean",
-				Description: "Return only interactive controls (buttons, fields, menus, tabs, etc.).",
-			},
-			"include_menus": {
-				Type:        "boolean",
-				Description: "Also include top-level application menu bar items for menu-based automation.",
-			},
-			"max_depth": {
-				Type:        "integer",
-				Description: "Maximum tree traversal depth (default 14, max 30).",
-			},
-			"max_nodes": {
-				Type:        "integer",
-				Description: "Maximum returned nodes (default 200, or 500 when web_only=true / web or dialog root; max 1000).",
-			},
-			"max_text_length": {
-				Type:        "integer",
-				Description: "Maximum character length per node text field (title/description/value; default 180 on macOS / 160 on Windows, range 40-4000). Increase when reading long webpage text.",
-			},
-			"root_ref": {
-				Type:        "string",
-				Description: "Optional generation-qualified ref (e.g. 's1:e42') from an earlier ui_inspect to inspect only that element's subtree while keeping window-relative coordinates.",
-			},
-			"subrole_root": {
-				Type:        "string",
-				Description: "Optional Accessibility subrole subtree root (e.g. 'iOSContentGroup').",
-			},
-			"role_root": {
-				Type:        "string",
-				Description: "Optional Accessibility / UIA subtree root: 'AXWebArea'/'Document'/'web' for webpage content, 'dialog'/'modal'/'portal'/'alertdialog' to jump straight into an open modal or React portal (searching from the end of the web tree first), or any raw AX/UIA role.",
-			},
-			"web_only": {
-				Type:        "boolean",
-				Description: "Shortcut for browser/Electron windows: jump straight to the largest visible webpage subtree (AXWebArea on macOS, Document on Windows) with default max_nodes=500, skip browser chrome, and return web_url/web_title when available. Can also be paired with role_root='dialog' to inspect web modals/portals.",
-			},
+			"scope":            {Type: "string", Enum: []string{"window", "menubar", "dock"}},
+			"window_id":        {Type: "integer", Description: "Target window_id."},
+			"app":              {Type: "string", Description: "App name/bundle_id."},
+			"pid":              {Type: "integer"},
+			"title":            {Type: "string", Description: "Exact title (enables rebind)."},
+			"title_contains":   {Type: "string", Description: "Title substring (enables rebind)."},
+			"query":            {Type: "string", Description: "Text/label/role filter."},
+			"roles":            {Type: "array", Description: "Role filters (textarea/input/button/dialog/raw).", Items: &JSONSchema{Type: "string"}},
+			"interactive_only": {Type: "boolean"},
+			"include_menus":    {Type: "boolean", Description: "Include menu bar items."},
+			"max_depth":        {Type: "integer", Description: "Default 14, max 30."},
+			"max_nodes":        {Type: "integer", Description: "Default 200 (500 web_only), max 1000."},
+			"max_text_length":  {Type: "integer", Description: "40-4000 (default 180/160)."},
+			"root_ref":         {Type: "string", Description: "Subtree ref (e.g. 's1:e42')."},
+			"subrole_root":     {Type: "string", Description: "AX subrole root."},
+			"role_root":        {Type: "string", Description: "AXWebArea/Document/dialog/modal/raw."},
+			"web_only":         {Type: "boolean", Description: "Inspect largest webpage subtree."},
 		}),
 		Annotations: readOnlyAnnotations("Inspect Window UI Tree"),
 	}, s.toolUIInspect)
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_screenshot",
-		Description: "Silently capture a fast background macOS (ScreenCaptureKit) or Windows (PrintWindow) window screenshot without stealing focus, returning an image content block plus exact bounds and scale_x/scale_y (supports coord_space='image' in ui_act). Set web_only=true on browser/Electron windows to crop cleanly to the webpage viewport (excluding tab bar, address bar, and bookmarks bar). Set annotate=true to overlay Set-of-Marks numbered bounding boxes (s1:e1, s1:e2, ...) directly onto the image with live clickable handles; full_screen automatically redacts sensitive system auth/UAC windows.",
+		Description: "Capture background macOS/Windows screenshot with bounds and scale_x/scale_y. Supports web_only (webpage viewport), annotate (refs s1:e1...), full_screen (masks auth).",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"window_id": {
-				Type:        "integer",
-				Description: "Target window_id from ui_list_windows (preferred; captures silently in background).",
-			},
-			"app": {
-				Type:        "string",
-				Description: "Target application name or bundle_id when window_id is omitted.",
-			},
-			"pid": {
-				Type:        "integer",
-				Description: "Target process ID when window_id is omitted.",
-			},
-			"title": {
-				Type:        "string",
-				Description: "Optional exact case-insensitive window title selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
-			},
-			"title_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive window title substring selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
-			},
-			"full_screen": {
-				Type:        "boolean",
-				Description: "Capture the main display instead of a single window (disabled when --allow-app restricts apps; automatically masks visible sensitive system/auth windows).",
-			},
-			"web_only": {
-				Type:        "boolean",
-				Description: "Crop the captured browser/Electron window strictly to its webpage viewport (AXWebArea on macOS, Document on Windows), excluding browser chrome (tab bar, address bar, bookmarks bar). Keeps bounds, scale_x/scale_y, coord_space='image', and annotate=true aligned to the webpage viewport.",
-			},
-			"annotate": {
-				Type:        "boolean",
-				Description: "Overlay color-coded Set-of-Marks bounding boxes and ref badges (s1:e1, ...) directly onto the screenshot and return a compact element legend.",
-			},
-			"interactive_only": {
-				Type:        "boolean",
-				Description: "When annotate=true, annotate only interactive controls (default true).",
-			},
-			"query": {
-				Type:        "string",
-				Description: "When annotate=true, optionally filter overlaid elements by substring.",
-			},
-			"max_nodes": {
-				Type:        "integer",
-				Description: "When annotate=true, maximum overlaid elements (default 100, range 10-200).",
-			},
+			"window_id":        {Type: "integer", Description: "Target window_id."},
+			"app":              {Type: "string", Description: "App name/bundle_id."},
+			"pid":              {Type: "integer"},
+			"title":            {Type: "string", Description: "Exact title (enables rebind)."},
+			"title_contains":   {Type: "string", Description: "Title substring (enables rebind)."},
+			"full_screen":      {Type: "boolean", Description: "Capture display (masks auth; off under --allow-app)."},
+			"web_only":         {Type: "boolean", Description: "Crop to webpage viewport."},
+			"annotate":         {Type: "boolean", Description: "Overlay refs (s1:e1...) + legend."},
+			"interactive_only": {Type: "boolean", Description: "annotate: interactive only (default true)."},
+			"query":            {Type: "string", Description: "annotate: filter substring."},
+			"max_nodes":        {Type: "integer", Description: "annotate: 10-200 (default 100)."},
 			"region": {
 				Type:        "object",
-				Description: "Optional window-relative logical crop rectangle for 1:1 zoomed inspection.",
+				Description: "Window-relative crop rect.",
 				Properties: map[string]JSONSchema{
 					"x":      {Type: "number"},
 					"y":      {Type: "number"},
@@ -446,206 +348,71 @@ func (s *Server) registerCUATools() {
 					"height": {Type: "number"},
 				},
 			},
-			"max_dim": {
-				Type:        "integer",
-				Description: "Maximum pixel width or height after downscaling (default 1280, range 320-2048).",
-			},
-			"format": {
-				Type:        "string",
-				Description: "Image encoding format: 'png' (default, sharp UI text) or 'jpeg' (smaller payload).",
-				Enum:        []string{"png", "jpeg"},
-			},
-			"quality": {
-				Type:        "number",
-				Description: "JPEG encoding quality between 0.3 and 1.0 (default 0.85).",
-			},
-			"engine": {
-				Type:        "string",
-				Description: "Capture engine: 'auto' (default: ScreenCaptureKit with automatic blank-frame fallback to screencapture), 'screencapturekit', or 'screencapture'.",
-				Enum:        []string{"auto", "screencapturekit", "screencapture"},
-			},
-			"save_temp": {
-				Type:        "boolean",
-				Description: "Save the encoded screenshot to a temporary file and return saved_path (default false).",
-			},
-			"output_path": {
-				Type:        "string",
-				Description: "Optional absolute regular file path to save the encoded screenshot to (rejects symlinks, directories, and '..' traversal segments).",
-			},
-			"background_only": {
-				Type:        "boolean",
-				Description: "Require strictly background capture for this call (cannot disable server --background-only).",
-			},
+			"max_dim":         {Type: "integer", Description: "Max edge px (320-2048, default 1280)."},
+			"format":          {Type: "string", Enum: []string{"png", "jpeg"}},
+			"quality":         {Type: "number", Description: "JPEG quality 0.3-1.0 or 1-100 (default 0.85)."},
+			"engine":          {Type: "string", Enum: []string{"auto", "screencapturekit", "screencapture"}},
+			"save_temp":       {Type: "boolean", Description: "Save temp file."},
+			"output_path":     {Type: "string", Description: "Absolute save path."},
+			"background_only": {Type: "boolean", Description: "Require background capture."},
 		}),
 		Annotations: readOnlyAnnotations("Capture Window Screenshot"),
 	}, s.toolUIScreenshot)
 
 	s.addRichTool(ToolDef{
 		Name:        "ui_act",
-		Description: "Perform a desktop UI action on macOS or Windows. Background-first by default: prefers Accessibility / UI Automation actions ('press', 'set_value', 'menu', 'focus', 'move_window', 'resize_window', 'minimize_window', 'unminimize_window', 'close_window') using ref handles (prefer sN:eM; expired, superseded-generation, detached, or role/label-mutated handles fail explicitly with stale-ref errors instead of clicking stale coordinates), background AX/UIA hit-testing for coordinate 'click' (with automatic overlapping renderer PID discovery and one-shot tree-rebuild retry; on macOS, custom-drawn points without an AX element return an actionable error instead of silently dropping cg_pid mouse events), background menu shortcuts for 'hotkey'/'key', and PID/window-targeted 'type'/'scroll'. Pass background_only=true per call (or server --background-only) to strictly forbid foreground activation/HID. Actions requiring foreground HID ('drag', 'move', or background=false/activate=true) report foreground_required=true and automatically restore focus/cursor by default. Supports coord_space='window'|'image'|'screen'|'percent'|'fraction', title/title_contains window rebinding, visual frame-diff wait_for='stable'|'change'|'settle', 'drag' with either (from_x, from_y, to_x, to_y) or (x, y, dx, dy), plus screenshot_after/inspect_after.",
+		Description: "Perform macOS/Windows UI action (background-first via AX/UIA refs sN:eM, hit-test, menu, targeted type/scroll; foreground HID restores focus/cursor). Supports coord_space, window rebind, wait_for, drag, screenshot_after/inspect_after.",
 		InputSchema: objectSchema(map[string]JSONSchema{
-			"action": {
-				Type:        "string",
-				Description: "Action to perform.",
-				Enum:        append([]string(nil), validUIActActions...),
-			},
-			"ref": {
-				Type:        "string",
-				Description: "Element handle from ui_inspect or ui_screenshot(annotate=true) (prefer generation-qualified 's1:e12'; bare 'e12' also accepted) for press, set_value, focus, click, scroll, or type.",
-			},
-			"window_id": {
-				Type:        "integer",
-				Description: "Target window_id from ui_list_windows (always takes precedence for bounds, occlusion, and screenshot_after).",
-			},
-			"pid": {
-				Type:        "integer",
-				Description: "Target process ID when window_id is omitted, or optional child renderer PID paired with window_id for AX hit-testing.",
-			},
-			"app": {
-				Type:        "string",
-				Description: "Target application name or bundle_id.",
-			},
-			"title": {
-				Type:        "string",
-				Description: "Optional exact case-insensitive window title selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
-			},
-			"title_contains": {
-				Type:        "string",
-				Description: "Optional case-insensitive window title substring selector (also used to automatically rebind if window_id rebuilt after navigation, returning rebound_window_id).",
-			},
-			"coord_space": {
-				Type:        "string",
-				Description: "Coordinate system for x/y: 'window' (default when window_id/app set), 'image' (pixels on last ui_screenshot; rejected if window moved/resized), 'screen' (global logical points), 'percent' (window-relative 0..100 if any value > 1, else 0..1), or 'fraction' (window-relative 0..1).",
-				Enum:        []string{"window", "image", "screen", "percent", "fraction"},
-			},
-			"x": {
-				Type:        "number",
-				Description: "X coordinate in coord_space (or target screen X for move_window/resize_window, or drag start X when paired with dx/dy).",
-			},
-			"y": {
-				Type:        "number",
-				Description: "Y coordinate in coord_space (or target screen Y for move_window/resize_window, or drag start Y when paired with dx/dy).",
-			},
-			"width":  {Type: "number", Description: "Target window width in logical points for resize_window."},
-			"height": {Type: "number", Description: "Target window height in logical points for resize_window."},
-			"from_x": {Type: "number", Description: "Drag start X in coord_space."},
-			"from_y": {Type: "number", Description: "Drag start Y in coord_space."},
-			"to_x":   {Type: "number", Description: "Drag end X in coord_space."},
-			"to_y":   {Type: "number", Description: "Drag end Y in coord_space."},
-			"dx":     {Type: "number", Description: "Horizontal scroll lines (for action='scroll') or drag X delta (for action='drag' with x/y)."},
-			"dy":     {Type: "number", Description: "Vertical scroll lines (negative = scroll down, positive = scroll up) or drag Y delta (for action='drag' with x/y)."},
-			"steps":  {Type: "integer", Description: "For action='scroll', split dx/dy across N incremental scroll events (default 1, range 1-30)."},
-			"unit": {
-				Type:        "string",
-				Description: "Scroll delta unit for action='scroll': 'line' (default) or 'pixel'.",
-				Enum:        []string{"line", "pixel"},
-			},
-			"verify_change": {
-				Type:        "boolean",
-				Description: "For action='scroll', compare lightweight before/after window pixel fingerprints and report scrolled=true/false (default false).",
-			},
-			"fallback_foreground": {
-				Type:        "boolean",
-				Description: "For background action='scroll' (when not in background_only mode), automatically fall back to foreground HID scroll if background scroll did not move the content (default false; implies verify_change=true).",
-			},
-			"text": {Type: "string", Description: "UTF-8/CJK text for 'set_value' or 'type'."},
-			"method": {
-				Type:        "string",
-				Description: "Text entry strategy for 'type': 'auto' (default: AX/UIA value -> PID/WM_CHAR unicode keystrokes in background, or paste in foreground), 'keystrokes', or 'paste' (foreground clipboard paste; blocked in --background-only mode).",
-				Enum:        []string{"auto", "keystrokes", "paste"},
-			},
-			"clear":       {Type: "boolean", Description: "Clear existing text before typing/setting value."},
-			"press_enter": {Type: "boolean", Description: "Send Enter/Confirm after setting value or typing."},
-			"key": {
-				Type:        "string",
-				Description: "Single key name for action='key' or 'hotkey' (e.g. 'enter', 'escape', 'tab', 'space', 'backspace', 'up', 'down'); normalized into keys=[key] when keys is omitted.",
-			},
-			"keys": {
-				Type:        "array",
-				Description: "Key chord for 'hotkey' or 'key', e.g. ['cmd','l'], ['cmd','shift','g'], ['enter'], ['escape'].",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"modifiers": {
-				Type:        "array",
-				Description: "Optional modifier keys held during click (e.g. ['cmd'], ['shift']).",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"menu_path": {
-				Type:        "array",
-				Description: "Menu bar path for action='menu', e.g. ['File', 'New Window'].",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"background": {
-				Type:        "boolean",
-				Description: "Run in background without stealing focus or moving the physical mouse (default true). Set false or activate=true when targeting custom-drawn surfaces without AX elements.",
-			},
-			"background_only": {
-				Type:        "boolean",
-				Description: "Enforce strict background-only mode for this call (blocks activate/raise/drag/move/paste/foreground fallback; cannot weaken server --background-only).",
-			},
-			"activate": {
-				Type:        "boolean",
-				Description: "Explicitly bring the target app to the foreground before acting (default false; blocked in --background-only mode).",
-			},
-			"on_occluded": {
-				Type:        "string",
-				Description: "Occlusion policy for foreground HID actions targeting a window: 'raise' (default: raise the target window, re-verify occlusion, and abort with an error if still occluded), 'error' (abort immediately without raising), or 'warn' (legacy best-effort delivery with occluded=true warning).",
-				Enum:        []string{"raise", "error", "warn"},
-			},
-			"restore_focus": {
-				Type:        "boolean",
-				Description: "Restore the previously active application after a foreground action finishes (default true when foreground activation occurs, except for activate/raise/open_app).",
-			},
-			"restore_cursor": {
-				Type:        "boolean",
-				Description: "Restore physical mouse pointer after foreground coordinate actions (default true).",
-			},
-			"fallback_click": {
-				Type:        "boolean",
-				Description: "For action='press', allow coordinate click fallback when AXPress fails (default true).",
-			},
-			"hold_ms": {
-				Type:        "integer",
-				Description: "Mouse button hold duration in ms for click actions (default 30, range 20-5000).",
-			},
-			"duration_ms": {
-				Type:        "integer",
-				Description: "Drag gesture duration in ms for action='drag' (default 250, range 50-3000).",
-			},
-			"wait_ms": {
-				Type:        "integer",
-				Description: "Wait duration in ms (for action='wait', max 10000; or post-action settle delay, max 10000, reported as settled_ms).",
-			},
-			"wait_for": {
-				Type:        "string",
-				Description: "For action='wait', visual window frame-diff wait mode: 'stable' (wait until target window stops animating for stable_ms), 'change' (wait until window visual change exceeds threshold), or 'settle' (wait for change first, then stability).",
-				Enum:        []string{"stable", "change", "settle"},
-			},
-			"wait_for_query": {
-				Type:        "string",
-				Description: "For action='wait', poll UI tree until an element matching this substring appears (or disappears).",
-			},
-			"wait_until": {
-				Type:        "string",
-				Description: "Condition for wait_for_query: 'present' (default) or 'gone'.",
-				Enum:        []string{"present", "gone"},
-			},
-			"threshold": {
-				Type:        "number",
-				Description: "Normalized frame-diff threshold (0.0005..0.5, default 0.012) for wait_for='stable'|'change'|'settle'.",
-			},
-			"stable_ms": {
-				Type:        "integer",
-				Description: "Continuous quiet window in ms required for wait_for='stable'|'settle' (default 500, range 100-5000).",
-			},
-			"poll_ms": {
-				Type:        "integer",
-				Description: "Frame polling interval in ms for wait_for='stable'|'change'|'settle' (default 180, range 50-1000).",
-			},
-			"timeout_ms":       {Type: "integer", Description: "Timeout in ms for wait_for / wait_for_query (default 5000, max 15000)."},
-			"inspect_after":    {Type: "boolean", Description: "Return updated ui_inspect nodes after the action."},
-			"screenshot_after": {Type: "boolean", Description: "Capture and return updated window screenshot after the action."},
-			"full_screen":      {Type: "boolean", Description: "When screenshot_after=true, capture full screen (disabled under --allow-app)."},
+			"action":              {Type: "string", Enum: append([]string(nil), validUIActActions...)},
+			"ref":                 {Type: "string", Description: "Element ref (e.g. 's1:e12')."},
+			"window_id":           {Type: "integer", Description: "Target window_id."},
+			"pid":                 {Type: "integer", Description: "PID or child renderer PID."},
+			"app":                 {Type: "string", Description: "App name/bundle_id."},
+			"title":               {Type: "string", Description: "Exact title (enables rebind)."},
+			"title_contains":      {Type: "string", Description: "Title substring (enables rebind)."},
+			"coord_space":         {Type: "string", Enum: []string{"window", "image", "screen", "percent", "fraction"}},
+			"x":                   {Type: "number"},
+			"y":                   {Type: "number"},
+			"width":               {Type: "number", Description: "resize_window width."},
+			"height":              {Type: "number", Description: "resize_window height."},
+			"from_x":              {Type: "number"},
+			"from_y":              {Type: "number"},
+			"to_x":                {Type: "number"},
+			"to_y":                {Type: "number"},
+			"dx":                  {Type: "number", Description: "Scroll/drag X delta."},
+			"dy":                  {Type: "number", Description: "Scroll/drag Y delta (-=down)."},
+			"steps":               {Type: "integer", Description: "scroll steps (1-30)."},
+			"unit":                {Type: "string", Enum: []string{"line", "pixel"}},
+			"verify_change":       {Type: "boolean", Description: "scroll: verify pixel change."},
+			"fallback_foreground": {Type: "boolean", Description: "scroll: foreground fallback if unchanged."},
+			"text":                {Type: "string", Description: "UTF-8/CJK text."},
+			"method":              {Type: "string", Description: "type method.", Enum: []string{"auto", "keystrokes", "paste"}},
+			"clear":               {Type: "boolean"},
+			"press_enter":         {Type: "boolean"},
+			"key":                 {Type: "string", Description: "Single key (enter/escape/tab/up/down/...)."},
+			"keys":                {Type: "array", Description: "Key chord (e.g. ['cmd','l']).", Items: &JSONSchema{Type: "string"}},
+			"modifiers":           {Type: "array", Description: "Click modifiers.", Items: &JSONSchema{Type: "string"}},
+			"menu_path":           {Type: "array", Description: "Menu path (e.g. ['File','New']).", Items: &JSONSchema{Type: "string"}},
+			"background":          {Type: "boolean", Description: "Default true."},
+			"background_only":     {Type: "boolean", Description: "Forbid foreground HID/paste."},
+			"activate":            {Type: "boolean", Description: "Focus app first."},
+			"on_occluded":         {Type: "string", Description: "Default 'raise'.", Enum: []string{"raise", "error", "warn"}},
+			"restore_focus":       {Type: "boolean", Description: "Default true."},
+			"restore_cursor":      {Type: "boolean", Description: "Default true."},
+			"fallback_click":      {Type: "boolean", Description: "press: click fallback (default true)."},
+			"hold_ms":             {Type: "integer", Description: "click hold ms (20-5000)."},
+			"duration_ms":         {Type: "integer", Description: "drag ms (50-3000)."},
+			"wait_ms":             {Type: "integer", Description: "Wait/settle ms (max 10000)."},
+			"wait_for":            {Type: "string", Description: "Frame-diff wait.", Enum: []string{"stable", "change", "settle"}},
+			"wait_for_query":      {Type: "string", Description: "Poll UI substring."},
+			"wait_until":          {Type: "string", Enum: []string{"present", "gone"}},
+			"threshold":           {Type: "number", Description: "wait_for diff (0.0005-0.5)."},
+			"stable_ms":           {Type: "integer", Description: "wait_for quiet ms (100-5000)."},
+			"poll_ms":             {Type: "integer", Description: "wait_for poll ms (50-1000)."},
+			"timeout_ms":          {Type: "integer", Description: "Wait timeout ms (5000/15000 max)."},
+			"inspect_after":       {Type: "boolean"},
+			"screenshot_after":    {Type: "boolean"},
+			"full_screen":         {Type: "boolean", Description: "screenshot_after: full screen."},
 		}, "action"),
 		Annotations: mutatingAnnotations("Perform Desktop UI Action", true, false),
 	}, s.toolUIAct)
@@ -1259,7 +1026,7 @@ func (a *uiScreenshotArgs) toParams() map[string]any {
 		params["format"] = strings.ToLower(s)
 	}
 	if a.Quality != nil {
-		params["quality"] = *a.Quality
+		params["quality"] = normalizeJPEGQualityFloat(*a.Quality)
 	}
 	if s := strings.TrimSpace(a.Engine); s != "" {
 		params["engine"] = strings.ToLower(s)

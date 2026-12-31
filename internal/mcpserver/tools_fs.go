@@ -54,14 +54,8 @@ func (s *Server) registerTools() {
 
 func workspaceTargetProps() map[string]JSONSchema {
 	return map[string]JSONSchema{
-		"workspace": {
-			Type:        "string",
-			Description: "Optional workspace ID, folder name, or path when multiple workspaces are connected.",
-		},
-		"worktree": {
-			Type:        "string",
-			Description: "Optional managed worktree name (from worktree_create) to operate inside an isolated branch.",
-		},
+		"workspace": {Type: "string", Description: "Workspace ID, name, or path."},
+		"worktree":  {Type: "string", Description: "Managed worktree name (from worktree_create)."},
 	}
 }
 
@@ -94,7 +88,7 @@ func (s *Server) resolveBaseWorkspace(ctx context.Context, workspaceSelector str
 func (s *Server) registerFSTools() {
 	s.addTool(ToolDef{
 		Name:        "workspace_list",
-		Description: "List all local project workspaces currently available to GBX (from CLI flags, ~/.gbx/mcp.json, workspace_add, and/or MCP connected folders).",
+		Description: "List available local project workspaces.",
 		InputSchema: objectSchema(nil),
 		Annotations: readOnlyAnnotations("List Workspaces"),
 	}, s.toolWorkspaceList)
@@ -102,32 +96,20 @@ func (s *Server) registerFSTools() {
 	if !s.workspaces.Locked() {
 		s.addTool(ToolDef{
 			Name:        "workspace_add",
-			Description: "Register a local project directory (or a parent directory of multiple Git repositories when as_root=true, automatically discovering 1- and 2-level nested Git repos) and optionally persist it to ~/.gbx/mcp.json.",
+			Description: "Register a local repo directory (or parent dir of repos when as_root=true) and optionally save to ~/.gbx/mcp.json.",
 			InputSchema: objectSchema(map[string]JSONSchema{
-				"path": {
-					Type:        "string",
-					Description: "Absolute local path of the repository or parent code directory (e.g. '/Users/you/Space/GitHub').",
-				},
-				"as_root": {
-					Type:        "boolean",
-					Description: "Set true when path is a parent directory containing multiple repositories/sub-groups rather than a single repository.",
-				},
-				"persist": {
-					Type:        "boolean",
-					Description: "Persist this directory in ~/.gbx/mcp.json for future sessions (default true).",
-				},
+				"path":    {Type: "string", Description: "Absolute path of repo or parent directory."},
+				"as_root": {Type: "boolean", Description: "True if path is a parent dir containing multiple repos."},
+				"persist": {Type: "boolean", Description: "Save to ~/.gbx/mcp.json (default true)."},
 			}, "path"),
 			Annotations: mutatingAnnotations("Add Workspace", false, true),
 		}, s.toolWorkspaceAdd)
 
 		s.addTool(ToolDef{
 			Name:        "workspace_remove",
-			Description: "Unregister a previously added workspace or workspace-root path from the server and ~/.gbx/mcp.json.",
+			Description: "Unregister a workspace or workspace-root path.",
 			InputSchema: objectSchema(map[string]JSONSchema{
-				"path": {
-					Type:        "string",
-					Description: "Absolute path to remove.",
-				},
+				"path": {Type: "string", Description: "Absolute path to remove."},
 			}, "path"),
 			Annotations: mutatingAnnotations("Remove Workspace", false, true),
 		}, s.toolWorkspaceRemove)
@@ -135,76 +117,45 @@ func (s *Server) registerFSTools() {
 
 	s.addTool(ToolDef{
 		Name:        "list_dir",
-		Description: "List files and subdirectories at a relative directory path inside the workspace.",
+		Description: "List files and subdirectories in the workspace.",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"path": {
-				Type:        "string",
-				Description: "Workspace-relative directory path (empty or '.' for workspace root).",
-			},
+			"path": {Type: "string", Description: "Workspace-relative directory path (empty or '.' for root)."},
 		})),
 		Annotations: readOnlyAnnotations("List Directory"),
 	}, s.toolListDir)
 
 	s.addTool(ToolDef{
 		Name:        "read_file",
-		Description: "Read one UTF-8 text file (via 'path') or multiple files in a single batch call (via 'paths') inside the workspace, returning SHA-256 hashes for safe editing.",
+		Description: "Read one UTF-8 file ('path') or batch of files ('paths') with SHA-256 hashes.",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"path": {
-				Type:        "string",
-				Description: "Workspace-relative path of a single file to read.",
-			},
-			"paths": {
-				Type:        "array",
-				Description: "Optional list of workspace-relative file paths to read together in one call (up to 20 files).",
-				Items:       &JSONSchema{Type: "string"},
-			},
-			"start_line": {
-				Type:        "integer",
-				Description: "Optional 1-based starting line number (inclusive, applies when reading a single path).",
-			},
-			"end_line": {
-				Type:        "integer",
-				Description: "Optional 1-based ending line number (inclusive, applies when reading a single path).",
-			},
+			"path":       {Type: "string", Description: "Workspace-relative file path."},
+			"paths":      {Type: "array", Description: "Batch of workspace-relative file paths (up to 20).", Items: &JSONSchema{Type: "string"}},
+			"start_line": {Type: "integer", Description: "1-based start line (inclusive, single path)."},
+			"end_line":   {Type: "integer", Description: "1-based end line (inclusive, single path)."},
 		})),
 		Annotations: readOnlyAnnotations("Read File"),
 	}, s.toolReadFile)
 
 	s.addTool(ToolDef{
 		Name:        "edit_file",
-		Description: "Replace exact text blocks in one file (via path/old_string/new_string) or apply multiple edits atomically in a single call (via 'edits'), checking expected_hash when provided.",
+		Description: "Replace exact text in one file (path/old_string/new_string) or batch of edits ('edits') with optional expected_hash check.",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"path": {
-				Type:        "string",
-				Description: "Workspace-relative path of the file to modify (when applying a single edit).",
-			},
-			"old_string": {
-				Type:        "string",
-				Description: "Exact existing text to replace.",
-			},
-			"new_string": {
-				Type:        "string",
-				Description: "Replacement text (may be empty to delete old_string).",
-			},
-			"replace_all": {
-				Type:        "boolean",
-				Description: "Set true to replace every occurrence of old_string in the file.",
-			},
-			"expected_hash": {
-				Type:        "string",
-				Description: "Optional SHA-256 hash returned by read_file; refuses the edit if the file changed on disk.",
-			},
+			"path":          {Type: "string", Description: "Workspace-relative file path."},
+			"old_string":    {Type: "string", Description: "Exact text to replace."},
+			"new_string":    {Type: "string", Description: "Replacement text (empty to delete)."},
+			"replace_all":   {Type: "boolean", Description: "Replace every occurrence."},
+			"expected_hash": {Type: "string", Description: "Optional SHA-256 hash from read_file."},
 			"edits": {
 				Type:        "array",
-				Description: "Optional batch of edits across one or more files in the workspace, validated before writing.",
+				Description: "Batch of edits validated before writing.",
 				Items: &JSONSchema{
 					Type: "object",
 					Properties: map[string]JSONSchema{
 						"path":          {Type: "string", Description: "Workspace-relative file path."},
-						"old_string":    {Type: "string", Description: "Exact existing text to replace."},
+						"old_string":    {Type: "string", Description: "Exact text to replace."},
 						"new_string":    {Type: "string", Description: "Replacement text."},
 						"replace_all":   {Type: "boolean", Description: "Replace all occurrences."},
-						"expected_hash": {Type: "string", Description: "Optional SHA-256 hash from read_file."},
+						"expected_hash": {Type: "string", Description: "Optional SHA-256 hash."},
 					},
 					Required: []string{"path", "old_string", "new_string"},
 				},
@@ -215,57 +166,26 @@ func (s *Server) registerFSTools() {
 
 	s.addTool(ToolDef{
 		Name:        "write_file",
-		Description: "Create a new file or replace an entire file inside the workspace atomically.",
+		Description: "Create or replace a UTF-8 file atomically in the workspace.",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"path": {
-				Type:        "string",
-				Description: "Workspace-relative path of the file to create or overwrite.",
-			},
-			"content": {
-				Type:        "string",
-				Description: "Full UTF-8 text content to write.",
-			},
-			"expected_hash": {
-				Type:        "string",
-				Description: "Optional SHA-256 hash of the existing file when updating; leave empty for new files.",
-			},
-			"overwrite": {
-				Type:        "boolean",
-				Description: "Allow overwriting an existing file when expected_hash is omitted.",
-			},
+			"path":          {Type: "string", Description: "Workspace-relative file path."},
+			"content":       {Type: "string", Description: "Full UTF-8 file content."},
+			"expected_hash": {Type: "string", Description: "Optional existing SHA-256 hash."},
+			"overwrite":     {Type: "boolean", Description: "Allow overwriting without expected_hash."},
 		}), "path", "content"),
 		Annotations: mutatingAnnotations("Write File", false, true),
 	}, s.toolWriteFile)
 
 	s.addTool(ToolDef{
 		Name:        "search_code",
-		Description: "Search file contents (like git grep) or file names inside the workspace.",
+		Description: "Search file contents or file names in the workspace.",
 		InputSchema: objectSchema(withTargetProps(map[string]JSONSchema{
-			"query": {
-				Type:        "string",
-				Description: "Search string, regular expression, or file name pattern.",
-			},
-			"mode": {
-				Type:        "string",
-				Description: "Search 'content' (default) for lines inside files, or 'files' for matching file paths.",
-				Enum:        []string{"content", "files"},
-			},
-			"path": {
-				Type:        "string",
-				Description: "Optional workspace-relative directory or file to scope the search.",
-			},
-			"regex": {
-				Type:        "boolean",
-				Description: "Treat query as a regular expression in content mode (default false: literal substring).",
-			},
-			"case_sensitive": {
-				Type:        "boolean",
-				Description: "Match case-sensitively in content mode (default false: case-insensitive).",
-			},
-			"limit": {
-				Type:        "integer",
-				Description: "Maximum matches to return (default 50, max 200).",
-			},
+			"query":          {Type: "string", Description: "Search text, regex, or filename pattern."},
+			"mode":           {Type: "string", Description: "'content' (default) or 'files'.", Enum: []string{"content", "files"}},
+			"path":           {Type: "string", Description: "Relative path scope."},
+			"regex":          {Type: "boolean", Description: "Regex in content mode (default false)."},
+			"case_sensitive": {Type: "boolean", Description: "Case-sensitive in content mode (default false)."},
+			"limit":          {Type: "integer", Description: "Max matches (default 50, max 200)."},
 		}), "query"),
 		Annotations: readOnlyAnnotations("Search Code"),
 	}, s.toolSearchCode)

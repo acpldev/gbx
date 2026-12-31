@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,18 +25,22 @@ import (
 type fakeCDPServer struct {
 	srv *httptest.Server
 
-	mu            sync.Mutex
-	targets       []cdpTargetInfo
-	sessions      map[string]string // sessionID -> targetID
-	activeTarget  string
-	navHistory    []map[string]any
-	navIdx        int
-	inputEvents   []map[string]any
-	insertedText  []string
-	uploadedFiles []string
-	emulateParams map[string]any
-	waitPolls     int
-	pngBase64     string
+	mu             sync.Mutex
+	targets        []cdpTargetInfo
+	sessions       map[string]string // sessionID -> targetID
+	activeTarget   string
+	navHistory     []map[string]any
+	navIdx         int
+	inputEvents    []map[string]any
+	insertedText   []string
+	uploadedFiles  []string
+	emulateParams  map[string]any
+	waitPolls      int
+	pngBase64      string
+	shotBase64     string
+	lastShotParams map[string]any
+	evalDelay      time.Duration
+	sendDelay      time.Duration
 }
 
 func newFakeCDPServer(t *testing.T) *fakeCDPServer {
@@ -98,9 +104,12 @@ func (f *fakeCDPServer) handleBrowserWS(w http.ResponseWriter, r *http.Request) 
 	}
 	defer ws.Close()
 
+	var writeMu sync.Mutex
 	sendJSON := func(v any) {
 		b, _ := json.Marshal(v)
+		writeMu.Lock()
 		_ = ws.WriteText(b)
+		writeMu.Unlock()
 	}
 
 	for {
@@ -357,7 +366,18 @@ func (f *fakeCDPServer) handleBrowserWS(w http.ResponseWriter, r *http.Request) 
 			reply(map[string]any{})
 
 		case "Page.captureScreenshot":
-			reply(map[string]any{"data": f.pngBase64})
+			f.mu.Lock()
+			cp := make(map[string]any, len(req.Params))
+			for k, v := range req.Params {
+				cp[k] = v
+			}
+			f.lastShotParams = cp
+			data := f.shotBase64
+			if data == "" {
+				data = f.pngBase64
+			}
+			f.mu.Unlock()
+			reply(map[string]any{"data": data})
 
 		case "Input.dispatchMouseEvent", "Input.dispatchKeyEvent":
 			f.mu.Lock()
@@ -395,13 +415,36 @@ func (f *fakeCDPServer) handleBrowserWS(w http.ResponseWriter, r *http.Request) 
 			reply(map[string]any{})
 
 		case "Performance.getMetrics":
-			reply(map[string]any{"metrics": []map[string]any{{"name": "Nodes", "value": 128}}})
+			f.mu.Lock()
+			delay := f.sendDelay
+			f.mu.Unlock()
+			if delay > 0 {
+				go func(d time.Duration) {
+					time.Sleep(d)
+					reply(map[string]any{"metrics": []map[string]any{{"name": "Nodes", "value": 128}}})
+				}(delay)
+			} else {
+				reply(map[string]any{"metrics": []map[string]any{{"name": "Nodes", "value": 128}}})
+			}
 
 		case "Runtime.evaluate":
 			expr, _ := req.Params["expression"].(string)
+			f.mu.Lock()
+			delay := f.evalDelay
+			f.mu.Unlock()
+			respondEval := func(res map[string]any) {
+				if delay > 0 {
+					go func(d time.Duration) {
+						time.Sleep(d)
+						reply(res)
+					}(delay)
+				} else {
+					reply(res)
+				}
+			}
 			switch {
 			case strings.Contains(expr, "document.readyState"):
-				reply(map[string]any{"result": map[string]any{"type": "string", "value": "complete"}})
+				respondEval(map[string]any{"result": map[string]any{"type": "string", "value": "complete"}})
 			case strings.Contains(expr, "location.href || ''"):
 				f.mu.Lock()
 				tid := f.sessions[req.SessionID]
@@ -414,7 +457,7 @@ func (f *fakeCDPServer) handleBrowserWS(w http.ResponseWriter, r *http.Request) 
 				f.mu.Unlock()
 				reply(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"title": curTitle, "url": curURL}}})
 			case strings.Contains(expr, "const __opts ="):
-				reply(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{
+				respondEval(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{
 					"title":            "Dashboard",
 					"url":              "http://localhost:3000/dashboard",
 					"content":          "Welcome to CDP Dashboard",
@@ -429,16 +472,16 @@ func (f *fakeCDPServer) handleBrowserWS(w http.ResponseWriter, r *http.Request) 
 					f.waitPolls++
 					matched := f.waitPolls >= 2
 					f.mu.Unlock()
-					reply(map[string]any{"result": map[string]any{"type": "boolean", "value": matched}})
+					respondEval(map[string]any{"result": map[string]any{"type": "boolean", "value": matched}})
 				} else {
-					reply(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"x": 120.5, "y": 240.0, "width": 80.0, "height": 32.0}}})
+					respondEval(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"x": 120.5, "y": 240.0, "width": 80.0, "height": 32.0}}})
 				}
 			case strings.Contains(expr, "isContentEditable") || strings.Contains(expr, `dispatchEvent(new Event("change"`):
-				reply(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true}}})
+				respondEval(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true}}})
 			case strings.Contains(expr, "await fetch"):
-				reply(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"status": 200, "async": true}}})
+				respondEval(map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"status": 200, "async": true}}})
 			default:
-				reply(map[string]any{"result": map[string]any{"type": "string", "value": "eval-ok"}})
+				respondEval(map[string]any{"result": map[string]any{"type": "string", "value": "eval-ok"}})
 			}
 
 		default:
@@ -905,3 +948,401 @@ func (noopCUABackend) Call(context.Context, string, map[string]any) (json.RawMes
 	return json.RawMessage(`{"windows":[]}`), nil
 }
 func (noopCUABackend) Close() error { return nil }
+
+func makePatternTestImage(w, h int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			// High-frequency textured gradient so JPEG/PNG bytes vary realistically with dimensions & quality.
+			v := uint8((x*7 + y*13 + ((x/16)^(y/16))*31) & 0xff)
+			r := uint8((x*255)/w) ^ (v & 0x3f)
+			g := uint8((y*255)/h) ^ ((v >> 2) & 0x3f)
+			b := v
+			i := y*img.Stride + x*4
+			img.Pix[i+0] = r
+			img.Pix[i+1] = g
+			img.Pix[i+2] = b
+			img.Pix[i+3] = 255
+		}
+	}
+	return img
+}
+
+func TestNormalizeJPEGQualityFloatAndInt(t *testing.T) {
+	floatPtr := func(v float64) *float64 { return &v }
+	intCases := []struct {
+		in   *float64
+		defQ int
+		want int
+	}{
+		{nil, 85, 85},
+		{nil, 0, 0},
+		{floatPtr(0), 85, 85},
+		{floatPtr(-5), 85, 85},
+		{floatPtr(math.NaN()), 85, 85},
+		{floatPtr(math.Inf(1)), 85, 85},
+		{floatPtr(0.001), 85, 1},
+		{floatPtr(0.7), 85, 70},
+		{floatPtr(0.85), 85, 85},
+		{floatPtr(1.0), 85, 100},
+		{floatPtr(2), 85, 2},
+		{floatPtr(70), 85, 70},
+		{floatPtr(75.6), 85, 76},
+		{floatPtr(100), 85, 100},
+		{floatPtr(150), 85, 100},
+	}
+	for _, tc := range intCases {
+		if got := normalizeJPEGQualityInt(tc.in, tc.defQ); got != tc.want {
+			t.Errorf("normalizeJPEGQualityInt(%v, %d) = %d, want %d", tc.in, tc.defQ, got, tc.want)
+		}
+	}
+
+	floatCases := []struct {
+		in   float64
+		want float64
+	}{
+		{0, 0.85},
+		{-1, 0.85},
+		{math.NaN(), 0.85},
+		{0.001, 0.01},
+		{0.7, 0.7},
+		{0.85, 0.85},
+		{1.0, 1.0},
+		{70, 0.7},
+		{75.6, 0.76},
+		{100, 1.0},
+		{150, 1.0},
+	}
+	for _, tc := range floatCases {
+		got := normalizeJPEGQualityFloat(tc.in)
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Errorf("normalizeJPEGQualityFloat(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify ui_screenshot normalizes integer 1..100 and float 0..1 qualities before forwarding.
+	rec := &recordingCUABackend{}
+	srv, err := New(Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		CUABackend:      rec,
+	})
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		raw  string
+		want float64
+	}{
+		{`{"window_id":101,"format":"jpeg","quality":70}`, 0.7},
+		{`{"window_id":101,"format":"jpeg","quality":0.7}`, 0.7},
+		{`{"window_id":101,"format":"jpeg","quality":100}`, 1.0},
+		{`{"window_id":101,"format":"jpeg","quality":150}`, 1.0},
+	} {
+		if _, err := srv.toolUIScreenshot(context.Background(), json.RawMessage(tc.raw)); err != nil {
+			t.Fatalf("toolUIScreenshot(%s) failed: %v", tc.raw, err)
+		}
+		last := rec.params[len(rec.params)-1]
+		gotQ, ok := last["quality"].(float64)
+		if !ok || math.Abs(gotQ-tc.want) > 1e-9 {
+			t.Fatalf("toolUIScreenshot(%s) forwarded quality=%#v, want %v", tc.raw, last["quality"], tc.want)
+		}
+	}
+}
+
+func TestBrowserCDPScreenshotQualityAndDownscaling(t *testing.T) {
+	fake := newFakeCDPServer(t)
+
+	// Encode a realistic 2000x1129 JPEG (matching the real session log).
+	src2000 := makePatternTestImage(2000, 1129)
+	var jpg2000 bytes.Buffer
+	if err := jpeg.Encode(&jpg2000, src2000, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatal(err)
+	}
+	raw2000Bytes := jpg2000.Bytes()
+	fake.mu.Lock()
+	fake.shotBase64 = base64.StdEncoding.EncodeToString(raw2000Bytes)
+	fake.mu.Unlock()
+
+	srv, err := New(Config{
+		ComputerUseOnly: true,
+		LockWorkspaces:  true,
+		BackgroundOnly:  true,
+		CUABackend:      noopCUABackend{},
+	})
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	defer srv.Close()
+
+	call := func(args map[string]any) (toolOutput, error) {
+		raw, _ := json.Marshal(args)
+		return srv.invokeLocalTool(context.Background(), "browser_cdp", raw)
+	}
+	if _, err := call(map[string]any{"action": "connect", "cdp_url": fake.srv.URL}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	// 1. Float quality=0.7 (real session failure case) + default max_dim=1280 downscale.
+	out, err := call(map[string]any{
+		"action":    "screenshot",
+		"target_id": "T1",
+		"format":    "jpeg",
+		"quality":   0.7,
+	})
+	if err != nil {
+		t.Fatalf("screenshot with quality=0.7 failed: %v", err)
+	}
+	fake.mu.Lock()
+	sentQ := fake.lastShotParams["quality"]
+	fake.mu.Unlock()
+	if sentQ != float64(70) {
+		t.Fatalf("CDP Page.captureScreenshot quality = %#v, want 70", sentQ)
+	}
+	var res BrowserCDPResult
+	if err := json.Unmarshal([]byte(out.Text), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ImageWidth != 1280 || res.ImageHeight != 723 || res.MimeType != "image/jpeg" {
+		t.Fatalf("expected 1280x723 image/jpeg, got %+v", res)
+	}
+	if len(out.Images) != 1 || out.Images[0].MimeType != "image/jpeg" {
+		t.Fatalf("unexpected image blocks: %+v", out.Images)
+	}
+	decodedInline, err := base64.StdEncoding.DecodeString(out.Images[0].Data)
+	if err != nil {
+		t.Fatalf("decode inline base64: %v", err)
+	}
+	cfg, fmtName, err := image.DecodeConfig(bytes.NewReader(decodedInline))
+	if err != nil || fmtName != "jpeg" || cfg.Width != 1280 || cfg.Height != 723 {
+		t.Fatalf("inline decoded image = %dx%d %s (err=%v), want 1280x723 jpeg", cfg.Width, cfg.Height, fmtName, err)
+	}
+	if len(decodedInline) != res.Bytes || len(decodedInline) >= len(raw2000Bytes) {
+		t.Fatalf("expected downscaled bytes (%d) == res.Bytes (%d) and < raw (%d)", len(decodedInline), res.Bytes, len(raw2000Bytes))
+	}
+
+	// 2. Re-encoding respects normalized JPEG quality (quality=0.3 < quality=0.95).
+	lowOut, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "format": "jpeg", "quality": 0.3})
+	if err != nil {
+		t.Fatalf("quality=0.3 failed: %v", err)
+	}
+	highOut, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "format": "jpeg", "quality": 0.95})
+	if err != nil {
+		t.Fatalf("quality=0.95 failed: %v", err)
+	}
+	var lowRes, highRes BrowserCDPResult
+	_ = json.Unmarshal([]byte(lowOut.Text), &lowRes)
+	_ = json.Unmarshal([]byte(highOut.Text), &highRes)
+	if lowRes.Bytes >= highRes.Bytes {
+		t.Fatalf("expected quality=0.3 bytes (%d) < quality=0.95 bytes (%d)", lowRes.Bytes, highRes.Bytes)
+	}
+
+	// 3. Integer and float edge cases: 85, 1.0 -> 100, 75.6 -> 76, 150 -> 100; string rejected.
+	for _, tc := range []struct {
+		q    any
+		want float64
+	}{
+		{85, 85},
+		{1.0, 100},
+		{75.6, 76},
+		{150, 100},
+	} {
+		if _, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "format": "jpeg", "quality": tc.q, "max_dim": 0}); err != nil {
+			t.Fatalf("quality=%v failed: %v", tc.q, err)
+		}
+		fake.mu.Lock()
+		gotQ := fake.lastShotParams["quality"]
+		fake.mu.Unlock()
+		if gotQ != tc.want {
+			t.Fatalf("quality=%v forwarded %#v, want %v", tc.q, gotQ, tc.want)
+		}
+	}
+	if _, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "format": "jpeg", "quality": "0.7"}); err == nil {
+		t.Fatal("expected string quality to be rejected")
+	}
+
+	// 4. Retina 2880x1626 with output_path: disk preserves full 2880x1626, inline downscales to 1280x723.
+	srcRetina := makePatternTestImage(2880, 1626)
+	var jpgRetina bytes.Buffer
+	if err := jpeg.Encode(&jpgRetina, srcRetina, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	fake.shotBase64 = base64.StdEncoding.EncodeToString(jpgRetina.Bytes())
+	fake.mu.Unlock()
+
+	diskPath := filepath.Join(t.TempDir(), "retina.jpg")
+	retOut, err := call(map[string]any{
+		"action":      "screenshot",
+		"target_id":   "T1",
+		"format":      "jpeg",
+		"quality":     85,
+		"output_path": diskPath,
+	})
+	if err != nil {
+		t.Fatalf("retina screenshot with output_path failed: %v", err)
+	}
+	var retRes BrowserCDPResult
+	_ = json.Unmarshal([]byte(retOut.Text), &retRes)
+	if retRes.ImageWidth != 1280 || retRes.ImageHeight != 723 || retRes.SavedPath != diskPath {
+		t.Fatalf("expected inline 1280x723 + saved_path=%q, got %+v", diskPath, retRes)
+	}
+	diskBytes, err := os.ReadFile(diskPath)
+	if err != nil {
+		t.Fatalf("read saved retina file: %v", err)
+	}
+	diskCfg, _, err := image.DecodeConfig(bytes.NewReader(diskBytes))
+	if err != nil || diskCfg.Width != 2880 || diskCfg.Height != 1626 {
+		t.Fatalf("expected full-res 2880x1626 on disk, got %dx%d err=%v", diskCfg.Width, diskCfg.Height, err)
+	}
+	if retRes.Bytes >= len(diskBytes) {
+		t.Fatalf("expected inline bytes (%d) < full-res disk bytes (%d)", retRes.Bytes, len(diskBytes))
+	}
+
+	// 5. max_dim=0 disables downscaling; explicit larger max_dim scales to requested size; no upscaling; negative rejected.
+	fake.mu.Lock()
+	fake.shotBase64 = base64.StdEncoding.EncodeToString(raw2000Bytes)
+	fake.mu.Unlock()
+
+	fullOut, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "format": "jpeg", "max_dim": 0})
+	if err != nil {
+		t.Fatalf("max_dim=0 failed: %v", err)
+	}
+	var fullRes BrowserCDPResult
+	_ = json.Unmarshal([]byte(fullOut.Text), &fullRes)
+	if fullRes.ImageWidth != 2000 || fullRes.ImageHeight != 1129 || fullRes.Bytes != len(raw2000Bytes) {
+		t.Fatalf("expected full 2000x1129 (%d bytes) for max_dim=0, got %+v", len(raw2000Bytes), fullRes)
+	}
+
+	midOut, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "format": "jpeg", "max_dim": 1600})
+	if err != nil {
+		t.Fatalf("max_dim=1600 failed: %v", err)
+	}
+	var midRes BrowserCDPResult
+	_ = json.Unmarshal([]byte(midOut.Text), &midRes)
+	if midRes.ImageWidth != 1600 || midRes.ImageHeight != 903 {
+		t.Fatalf("expected 1600x903 for max_dim=1600, got %+v", midRes)
+	}
+
+	noUpOut, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "format": "jpeg", "max_dim": 2560})
+	if err != nil {
+		t.Fatalf("max_dim=2560 failed: %v", err)
+	}
+	var noUpRes BrowserCDPResult
+	_ = json.Unmarshal([]byte(noUpOut.Text), &noUpRes)
+	if noUpRes.ImageWidth != 2000 || noUpRes.ImageHeight != 1129 {
+		t.Fatalf("expected no upscale for max_dim=2560, got %+v", noUpRes)
+	}
+
+	// 6. PNG format downscaling also works cleanly.
+	var png2000 bytes.Buffer
+	if err := png.Encode(&png2000, src2000); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	fake.shotBase64 = base64.StdEncoding.EncodeToString(png2000.Bytes())
+	fake.mu.Unlock()
+	pngOut, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "format": "png"})
+	if err != nil {
+		t.Fatalf("PNG downscale failed: %v", err)
+	}
+	var pngRes BrowserCDPResult
+	_ = json.Unmarshal([]byte(pngOut.Text), &pngRes)
+	if pngRes.ImageWidth != 1280 || pngRes.ImageHeight != 723 || pngRes.MimeType != "image/png" || pngRes.Bytes >= png2000.Len() {
+		t.Fatalf("unexpected PNG downscale result: %+v (raw=%d)", pngRes, png2000.Len())
+	}
+
+	if _, err := call(map[string]any{"action": "screenshot", "target_id": "T1", "max_dim": -1}); err == nil {
+		t.Fatal("expected negative max_dim to fail")
+	}
+}
+
+func TestBrowserCDPTimeoutMSHonoredInEvalAndSiblingActions(t *testing.T) {
+	fake := newFakeCDPServer(t)
+
+	cdpBackend := newDefaultBrowserCDPBackend(func(string, string, string) bool { return true }, true)
+	cdpBackend.defaultCallTimeout = 150 * time.Millisecond
+
+	srv, err := New(Config{
+		ComputerUseOnly:   true,
+		LockWorkspaces:    true,
+		BackgroundOnly:    true,
+		CUABackend:        noopCUABackend{},
+		BrowserCDPBackend: cdpBackend,
+	})
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	defer srv.Close()
+
+	call := func(args map[string]any) (toolOutput, error) {
+		raw, _ := json.Marshal(args)
+		return srv.invokeLocalTool(context.Background(), "browser_cdp", raw)
+	}
+
+	if _, err := call(map[string]any{"action": "connect", "cdp_url": fake.srv.URL}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if _, err := call(map[string]any{"action": "attach", "target_id": "T1"}); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+
+	// Non-positive timeout_ms must be rejected.
+	if _, err := call(map[string]any{"action": "eval", "target_id": "T1", "script": "1+1", "timeout_ms": 0}); err == nil {
+		t.Fatal("expected timeout_ms=0 to be rejected")
+	}
+	if _, err := call(map[string]any{"action": "eval", "target_id": "T1", "script": "1+1", "timeout_ms": -5}); err == nil {
+		t.Fatal("expected negative timeout_ms to be rejected")
+	}
+
+	// 1. eval exceeding defaultCallTimeout (150ms) fails without timeout_ms, succeeds with timeout_ms=1500.
+	fake.mu.Lock()
+	fake.evalDelay = 300 * time.Millisecond
+	fake.mu.Unlock()
+
+	if _, err := call(map[string]any{"action": "eval", "target_id": "T1", "script": "1+1"}); err == nil || !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("expected default timeout failure without timeout_ms, got: %v", err)
+	}
+	evalOut, err := call(map[string]any{"action": "eval", "target_id": "T1", "script": "1+1", "timeout_ms": 1500})
+	if err != nil || !strings.Contains(evalOut.Text, "eval-ok") {
+		t.Fatalf("expected eval with timeout_ms=1500 to succeed, got err=%v out=%s", err, evalOut.Text)
+	}
+
+	// 2. timeout_ms also tightens below a longer defaultCallTimeout.
+	if _, err := call(map[string]any{"action": "eval", "target_id": "T1", "script": "1+1", "timeout_ms": 100}); err == nil || !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("expected tight timeout_ms=100 to fail, got: %v", err)
+	}
+
+	// 3. Sibling action='send' honors timeout_ms too.
+	fake.mu.Lock()
+	fake.evalDelay = 0
+	fake.sendDelay = 300 * time.Millisecond
+	fake.mu.Unlock()
+
+	if _, err := call(map[string]any{"action": "send", "target_id": "T1", "cdp_method": "Performance.getMetrics"}); err == nil || !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("expected send without timeout_ms to hit default timeout, got: %v", err)
+	}
+	sendOut, err := call(map[string]any{"action": "send", "target_id": "T1", "cdp_method": "Performance.getMetrics", "timeout_ms": 1500})
+	if err != nil || !strings.Contains(sendOut.Text, "Nodes") {
+		t.Fatalf("expected send with timeout_ms=1500 to succeed, got err=%v out=%s", err, sendOut.Text)
+	}
+
+	// 4. wait_for bounds slow inner eval polls to timeout_ms instead of hanging.
+	fake.mu.Lock()
+	fake.sendDelay = 0
+	fake.evalDelay = 600 * time.Millisecond
+	fake.waitPolls = 0
+	fake.mu.Unlock()
+
+	started := time.Now()
+	_, err = call(map[string]any{"action": "wait_for", "target_id": "T1", "selector": ".slow", "timeout_ms": 150})
+	elapsed := time.Since(started)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected wait_for timeout error, got: %v", err)
+	}
+	if elapsed > 450*time.Millisecond {
+		t.Fatalf("wait_for overran timeout_ms=150: elapsed=%v", elapsed)
+	}
+}
