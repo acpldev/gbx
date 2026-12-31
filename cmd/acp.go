@@ -10,12 +10,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/acpldev/gbx/internal/groklaunch"
 	"github.com/acpldev/gbx/internal/process"
+	"github.com/acpldev/gbx/internal/provider"
 	"github.com/spf13/cobra"
 )
 
@@ -25,8 +28,23 @@ const (
 	acpModePlan    = "plan"
 	acpModeYOLO    = "bypassPermissions"
 
-	acpModeConfigID = "mode"
+	acpModeConfigID     = "mode"
+	acpProviderConfigID = "provider"
+
+	// ACP extension methods carry a leading "_" on the JSON-RPC wire (which
+	// agent-client-protocol strips before routing to Agent::ext_method).
+	acpExtReloadProviderModels = "_x.ai/gbx/reload_provider_models"
+	acpExtReloadMCP            = "_x.ai/gbx/reload_mcp"
+	acpExtUsage                = "_x.ai/gbx/usage"
+
+	acpRPCMethodNotFound = -32601
 )
+
+// acpProviderSwitcher abstracts ControlGateway.SwitchProvider for zero-restart
+// live provider hot-switching and isolated tests.
+type acpProviderSwitcher interface {
+	SwitchProvider(ctx context.Context, req groklaunch.SwitchProviderRequest) (*groklaunch.SwitchProviderResponse, error)
+}
 
 type acpOptions struct {
 	id             string
@@ -255,6 +273,9 @@ func startGrokACPWorker(ctx context.Context, opts *acpOptions, logger *acpLogger
 		})
 		return waitErr
 	})
+	if prep.control != nil {
+		w.control = prep.control
+	}
 	w.waitDone = waitDone
 	return w, nil
 }
@@ -360,7 +381,21 @@ func runACPCommand(ctx context.Context, opts *acpOptions) error {
 			l.Infof("control %s requested (provider_override=%q model_override=%q effort_override=%q mode_override=%q force=%v)",
 				action, req.Provider, req.Model, req.Effort, req.Mode, req.Force)
 
-			resp, err := p.swapWorker(opCtx, action, req.Force, func(spawnCtx context.Context) (*acpWorker, string, error) {
+			var inPlace *acpInPlaceReloadParams
+			if action == "reload" && !req.Force {
+				if targetProv, bypassMode, cfgErr := resolveACPTargetProvider(nextOpts.providerName); cfgErr == nil && targetProv != "" && !provider.IsDefaultProvider(targetProv) {
+					nextMode, _ := resolveACPInitialMode(nextOpts.mode, bypassMode)
+					inPlace = &acpInPlaceReloadParams{
+						provider:     targetProv,
+						model:        strings.TrimSpace(req.Model),
+						effort:       normalizeACPEffort(req.Effort),
+						mode:         nextMode,
+						explicitMode: strings.TrimSpace(req.Mode) != "",
+					}
+				}
+			}
+
+			resp, err := p.reloadOrSwap(opCtx, action, req, inPlace, func(spawnCtx context.Context) (*acpWorker, string, error) {
 				w, serr := startGrokACPWorker(spawnCtx, &nextOpts, l)
 				if serr != nil {
 					return nil, "", serr
@@ -380,8 +415,8 @@ func runACPCommand(ctx context.Context, opts *acpOptions) error {
 			stateMu.Lock()
 			curOpts = nextOpts
 			stateMu.Unlock()
-			l.Infof("control %s succeeded: provider=%s->%s worker_pid=%d->%d mode=%s restored_sessions=%d failed_sessions=%d duration=%dms",
-				action, resp.PreviousProvider, resp.Provider, resp.PreviousWorkerPID, resp.WorkerPID,
+			l.Infof("control %s succeeded: in_place=%v provider=%s->%s worker_pid=%d->%d mode=%s restored_sessions=%d failed_sessions=%d duration=%dms",
+				action, resp.InPlace, resp.PreviousProvider, resp.Provider, resp.PreviousWorkerPID, resp.WorkerPID,
 				resp.Mode, resp.RestoredSessions, len(resp.FailedSessions), resp.DurationMS)
 			return resp, nil
 		},
@@ -449,6 +484,13 @@ func runACPCommand(ctx context.Context, opts *acpOptions) error {
 
 	proxy := newACPProxyWithWorker(os.Stdin, os.Stdout, initialWorker, initialMode)
 	proxy.logger = logger
+	proxy.onProviderChange = func(nextProv string) {
+		stateMu.Lock()
+		if curOpts.providerName != "" {
+			curOpts.providerName = nextProv
+		}
+		stateMu.Unlock()
+	}
 	debugPath := strings.TrimSpace(opts.debugLog)
 	if debugPath == "" {
 		debugPath = strings.TrimSpace(os.Getenv("GBX_ACP_DEBUG_LOG"))
@@ -511,12 +553,15 @@ const (
 )
 
 type acpPendingReq struct {
-	kind       acpPendingKind
-	sessionID  string
-	mode       string
-	cwd        string
-	mcpServers any
-	startedAt  time.Time
+	kind         acpPendingKind
+	sessionID    string
+	mode         string
+	explicitMode bool
+	configID     string
+	configValue  string
+	cwd          string
+	mcpServers   any
+	startedAt    time.Time
 }
 
 type acpSessionState struct {
@@ -525,14 +570,17 @@ type acpSessionState struct {
 	mode          string
 	configOptions []map[string]any
 	nativeModeIDs map[string]bool
+	nativeModes   bool // true when worker natively advertises all 4 standard ACP modes
 	nativeModeOpt bool
 }
 
 type acpWorker struct {
 	pid        int
+	metaMu     sync.RWMutex
 	provider   string
 	managed    bool
 	bypassMode bool
+	control    acpProviderSwitcher
 
 	writeMu     sync.Mutex
 	in          io.Writer
@@ -540,8 +588,10 @@ type acpWorker struct {
 	closeInOnce sync.Once
 	reader      *bufio.Reader
 
-	stopFn   func(timeout time.Duration) error
-	waitDone <-chan error
+	stopFn       func(timeout time.Duration) error
+	waitDone     <-chan error
+	pumpDone     chan struct{}
+	pumpDoneOnce sync.Once
 
 	replaced atomic.Bool
 	cancelMu sync.Mutex
@@ -562,7 +612,37 @@ func newACPWorker(in io.Writer, out io.Reader, pid int, providerName string, man
 		inCloser:   closer,
 		reader:     bufio.NewReaderSize(out, 64*1024),
 		stopFn:     stopFn,
+		pumpDone:   make(chan struct{}),
 	}
+}
+
+func (w *acpWorker) providerName() string {
+	if w == nil {
+		return ""
+	}
+	w.metaMu.RLock()
+	defer w.metaMu.RUnlock()
+	return w.provider
+}
+
+func (w *acpWorker) setProviderName(name string) {
+	if w == nil {
+		return
+	}
+	w.metaMu.Lock()
+	w.provider = name
+	w.metaMu.Unlock()
+}
+
+func (w *acpWorker) markPumpDone() {
+	if w == nil {
+		return
+	}
+	w.pumpDoneOnce.Do(func() {
+		if w.pumpDone != nil {
+			close(w.pumpDone)
+		}
+	})
 }
 
 func (w *acpWorker) writeLine(line []byte) error {
@@ -628,16 +708,18 @@ type acpProxy struct {
 	workerErrCh chan error
 	workerWG    sync.WaitGroup
 
-	mu              sync.Mutex
-	initParams      json.RawMessage
-	pendingClient   map[string]acpPendingReq
-	inFlightPrompts map[string]string
-	idleCh          chan struct{}
-	internalIDs     map[string]struct{}
-	sessions        map[string]*acpSessionState
-	reloadCount     int
-	lastReloadAt    time.Time
-	nextInternal    atomic.Int64
+	mu               sync.Mutex
+	initParams       json.RawMessage
+	pendingClient    map[string]acpPendingReq
+	inFlightPrompts  map[string]string
+	idleCh           chan struct{}
+	internalIDs      map[string]struct{}
+	internalWaiters  map[string]chan acpJSONRPCMessage
+	sessions         map[string]*acpSessionState
+	reloadCount      int
+	lastReloadAt     time.Time
+	nextInternal     atomic.Int64
+	onProviderChange func(providerName string)
 }
 
 func newACPProxy(clientIn io.Reader, clientOut io.Writer, agentIn io.Writer, agentOut io.Reader, defaultMode string) *acpProxy {
@@ -663,6 +745,7 @@ func newACPProxyWithWorker(clientIn io.Reader, clientOut io.Writer, worker *acpW
 		inFlightPrompts: make(map[string]string),
 		idleCh:          idleCh,
 		internalIDs:     make(map[string]struct{}),
+		internalWaiters: make(map[string]chan acpJSONRPCMessage),
 		sessions:        make(map[string]*acpSessionState),
 	}
 	return p
@@ -692,7 +775,7 @@ func (p *acpProxy) statusSnapshot() acpInstanceStatus {
 	p.mu.Unlock()
 	if w != nil {
 		st.WorkerPID = w.pid
-		st.Provider = w.provider
+		st.Provider = w.providerName()
 	}
 	return st
 }
@@ -771,6 +854,7 @@ func (p *acpProxy) startWorkerPump(parentCtx context.Context, w *acpWorker) {
 	p.workerWG.Add(1)
 	go func() {
 		defer p.workerWG.Done()
+		defer w.markPumpDone()
 		defer wCancel()
 		err := p.pumpWorkerToClient(wCtx, w)
 		if w.replaced.Load() {
@@ -955,9 +1039,255 @@ func (p *acpProxy) pumpWorkerToClient(ctx context.Context, w *acpWorker) error {
 type acpWarmupSessionResult struct {
 	configOptions []map[string]any
 	nativeModeIDs map[string]bool
+	nativeModes   bool
 	nativeModeOpt bool
 	mode          string
 	restored      bool
+}
+
+type acpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func parseACPRPCError(raw json.RawMessage) (acpRPCError, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return acpRPCError{}, false
+	}
+	var rpcErr acpRPCError
+	if err := json.Unmarshal(trimmed, &rpcErr); err != nil {
+		return acpRPCError{Message: string(trimmed)}, true
+	}
+	return rpcErr, true
+}
+
+func resolveACPTargetProvider(override string) (providerName string, bypassMode bool, err error) {
+	cfg, err := loadGBXConfig()
+	if err != nil {
+		return "", false, err
+	}
+	name := strings.TrimSpace(override)
+	if name == "" {
+		name = strings.TrimSpace(cfg.ActiveProvider)
+	}
+	return name, cfg.BypassMode, nil
+}
+
+type acpInPlaceReloadParams struct {
+	provider     string
+	model        string
+	effort       string
+	mode         string
+	explicitMode bool
+}
+
+func (p *acpProxy) callActiveWorker(ctx context.Context, w *acpWorker, method string, params any) (acpJSONRPCMessage, error) {
+	if w == nil {
+		return acpJSONRPCMessage{}, errors.New("no active ACP worker")
+	}
+	id := fmt.Sprintf("gbx-acp-ext-%d", p.nextInternal.Add(1))
+	idRaw, _ := json.Marshal(id)
+	idKey := string(idRaw)
+
+	respCh := make(chan acpJSONRPCMessage, 1)
+	p.mu.Lock()
+	p.internalWaiters[idKey] = respCh
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.internalWaiters, idKey)
+		p.mu.Unlock()
+	}()
+
+	if params == nil {
+		params = map[string]any{}
+	}
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	}
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return acpJSONRPCMessage{}, err
+	}
+	p.debugf("P->A ext "+method, encoded)
+	if err := w.writeLine(encoded); err != nil {
+		return acpJSONRPCMessage{}, fmt.Errorf("ext write %s: %w", method, err)
+	}
+
+	select {
+	case resp := <-respCh:
+		return resp, nil
+	case <-w.pumpDone:
+		select {
+		case resp := <-respCh:
+			return resp, nil
+		default:
+			return acpJSONRPCMessage{}, fmt.Errorf("worker exited before responding to %s", method)
+		}
+	case <-ctx.Done():
+		return acpJSONRPCMessage{}, fmt.Errorf("ext %s timed out: %w", method, ctx.Err())
+	}
+}
+
+func (p *acpProxy) reloadOrSwap(
+	ctx context.Context,
+	action string,
+	req acpReloadRequest,
+	inPlace *acpInPlaceReloadParams,
+	spawn func(context.Context) (*acpWorker, string, error),
+) (acpReloadResponse, error) {
+	if action == "reload" && !req.Force && inPlace != nil {
+		resp, fallback, err := p.reloadInPlace(ctx, action, *inPlace)
+		if err == nil && !fallback {
+			return resp, nil
+		}
+		if !fallback && err != nil {
+			return acpReloadResponse{}, err
+		}
+		if err != nil {
+			p.logger.Warnf("in-place %s fell back to worker rebuild: %v", action, err)
+		}
+	}
+	return p.swapWorker(ctx, action, req.Force, spawn)
+}
+
+func (p *acpProxy) reloadInPlace(ctx context.Context, action string, params acpInPlaceReloadParams) (acpReloadResponse, bool, error) {
+	start := time.Now()
+	p.swapMu.Lock()
+	defer p.swapMu.Unlock()
+
+	if err := p.waitIdle(ctx); err != nil {
+		return acpReloadResponse{}, false, err
+	}
+
+	w := p.currentWorker()
+	if w == nil || !w.managed || w.control == nil {
+		return acpReloadResponse{}, true, nil
+	}
+	targetProv := strings.TrimSpace(params.provider)
+	if targetProv == "" || provider.IsDefaultProvider(targetProv) {
+		return acpReloadResponse{}, true, nil
+	}
+
+	prevProvider := w.providerName()
+	p.mu.Lock()
+	sessionIDs := make([]string, 0, len(p.sessions))
+	for sid := range p.sessions {
+		sessionIDs = append(sessionIDs, sid)
+	}
+	p.mu.Unlock()
+	sort.Strings(sessionIDs)
+
+	targetModel := strings.TrimSpace(params.model)
+	targetEffort := normalizeACPEffort(params.effort)
+
+	switchResp, err := w.control.SwitchProvider(ctx, groklaunch.SwitchProviderRequest{
+		Provider: targetProv,
+		Model:    targetModel,
+		Effort:   targetEffort,
+		Persist:  false,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return acpReloadResponse{}, false, err
+		}
+		return acpReloadResponse{}, true, fmt.Errorf("control SwitchProvider(%s): %w", targetProv, err)
+	}
+
+	reloadModelsParams := map[string]any{}
+	if len(sessionIDs) == 1 {
+		reloadModelsParams["session_id"] = sessionIDs[0]
+	}
+	if targetModel != "" {
+		reloadModelsParams["model"] = targetModel
+	}
+	if targetEffort != "" {
+		reloadModelsParams["effort"] = targetEffort
+	}
+	if switchResp != nil {
+		if dm := strings.TrimSpace(switchResp.DefaultModel); dm != "" {
+			reloadModelsParams["default_model"] = dm
+		}
+		if len(switchResp.Models) > 0 {
+			reloadModelsParams["allowed_models"] = switchResp.Models
+		}
+	}
+
+	modelsResp, err := p.callActiveWorker(ctx, w, acpExtReloadProviderModels, reloadModelsParams)
+	if err != nil {
+		if ctx.Err() != nil {
+			return acpReloadResponse{}, false, err
+		}
+		return acpReloadResponse{}, true, err
+	}
+	if rpcErr, hasErr := parseACPRPCError(modelsResp.Error); hasErr {
+		if rpcErr.Code == acpRPCMethodNotFound {
+			p.logger.Infof("worker does not support %s (-32601); falling back to worker rebuild", acpExtReloadProviderModels)
+		} else {
+			p.logger.Warnf("worker %s returned RPC error (code=%d msg=%q); falling back to worker rebuild", acpExtReloadProviderModels, rpcErr.Code, rpcErr.Message)
+		}
+		return acpReloadResponse{}, true, fmt.Errorf("%s failed (code=%d): %s", acpExtReloadProviderModels, rpcErr.Code, rpcErr.Message)
+	}
+
+	reloadMCPParams := map[string]any{}
+	if len(sessionIDs) == 1 {
+		reloadMCPParams["session_id"] = sessionIDs[0]
+	}
+	mcpResp, mcpErr := p.callActiveWorker(ctx, w, acpExtReloadMCP, reloadMCPParams)
+	if mcpErr != nil {
+		if ctx.Err() != nil {
+			return acpReloadResponse{}, false, mcpErr
+		}
+		p.logger.Warnf("worker %s transport failed (%v); falling back to worker rebuild", acpExtReloadMCP, mcpErr)
+		return acpReloadResponse{}, true, mcpErr
+	}
+	if rpcErr, hasErr := parseACPRPCError(mcpResp.Error); hasErr {
+		p.logger.Warnf("worker %s returned RPC error (code=%d msg=%q); continuing in-place reload", acpExtReloadMCP, rpcErr.Code, rpcErr.Message)
+	}
+
+	if params.explicitMode && params.mode != "" {
+		for _, sid := range sessionIDs {
+			p.setSessionMode(sid, params.mode)
+			if p.sessionHasNativeModes(sid) || params.mode == acpModePlan || p.sessionSupportsNativeMode(sid, params.mode) {
+				p.sendInternalSetMode(sid, params.mode)
+			} else {
+				_ = p.emitModeUpdateNotification(sid, params.mode)
+			}
+		}
+	}
+
+	newProvider := targetProv
+	if switchResp != nil && strings.TrimSpace(switchResp.Provider.Name) != "" {
+		newProvider = strings.TrimSpace(switchResp.Provider.Name)
+	}
+	w.setProviderName(newProvider)
+
+	p.mu.Lock()
+	if params.mode != "" {
+		p.defaultMode = params.mode
+	}
+	p.reloadCount++
+	p.lastReloadAt = time.Now()
+	reloadCount := p.reloadCount
+	curMode := p.defaultMode
+	p.mu.Unlock()
+
+	return acpReloadResponse{
+		Action:            action,
+		PreviousProvider:  prevProvider,
+		Provider:          newProvider,
+		PreviousWorkerPID: w.pid,
+		WorkerPID:         w.pid,
+		Mode:              curMode,
+		InPlace:           true,
+		RestoredSessions:  0,
+		ReloadCount:       reloadCount,
+		DurationMS:        time.Since(start).Milliseconds(),
+	}, false, nil
 }
 
 func (p *acpProxy) warmupCall(ctx context.Context, w *acpWorker, method string, params any) (acpJSONRPCMessage, error) {
@@ -1108,13 +1438,14 @@ func (p *acpProxy) swapWorker(ctx context.Context, action string, force bool, sp
 			var resultMap map[string]any
 			_ = json.Unmarshal(loadResp.Result, &resultMap)
 			nativeIDs := acpExtractNativeModeIDs(resultMap)
+			hasAllNativeModes := acpHasAllStandardModes(nativeIDs)
 			rawOpts := acpExtractConfigOptionsList(resultMap["configOptions"])
 			hasNativeModeOpt := acpContainsModeConfigOption(rawOpts)
 			effMode := s.mode
 			if effMode == "" {
 				effMode = nextMode
 			}
-			if !hasNativeModeOpt {
+			if !hasAllNativeModes && !hasNativeModeOpt {
 				rawOpts = append([]map[string]any{acpBuildModeConfigOption(effMode)}, acpCloneConfigOptions(rawOpts)...)
 			}
 			if effMode == acpModePlan || (effMode != "" && nativeIDs[effMode]) {
@@ -1126,6 +1457,7 @@ func (p *acpProxy) swapWorker(ctx context.Context, action string, force bool, sp
 			restoredMap[s.id] = acpWarmupSessionResult{
 				configOptions: rawOpts,
 				nativeModeIDs: nativeIDs,
+				nativeModes:   hasAllNativeModes,
 				nativeModeOpt: hasNativeModeOpt,
 				mode:          effMode,
 				restored:      true,
@@ -1179,6 +1511,7 @@ func (p *acpProxy) swapWorker(ctx context.Context, action string, force bool, sp
 		if st, ok := p.sessions[sid]; ok {
 			st.configOptions = acpCloneConfigOptions(res.configOptions)
 			st.nativeModeIDs = res.nativeModeIDs
+			st.nativeModes = res.nativeModes
 			st.nativeModeOpt = res.nativeModeOpt
 			updatedConfigNotifs = append(updatedConfigNotifs, struct {
 				sessionID string
@@ -1238,7 +1571,7 @@ func (p *acpProxy) swapWorker(ctx context.Context, action string, force bool, sp
 	prevProvider := ""
 	prevPID := 0
 	if oldWorker != nil {
-		prevProvider = oldWorker.provider
+		prevProvider = oldWorker.providerName()
 		prevPID = oldWorker.pid
 		_ = oldWorker.stop(2 * time.Second)
 	}
@@ -1246,7 +1579,7 @@ func (p *acpProxy) swapWorker(ctx context.Context, action string, force bool, sp
 	return acpReloadResponse{
 		Action:            action,
 		PreviousProvider:  prevProvider,
-		Provider:          newWorker.provider,
+		Provider:          newWorker.providerName(),
 		PreviousWorkerPID: prevPID,
 		WorkerPID:         newWorker.pid,
 		Mode:              curMode,
@@ -1282,16 +1615,17 @@ func (p *acpProxy) handleClientLine(raw []byte) error {
 
 	case "session/new", "session/fork":
 		p.debugf("C->A "+msg.Method, trimmed)
-		rewritten, initialMode := p.prepareSessionOpenRequest(trimmed, msg, false)
+		rewritten, initialMode, explicitMode := p.prepareSessionOpenRequest(trimmed, msg, false)
 		cwd := acpExtractStringField(msg.Params, "cwd")
 		mcpServers := acpExtractField(msg.Params, "mcpServers")
 		if msg.hasID() {
 			p.mu.Lock()
 			p.pendingClient[msg.idKey()] = acpPendingReq{
-				kind:       acpPendingSessionNew,
-				mode:       initialMode,
-				cwd:        cwd,
-				mcpServers: mcpServers,
+				kind:         acpPendingSessionNew,
+				mode:         initialMode,
+				explicitMode: explicitMode,
+				cwd:          cwd,
+				mcpServers:   mcpServers,
 			}
 			p.mu.Unlock()
 		}
@@ -1300,18 +1634,19 @@ func (p *acpProxy) handleClientLine(raw []byte) error {
 
 	case "session/load", "session/resume":
 		p.debugf("C->A "+msg.Method, trimmed)
-		rewritten, initialMode := p.prepareSessionOpenRequest(trimmed, msg, true)
+		rewritten, initialMode, explicitMode := p.prepareSessionOpenRequest(trimmed, msg, true)
 		sessionID := acpExtractStringField(msg.Params, "sessionId")
 		cwd := acpExtractStringField(msg.Params, "cwd")
 		mcpServers := acpExtractField(msg.Params, "mcpServers")
 		if msg.hasID() {
 			p.mu.Lock()
 			p.pendingClient[msg.idKey()] = acpPendingReq{
-				kind:       acpPendingSessionLoad,
-				sessionID:  sessionID,
-				mode:       initialMode,
-				cwd:        cwd,
-				mcpServers: mcpServers,
+				kind:         acpPendingSessionLoad,
+				sessionID:    sessionID,
+				mode:         initialMode,
+				explicitMode: explicitMode,
+				cwd:          cwd,
+				mcpServers:   mcpServers,
 			}
 			p.mu.Unlock()
 		}
@@ -1346,6 +1681,21 @@ func (p *acpProxy) handleClientLine(raw []byte) error {
 		if !ok {
 			mode = rawMode
 		}
+		if p.sessionHasNativeModes(sessionID) {
+			if msg.hasID() {
+				p.mu.Lock()
+				p.pendingClient[msg.idKey()] = acpPendingReq{
+					kind:      acpPendingSetMode,
+					sessionID: sessionID,
+					mode:      mode,
+				}
+				p.mu.Unlock()
+			} else if sessionID != "" && mode != "" {
+				p.setSessionMode(sessionID, mode)
+			}
+			p.logger.Infof("session mode set (native passthrough) session=%s mode=%s", sessionID, mode)
+			return p.writeAgent(trimmed)
+		}
 		if sessionID != "" && mode != "" {
 			p.setSessionMode(sessionID, mode)
 		}
@@ -1365,14 +1715,17 @@ func (p *acpProxy) handleClientLine(raw []byte) error {
 	case "session/set_config_option":
 		sessionID := acpExtractStringField(msg.Params, "sessionId")
 		configID := acpExtractStringField(msg.Params, "configId")
-		if configID == acpModeConfigID && !p.sessionHasNativeModeOpt(sessionID) {
+		if configID == acpModeConfigID && !p.sessionHasNativeModeOpt(sessionID) && !p.sessionHasNativeModes(sessionID) {
 			return p.handleProxyModeConfigOption(msg, sessionID)
 		}
+		configValue := acpExtractConfigOptionValue(msg.Params)
 		if msg.hasID() {
 			p.mu.Lock()
 			p.pendingClient[msg.idKey()] = acpPendingReq{
-				kind:      acpPendingSetConfigOption,
-				sessionID: sessionID,
+				kind:        acpPendingSetConfigOption,
+				sessionID:   sessionID,
+				configID:    configID,
+				configValue: configValue,
 			}
 			p.mu.Unlock()
 		}
@@ -1550,6 +1903,13 @@ func (p *acpProxy) handleAgentLine(w *acpWorker, raw []byte) error {
 	if msg.hasID() {
 		key := msg.idKey()
 		p.mu.Lock()
+		if ch, waiting := p.internalWaiters[key]; waiting {
+			delete(p.internalWaiters, key)
+			p.mu.Unlock()
+			p.debugf("A->P ext response", trimmed)
+			ch <- msg
+			return nil
+		}
 		if _, internal := p.internalIDs[key]; internal {
 			delete(p.internalIDs, key)
 			p.mu.Unlock()
@@ -1600,6 +1960,12 @@ func (p *acpProxy) handlePendingResponse(raw []byte, msg acpJSONRPCMessage, pend
 		return p.enrichSessionOpenResponse(raw, pending), false
 
 	case acpPendingSetMode:
+		if p.sessionHasNativeModes(pending.sessionID) {
+			if len(bytes.TrimSpace(msg.Error)) == 0 && pending.sessionID != "" && pending.mode != "" {
+				p.setSessionMode(pending.sessionID, pending.mode)
+			}
+			return raw, false
+		}
 		if len(bytes.TrimSpace(msg.Error)) > 0 {
 			resp := map[string]any{
 				"jsonrpc": "2.0",
@@ -1616,35 +1982,51 @@ func (p *acpProxy) handlePendingResponse(raw []byte, msg acpJSONRPCMessage, pend
 		if len(bytes.TrimSpace(msg.Error)) > 0 {
 			return raw, false
 		}
-		return p.enrichConfigOptionsResponse(raw, pending.sessionID), false
+		out := p.enrichConfigOptionsResponse(raw, pending.sessionID)
+		if strings.EqualFold(pending.configID, acpProviderConfigID) {
+			var result map[string]any
+			_ = json.Unmarshal(msg.Result, &result)
+			rawOpts := acpExtractConfigOptionsList(result["configOptions"])
+			nextProv := acpExtractConfigOptionCurrentValue(rawOpts, acpProviderConfigID)
+			if nextProv == "" {
+				nextProv = pending.configValue
+			}
+			if nextProv != "" {
+				p.setActiveProvider(nextProv, pending.sessionID)
+			}
+		}
+		return out, false
 
 	default:
 		return raw, false
 	}
 }
 
-func (p *acpProxy) prepareSessionOpenRequest(raw []byte, msg acpJSONRPCMessage, isLoad bool) ([]byte, string) {
+func (p *acpProxy) prepareSessionOpenRequest(raw []byte, msg acpJSONRPCMessage, isLoad bool) ([]byte, string, bool) {
 	initialMode := p.defaultMode
+	explicitMode := p.defaultMode != acpModeDefault
 	if isLoad {
 		if sid := acpExtractStringField(msg.Params, "sessionId"); sid != "" {
 			if existing := p.getSessionMode(sid); existing != "" {
 				initialMode = existing
+				explicitMode = true
 			}
 		}
 	}
 
 	var envelope map[string]any
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return raw, initialMode
+		return raw, initialMode, explicitMode
 	}
 	params, ok := envelope["params"].(map[string]any)
 	if !ok {
-		return raw, initialMode
+		return raw, initialMode, explicitMode
 	}
 
 	meta, _ := params["_meta"].(map[string]any)
 	if meta != nil {
 		if yolo, ok := meta["yoloMode"].(bool); ok {
+			explicitMode = true
 			if yolo {
 				initialMode = acpModeYOLO
 			} else if auto, ok := meta["autoMode"].(bool); ok && auto {
@@ -1653,14 +2035,16 @@ func (p *acpProxy) prepareSessionOpenRequest(raw []byte, msg acpJSONRPCMessage, 
 				initialMode = acpModeDefault
 			}
 		} else if auto, ok := meta["autoMode"].(bool); ok && auto {
+			explicitMode = true
 			initialMode = acpModeAuto
 		}
 	}
 
 	// Keep downstream worker yoloMode=false and autoMode=false across all
 	// proxy-managed modes so maybeAutoApprovePermission enforces YOLO/Auto
-	// dynamically and downgrading to Default/Plan mid-session takes effect
-	// immediately.
+	// dynamically on legacy workers and downgrading mid-session takes effect
+	// immediately. Native 4-mode workers receive an immediate session/set_mode
+	// if an explicit non-default initial mode was requested.
 	if meta == nil {
 		meta = map[string]any{}
 	}
@@ -1672,9 +2056,9 @@ func (p *acpProxy) prepareSessionOpenRequest(raw []byte, msg acpJSONRPCMessage, 
 
 	encoded, err := json.Marshal(envelope)
 	if err != nil {
-		return raw, initialMode
+		return raw, initialMode, explicitMode
 	}
-	return encoded, initialMode
+	return encoded, initialMode, explicitMode
 }
 
 func (p *acpProxy) enrichSessionOpenResponse(raw []byte, pending acpPendingReq) []byte {
@@ -1697,9 +2081,77 @@ func (p *acpProxy) enrichSessionOpenResponse(raw []byte, pending acpPendingReq) 
 	}
 
 	p.debugf("A->C session_open raw", raw)
-	hasNativeModes := acpHasAvailableModes(result)
 	nativeIDs := acpExtractNativeModeIDs(result)
+	nativeModes := acpHasAllStandardModes(nativeIDs)
 	downstreamMode := acpExtractCurrentModeID(result)
+	rawOpts := acpExtractConfigOptionsList(result["configOptions"])
+	hasNativeModeOpt := acpContainsModeConfigOption(rawOpts)
+
+	if prov := acpExtractConfigOptionCurrentValue(rawOpts, acpProviderConfigID); prov != "" {
+		p.setActiveProvider(prov, sessionID)
+	}
+
+	if nativeModes {
+		if !pending.explicitMode && downstreamMode != "" {
+			if normalized, ok := normalizeACPMode(downstreamMode); ok {
+				mode = normalized
+			} else {
+				mode = downstreamMode
+			}
+		}
+		if mode == "" {
+			mode = acpModeDefault
+		}
+
+		needRewrite := false
+		if mode != "" && !strings.EqualFold(downstreamMode, mode) {
+			if modesMap, ok := result["modes"].(map[string]any); ok {
+				modesMap["currentModeId"] = mode
+				needRewrite = true
+			}
+		}
+
+		if sessionID != "" {
+			p.mu.Lock()
+			prev := p.sessions[sessionID]
+			cwd := pending.cwd
+			if cwd == "" && prev != nil {
+				cwd = prev.cwd
+			}
+			mcpServers := pending.mcpServers
+			if mcpServers == nil && prev != nil {
+				mcpServers = prev.mcpServers
+			}
+			p.sessions[sessionID] = &acpSessionState{
+				cwd:           cwd,
+				mcpServers:    mcpServers,
+				mode:          mode,
+				configOptions: acpCloneConfigOptions(rawOpts),
+				nativeModeIDs: nativeIDs,
+				nativeModes:   true,
+				nativeModeOpt: hasNativeModeOpt,
+			}
+			p.mu.Unlock()
+			p.logger.Infof("session ready (native modes) session=%s cwd=%q mode=%s", sessionID, cwd, mode)
+
+			if mode != "" && !strings.EqualFold(downstreamMode, mode) {
+				p.sendInternalSetMode(sessionID, mode)
+			}
+		}
+
+		if !needRewrite {
+			p.debugf("A->C session_open out (native passthrough)", raw)
+			return raw
+		}
+		encoded, err := json.Marshal(envelope)
+		if err != nil {
+			return raw
+		}
+		p.debugf("A->C session_open out (native mode activated)", encoded)
+		return encoded
+	}
+
+	hasNativeModes := acpHasAvailableModes(result)
 	if hasNativeModes {
 		if downstreamMode != "" && pending.mode == "" {
 			if normalized, ok := normalizeACPMode(downstreamMode); ok {
@@ -1713,8 +2165,6 @@ func (p *acpProxy) enrichSessionOpenResponse(raw []byte, pending acpPendingReq) 
 		result["modes"] = acpBuildModesPayload(mode)
 	}
 
-	rawOpts := acpExtractConfigOptionsList(result["configOptions"])
-	hasNativeModeOpt := acpContainsModeConfigOption(rawOpts)
 	if !hasNativeModeOpt {
 		rawOpts = append([]map[string]any{acpBuildModeConfigOption(mode)}, acpCloneConfigOptions(rawOpts)...)
 		result["configOptions"] = rawOpts
@@ -1737,6 +2187,7 @@ func (p *acpProxy) enrichSessionOpenResponse(raw []byte, pending acpPendingReq) 
 			mode:          mode,
 			configOptions: acpCloneConfigOptions(rawOpts),
 			nativeModeIDs: nativeIDs,
+			nativeModes:   false,
 			nativeModeOpt: hasNativeModeOpt,
 		}
 		p.mu.Unlock()
@@ -1770,6 +2221,13 @@ func (p *acpProxy) enrichConfigOptionsResponse(raw []byte, sessionID string) []b
 	}
 
 	rawOpts := acpExtractConfigOptionsList(result["configOptions"])
+	if prov := acpExtractConfigOptionCurrentValue(rawOpts, acpProviderConfigID); prov != "" {
+		p.setActiveProvider(prov, sessionID)
+	}
+	if p.sessionHasNativeModes(sessionID) {
+		p.updateSessionConfigOptions(sessionID, rawOpts)
+		return raw
+	}
 	mode := p.getSessionMode(sessionID)
 	if mode == "" {
 		mode = p.defaultMode
@@ -1829,6 +2287,13 @@ func (p *acpProxy) handleSessionUpdateNotification(raw []byte, paramsRaw json.Ra
 		envParams, _ := envelope["params"].(map[string]any)
 		envUpdate, _ := envParams["update"].(map[string]any)
 		rawOpts := acpExtractConfigOptionsList(envUpdate["configOptions"])
+		if prov := acpExtractConfigOptionCurrentValue(rawOpts, acpProviderConfigID); prov != "" {
+			p.setActiveProvider(prov, sessionID)
+		}
+		if p.sessionHasNativeModes(sessionID) {
+			p.updateSessionConfigOptions(sessionID, rawOpts)
+			return raw, false
+		}
 		mode := p.getSessionMode(sessionID)
 		if mode == "" {
 			mode = p.defaultMode
@@ -1867,6 +2332,9 @@ type acpPermissionRequestParams struct {
 func (p *acpProxy) maybeAutoApprovePermission(msg acpJSONRPCMessage) (bool, error) {
 	var params acpPermissionRequestParams
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		return false, nil
+	}
+	if p.sessionHasNativeModes(params.SessionID) {
 		return false, nil
 	}
 
@@ -2016,6 +2484,15 @@ func (p *acpProxy) sessionSupportsNativeMode(sessionID, mode string) bool {
 	return false
 }
 
+func (p *acpProxy) sessionHasNativeModes(sessionID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.sessions[sessionID]; ok {
+		return st.nativeModes
+	}
+	return false
+}
+
 func (p *acpProxy) sessionHasNativeModeOpt(sessionID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -2023,6 +2500,49 @@ func (p *acpProxy) sessionHasNativeModeOpt(sessionID string) bool {
 		return st.nativeModeOpt
 	}
 	return false
+}
+
+func (p *acpProxy) setActiveProvider(providerName, sessionID string) {
+	name := strings.TrimSpace(providerName)
+	if name == "" {
+		return
+	}
+	w := p.currentWorker()
+	if w == nil {
+		return
+	}
+	prev := w.providerName()
+	if prev == name {
+		return
+	}
+	w.setProviderName(name)
+	p.logger.Infof("active provider updated session=%s provider=%s->%s", sessionID, prev, name)
+	if p.onProviderChange != nil {
+		p.onProviderChange(name)
+	}
+}
+
+func acpHasAllStandardModes(nativeIDs map[string]bool) bool {
+	return nativeIDs[acpModeDefault] &&
+		nativeIDs[acpModeAuto] &&
+		nativeIDs[acpModePlan] &&
+		nativeIDs[acpModeYOLO]
+}
+
+func acpExtractConfigOptionCurrentValue(opts []map[string]any, configID string) string {
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		id, _ := opt["id"].(string)
+		if !strings.EqualFold(strings.TrimSpace(id), configID) {
+			continue
+		}
+		if cur, ok := opt["currentValue"].(string); ok && strings.TrimSpace(cur) != "" {
+			return strings.TrimSpace(cur)
+		}
+	}
+	return ""
 }
 
 func (p *acpProxy) updateSessionConfigOptions(sessionID string, opts []map[string]any) {

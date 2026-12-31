@@ -713,6 +713,7 @@ func TestPrepareACPGrokHomeIsolatesSessionsAndLinksSharedConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("GBX_GROK_HOME", "")
 	t.Setenv("GROK_HOME", "")
 
 	srcGrok := filepath.Join(home, ".grok")
@@ -762,12 +763,428 @@ func TestPrepareACPGrokHomeIsolatesSessionsAndLinksSharedConfig(t *testing.T) {
 		}
 	}
 
-	// --shared-sessions and explicit GROK_HOME opt out of ~/.gbx/grok isolation.
+	// --shared-sessions and explicit GBX_GROK_HOME opt out of ~/.gbx/grok isolation.
 	if got, err := resolveACPGrokHome(true, false); err != nil || got != "" {
 		t.Fatalf("expected empty acpHome when sharedSessions=true, got (%q, %v)", got, err)
 	}
-	t.Setenv("GROK_HOME", filepath.Join(home, "custom-grok"))
+	t.Setenv("GBX_GROK_HOME", filepath.Join(home, "custom-grok"))
 	if got, err := resolveACPGrokHome(false, false); err != nil || got != "" {
-		t.Fatalf("expected empty acpHome when GROK_HOME is set, got (%q, %v)", got, err)
+		t.Fatalf("expected empty acpHome when GBX_GROK_HOME is set, got (%q, %v)", got, err)
+	}
+}
+
+func nativeFourModesPayload(current string) map[string]any {
+	return map[string]any{
+		"currentModeId": current,
+		"availableModes": []map[string]any{
+			{"id": acpModeDefault, "name": "Default"},
+			{"id": acpModeAuto, "name": "Auto Edit"},
+			{"id": acpModePlan, "name": "Plan"},
+			{"id": acpModeYOLO, "name": "YOLO"},
+		},
+	}
+}
+
+func TestACPProxyNativeFourModePassthrough(t *testing.T) {
+	t.Run("default_mode_passthrough_no_injection_no_permission_interception", func(t *testing.T) {
+		h := newACPTestHarness(t, acpModeDefault)
+
+		acpWriteJSONLine(t, h.clientWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "session/new",
+			"params":  map[string]any{"cwd": "/tmp", "mcpServers": []any{}},
+		})
+		_ = acpReadJSONLine(t, h.agentRead)
+
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"sessionId": "sess-native",
+				"modes":     nativeFourModesPayload(acpModeDefault),
+				"configOptions": []map[string]any{
+					{"id": "provider", "name": "Provider", "type": "select", "currentValue": "prov-a"},
+					{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "m1"},
+					{"id": "reasoning_effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select", "currentValue": "medium"},
+				},
+			},
+		})
+
+		resp := acpReadJSONLine(t, h.clientRead)
+		result := resp["result"].(map[string]any)
+		modes := result["modes"].(map[string]any)
+		if modes["currentModeId"] != acpModeDefault {
+			t.Fatalf("currentModeId = %v, want %q", modes["currentModeId"], acpModeDefault)
+		}
+		opts := result["configOptions"].([]any)
+		if len(opts) != 3 {
+			t.Fatalf("expected 3 native configOptions without synthetic mode injection, got %d: %#v", len(opts), opts)
+		}
+		for _, item := range opts {
+			if item.(map[string]any)["id"] == "mode" {
+				t.Fatalf("unexpected synthetic mode configOption injected for native worker: %#v", opts)
+			}
+		}
+
+		// session/set_mode passes straight through to the native worker.
+		acpWriteJSONLine(t, h.clientWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "session/set_mode",
+			"params":  map[string]any{"sessionId": "sess-native", "modeId": acpModeYOLO},
+		})
+		setModeReq := acpReadJSONLine(t, h.agentRead)
+		if setModeReq["method"] != "session/set_mode" || setModeReq["params"].(map[string]any)["modeId"] != acpModeYOLO {
+			t.Fatalf("expected native session/set_mode passthrough, got %#v", setModeReq)
+		}
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"result":  map[string]any{},
+		})
+		setModeResp := acpReadJSONLine(t, h.clientRead)
+		if int(setModeResp["id"].(float64)) != 2 || setModeResp["error"] != nil {
+			t.Fatalf("unexpected set_mode response: %#v", setModeResp)
+		}
+
+		// Even in bypassPermissions mode, a native worker's session/request_permission
+		// must pass straight through to the client with zero proxy auto-approval!
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      50,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "sess-native",
+				"toolCall":  map[string]any{"kind": "execute", "title": "Run rm -rf /tmp/test"},
+				"options": []map[string]any{
+					{"optionId": "allow_once_id", "kind": "allow_once"},
+					{"optionId": "reject_once_id", "kind": "reject_once"},
+				},
+			},
+		})
+		permFwd := acpReadJSONLine(t, h.clientRead)
+		if permFwd["method"] != "session/request_permission" || int(permFwd["id"].(float64)) != 50 {
+			t.Fatalf("expected native session/request_permission forwarded to client, got %#v", permFwd)
+		}
+
+		// Errors from native session/set_mode must pass through untouched (not swallowed).
+		acpWriteJSONLine(t, h.clientWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "session/set_mode",
+			"params":  map[string]any{"sessionId": "sess-native", "modeId": "unknownMode"},
+		})
+		_ = acpReadJSONLine(t, h.agentRead)
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"error":   map[string]any{"code": -32602, "message": "unsupported mode"},
+		})
+		errResp := acpReadJSONLine(t, h.clientRead)
+		if errResp["error"] == nil {
+			t.Fatalf("expected native session/set_mode error to pass through, got %#v", errResp)
+		}
+
+		// Native config_option_update must not inject synthetic mode option.
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": "sess-native",
+				"update": map[string]any{
+					"sessionUpdate": "config_option_update",
+					"configOptions": []map[string]any{
+						{"id": "provider", "currentValue": "prov-a"},
+						{"id": "model", "currentValue": "m2"},
+					},
+				},
+			},
+		})
+		upd := acpReadJSONLine(t, h.clientRead)
+		updOpts := upd["params"].(map[string]any)["update"].(map[string]any)["configOptions"].([]any)
+		if len(updOpts) != 2 {
+			t.Fatalf("expected 2 native configOptions in update without synthetic mode, got %#v", updOpts)
+		}
+	})
+
+	t.Run("initial_non_default_mode_activates_native_worker", func(t *testing.T) {
+		h := newACPTestHarness(t, acpModeYOLO)
+
+		acpWriteJSONLine(t, h.clientWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "session/new",
+			"params":  map[string]any{"cwd": "/tmp"},
+		})
+		_ = acpReadJSONLine(t, h.agentRead)
+
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"sessionId": "sess-native-yolo",
+				"modes":     nativeFourModesPayload(acpModeDefault),
+				"configOptions": []map[string]any{
+					{"id": "model", "currentValue": "m1"},
+				},
+			},
+		})
+
+		// Proxy activates bypassPermissions natively on the worker.
+		internalSetMode := acpReadJSONLine(t, h.agentRead)
+		if internalSetMode["method"] != "session/set_mode" || internalSetMode["params"].(map[string]any)["modeId"] != acpModeYOLO {
+			t.Fatalf("expected internal session/set_mode(%q), got %#v", acpModeYOLO, internalSetMode)
+		}
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      internalSetMode["id"],
+			"result":  map[string]any{},
+		})
+
+		resp := acpReadJSONLine(t, h.clientRead)
+		result := resp["result"].(map[string]any)
+		if result["modes"].(map[string]any)["currentModeId"] != acpModeYOLO {
+			t.Fatalf("expected currentModeId=%q, got %#v", acpModeYOLO, result["modes"])
+		}
+		opts := result["configOptions"].([]any)
+		if len(opts) != 1 || opts[0].(map[string]any)["id"] != "model" {
+			t.Fatalf("expected no synthetic mode configOption, got %#v", opts)
+		}
+
+		// Permission prompt still passes through natively (worker owns enforcement).
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      61,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "sess-native-yolo",
+				"toolCall":  map[string]any{"kind": "execute", "title": "Run command"},
+				"options":   []map[string]any{{"optionId": "allow_once", "kind": "allow_once"}},
+			},
+		})
+		fwd := acpReadJSONLine(t, h.clientRead)
+		if fwd["method"] != "session/request_permission" || int(fwd["id"].(float64)) != 61 {
+			t.Fatalf("expected native permission passthrough, got %#v", fwd)
+		}
+	})
+
+	t.Run("session_load_preserves_native_mode_without_spurious_set_mode", func(t *testing.T) {
+		h := newACPTestHarness(t, acpModeDefault)
+
+		acpWriteJSONLine(t, h.clientWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "session/load",
+			"params":  map[string]any{"sessionId": "sess-loaded", "cwd": "/tmp"},
+		})
+		_ = acpReadJSONLine(t, h.agentRead)
+
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"sessionId": "sess-loaded",
+				"modes":     nativeFourModesPayload(acpModePlan),
+				"configOptions": []map[string]any{
+					{"id": "model", "currentValue": "m1"},
+				},
+			},
+		})
+
+		resp := acpReadJSONLine(t, h.clientRead)
+		result := resp["result"].(map[string]any)
+		if result["modes"].(map[string]any)["currentModeId"] != acpModePlan {
+			t.Fatalf("expected persisted native mode %q preserved, got %#v", acpModePlan, result["modes"])
+		}
+		if len(result["configOptions"].([]any)) != 1 {
+			t.Fatalf("expected no synthetic mode configOption on native session/load, got %#v", result["configOptions"])
+		}
+	})
+
+	t.Run("legacy_worker_fallback_shim_preserved", func(t *testing.T) {
+		h := newACPTestHarness(t, acpModeDefault)
+
+		acpWriteJSONLine(t, h.clientWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "session/new",
+			"params":  map[string]any{"cwd": "/tmp"},
+		})
+		_ = acpReadJSONLine(t, h.agentRead)
+
+		// Legacy worker only advertises default + plan (missing auto and bypassPermissions).
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"sessionId": "sess-legacy",
+				"modes": map[string]any{
+					"currentModeId": "default",
+					"availableModes": []map[string]any{
+						{"id": "default", "name": "Default"},
+						{"id": "plan", "name": "Plan"},
+					},
+				},
+				"configOptions": []map[string]any{
+					{"id": "model", "currentValue": "m1"},
+				},
+			},
+		})
+
+		resp := acpReadJSONLine(t, h.clientRead)
+		result := resp["result"].(map[string]any)
+		if len(result["modes"].(map[string]any)["availableModes"].([]any)) != 4 {
+			t.Fatalf("expected legacy fallback to merge 4 modes, got %#v", result["modes"])
+		}
+		opts := result["configOptions"].([]any)
+		if len(opts) != 2 || opts[0].(map[string]any)["id"] != "mode" {
+			t.Fatalf("expected legacy fallback to inject synthetic mode option, got %#v", opts)
+		}
+
+		// Legacy set_mode("auto") rejected by worker -> shim synthesizes ok + current_mode_update
+		// and auto-approves edit permissions.
+		acpWriteJSONLine(t, h.clientWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "session/set_mode",
+			"params":  map[string]any{"sessionId": "sess-legacy", "modeId": acpModeAuto},
+		})
+		_ = acpReadJSONLine(t, h.agentRead)
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"error":   map[string]any{"code": -32602, "message": "unknown mode auto"},
+		})
+		synthResp := acpReadJSONLine(t, h.clientRead)
+		if synthResp["error"] != nil {
+			t.Fatalf("expected legacy shim to synthesize ok response, got %#v", synthResp)
+		}
+		modeNotif := acpReadJSONLine(t, h.clientRead)
+		if modeNotif["method"] != "session/update" {
+			t.Fatalf("expected synthesized current_mode_update, got %#v", modeNotif)
+		}
+
+		acpWriteJSONLine(t, h.agentWrite, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      70,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "sess-legacy",
+				"toolCall":  map[string]any{"kind": "edit", "title": "Edit foo.go"},
+				"options":   []map[string]any{{"optionId": "allow_edit", "kind": "allow_once"}},
+			},
+		})
+		autoReply := acpReadJSONLine(t, h.agentRead)
+		if int(autoReply["id"].(float64)) != 70 {
+			t.Fatalf("expected legacy shim to auto-approve edit, got %#v", autoReply)
+		}
+	})
+}
+
+func TestACPProxyTracksNativeProviderConfigOptionSwitch(t *testing.T) {
+	h := newACPTestHarnessWithConfig(t, acpModeDefault, func(p *acpProxy) {
+		p.currentWorker().setProviderName("prov-a")
+	})
+
+	acpWriteJSONLine(t, h.clientWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "session/new",
+		"params":  map[string]any{"cwd": "/tmp"},
+	})
+	_ = acpReadJSONLine(t, h.agentRead)
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"sessionId": "sess-prov",
+			"modes":     nativeFourModesPayload(acpModeDefault),
+			"configOptions": []map[string]any{
+				{"id": "provider", "name": "Provider", "type": "select", "currentValue": "prov-a"},
+				{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "m1"},
+			},
+		},
+	})
+	_ = acpReadJSONLine(t, h.clientRead)
+
+	if got := h.proxy.statusSnapshot().Provider; got != "prov-a" {
+		t.Fatalf("initial statusSnapshot().Provider = %q, want prov-a", got)
+	}
+
+	// Switch provider via native session/set_config_option(configId: "provider").
+	acpWriteJSONLine(t, h.clientWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/set_config_option",
+		"params": map[string]any{
+			"sessionId": "sess-prov",
+			"configId":  "provider",
+			"value":     "prov-b",
+		},
+	})
+	fwdReq := acpReadJSONLine(t, h.agentRead)
+	if fwdReq["method"] != "session/set_config_option" || fwdReq["params"].(map[string]any)["configId"] != "provider" {
+		t.Fatalf("expected session/set_config_option(provider) forwarded straight through, got %#v", fwdReq)
+	}
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"result": map[string]any{
+			"configOptions": []map[string]any{
+				{"id": "provider", "name": "Provider", "type": "select", "currentValue": "prov-b"},
+				{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "m2"},
+			},
+		},
+	})
+	resp := acpReadJSONLine(t, h.clientRead)
+	opts := resp["result"].(map[string]any)["configOptions"].([]any)
+	if len(opts) != 2 {
+		t.Fatalf("expected 2 native configOptions untouched, got %#v", opts)
+	}
+	if got := h.proxy.statusSnapshot().Provider; got != "prov-b" {
+		t.Fatalf("after provider switch statusSnapshot().Provider = %q, want prov-b", got)
+	}
+
+	// Failed switch must not corrupt tracked provider.
+	acpWriteJSONLine(t, h.clientWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params": map[string]any{
+			"sessionId": "sess-prov",
+			"configId":  "provider",
+			"value":     "nonexistent",
+		},
+	})
+	_ = acpReadJSONLine(t, h.agentRead)
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"error":   map[string]any{"code": -32602, "message": "provider not found"},
+	})
+	_ = acpReadJSONLine(t, h.clientRead)
+	if got := h.proxy.statusSnapshot().Provider; got != "prov-b" {
+		t.Fatalf("failed switch changed Provider to %q, want prov-b", got)
+	}
+
+	// Worker-initiated config_option_update also updates tracked provider.
+	acpWriteJSONLine(t, h.agentWrite, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "sess-prov",
+			"update": map[string]any{
+				"sessionUpdate": "config_option_update",
+				"configOptions": []map[string]any{
+					{"id": "provider", "currentValue": "prov-c"},
+					{"id": "model", "currentValue": "m3"},
+				},
+			},
+		},
+	})
+	_ = acpReadJSONLine(t, h.clientRead)
+	if got := h.proxy.statusSnapshot().Provider; got != "prov-c" {
+		t.Fatalf("after config_option_update Provider = %q, want prov-c", got)
 	}
 }

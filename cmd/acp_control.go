@@ -263,6 +263,7 @@ type acpReloadResponse struct {
 	PreviousWorkerPID int      `json:"previous_worker_pid,omitempty"`
 	WorkerPID         int      `json:"worker_pid,omitempty"`
 	Mode              string   `json:"mode,omitempty"`
+	InPlace           bool     `json:"in_place,omitempty"`
 	RestoredSessions  int      `json:"restored_sessions"`
 	FailedSessions    []string `json:"failed_sessions,omitempty"`
 	ReloadCount       int      `json:"reload_count"`
@@ -847,6 +848,17 @@ func newACPReloadCommand(isRestart bool) *cobra.Command {
 					fmt.Fprintf(cmd.OutOrStdout(), "%s\n", acpLocaleT(
 						fmt.Sprintf("已通知 %s 优雅退出（PID %d），IDE 将在下次请求时自动拉起新进程；日志：%s", resp.ID, t.Record.PID, resp.LogFile),
 						fmt.Sprintf("Signaled %s (PID %d) to exit cleanly; your IDE will respawn it on the next request (log: %s)", resp.ID, t.Record.PID, resp.LogFile),
+					))
+					continue
+				}
+				if resp.InPlace {
+					fmt.Fprintf(cmd.OutOrStdout(), "%s\n", acpLocaleT(
+						fmt.Sprintf("已完成 %s 原地热刷新（%s，未重启 worker）：provider=%s→%s, worker_pid=%d, mode=%s, 耗时=%dms",
+							resp.ID, resp.Action, resp.PreviousProvider, resp.Provider,
+							resp.WorkerPID, resp.Mode, resp.DurationMS),
+						fmt.Sprintf("%s %s complete (in-place, worker kept alive): provider=%s->%s, worker_pid=%d, mode=%s, duration=%dms",
+							resp.Action, resp.ID, resp.PreviousProvider, resp.Provider,
+							resp.WorkerPID, resp.Mode, resp.DurationMS),
 					))
 					continue
 				}
