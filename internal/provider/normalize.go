@@ -71,6 +71,74 @@ func EffectiveType(p Provider) string {
 	return p.Type
 }
 
+// HelperRole names accepted in Provider.HelperModels and x-gbx-role routing.
+const (
+	HelperRoleSummary    = "summary"
+	HelperRoleCompact    = "compact"
+	HelperRoleClassifier = "classifier"
+	HelperRoleSubagent   = "subagent"
+)
+
+// AllowedHelperRoles returns the canonical ordered role keys for HelperModels.
+func AllowedHelperRoles() []string {
+	return []string{HelperRoleSummary, HelperRoleCompact, HelperRoleClassifier, HelperRoleSubagent}
+}
+
+// NormalizeHelperRole canonicalizes role to a supported HelperModels key.
+func NormalizeHelperRole(role string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case HelperRoleSummary:
+		return HelperRoleSummary, true
+	case HelperRoleCompact:
+		return HelperRoleCompact, true
+	case HelperRoleClassifier:
+		return HelperRoleClassifier, true
+	case HelperRoleSubagent:
+		return HelperRoleSubagent, true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeHelperModels lowercases allowed role keys, trims/normalizes model
+// IDs, and drops unknown or empty entries. Returns nil when no entries remain.
+func NormalizeHelperModels(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for rawRole, rawModel := range in {
+		role, ok := NormalizeHelperRole(rawRole)
+		if !ok {
+			continue
+		}
+		model := NormalizeModelID(rawModel)
+		if model == "" {
+			continue
+		}
+		// Prefer exact canonical key if both canonical and mixed-case duplicates exist.
+		if _, exists := out[role]; !exists || rawRole == role {
+			out[role] = model
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
 // NormalizeProvider derives the fields of one provider entry that are not
 // persisted and reports whether a stored value had to change.
 func NormalizeProvider(p *Provider) bool {
@@ -95,12 +163,19 @@ func NormalizeProvider(p *Provider) bool {
 		p.HelperModel = helper
 		changed = true
 	}
+	if normalizedHelpers := NormalizeHelperModels(p.HelperModels); !stringMapsEqual(p.HelperModels, normalizedHelpers) || (len(p.HelperModels) == 0 && p.HelperModels != nil) {
+		if !stringMapsEqual(p.HelperModels, normalizedHelpers) {
+			changed = true
+		}
+		p.HelperModels = normalizedHelpers
+	}
 	return changed
 }
 
 // Clone returns a deep copy of p: its maps and pointer structs are not shared with the original.
 func (p Provider) Clone() Provider {
 	cloned := p
+	cloned.HelperModels = cloneStringMap(p.HelperModels)
 	cloned.Env = cloneStringMap(p.Env)
 	cloned.ModelProtocols = cloneStringMap(p.ModelProtocols)
 	cloned.ModelEndpoints = cloneStringMap(p.ModelEndpoints)

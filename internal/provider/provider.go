@@ -125,8 +125,11 @@ type Provider struct {
 	// HelperModel pins Grok Build's side calls (session titles and next-prompt
 	// suggestions) to one model, usually a cheaper one. Empty keeps them on the
 	// launch default model.
-	HelperModel string            `yaml:"helperModel,omitempty"`
-	Env         map[string]string `yaml:"env,omitempty"`
+	HelperModel string `yaml:"helperModel,omitempty"`
+	// HelperModels optionally overrides the model used for individual runtime
+	// request roles ("summary", "compact", "classifier", "subagent").
+	HelperModels map[string]string `yaml:"helperModels,omitempty"`
+	Env          map[string]string `yaml:"env,omitempty"`
 	// AnthropicAuth is retained when editing saved legacy providers.
 	AnthropicAuth string `yaml:"anthropicAuth,omitempty"`
 	// OAuthProvider selects an experimental embedded subscription runtime.

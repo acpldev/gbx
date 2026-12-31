@@ -414,6 +414,7 @@ func serveModelListWithProvider(writer http.ResponseWriter, request *http.Reques
 			if info.ContextWindow > 0 {
 				entry["context_window"] = info.ContextWindow
 				entry["max_input_tokens"] = info.ContextWindow
+				entry["compact_threshold_pct"] = 0.85
 			}
 			if info.MaxOutputTokens > 0 {
 				entry["max_output_tokens"] = info.MaxOutputTokens
@@ -435,6 +436,13 @@ func serveModelListWithProvider(writer http.ResponseWriter, request *http.Reques
 			}
 		}
 		if index != nil {
+			if _, ok := entry["context_window"]; !ok {
+				if ctxWin, found := index.ContextWindow(providerID, target, firstNonEmptyString(displayName, model)); found && ctxWin > 0 {
+					entry["context_window"] = ctxWin
+					entry["max_input_tokens"] = ctxWin
+					entry["compact_threshold_pct"] = 0.85
+				}
+			}
 			if _, ok := entry["input_modalities"]; !ok {
 				if mod, found := index.InputModalities(providerID, target, firstNonEmptyString(displayName, model)); found && len(mod) > 0 {
 					entry["input_modalities"] = mod
@@ -444,6 +452,14 @@ func serveModelListWithProvider(writer http.ResponseWriter, request *http.Reques
 				if maxOut, found := index.MaxOutputTokens(providerID, target, firstNonEmptyString(displayName, model)); found && maxOut > 0 {
 					entry["max_output_tokens"] = maxOut
 				}
+			}
+		}
+		if strings.HasSuffix(strings.ToLower(model), "[1m]") {
+			existing, _ := entry["context_window"].(int)
+			if existing < 1_000_000 {
+				entry["context_window"] = 1_000_000
+				entry["max_input_tokens"] = 1_000_000
+				entry["compact_threshold_pct"] = 0.85
 			}
 		}
 		levels, defaultLevel, known := info.ReasoningLevels, info.DefaultReasoningLevel, info.ReasoningKnown || len(info.ReasoningLevels) > 0

@@ -1,6 +1,7 @@
 package groklaunch
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -9,10 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,18 +28,21 @@ import (
 	"github.com/acpldev/gbx/internal/protocol"
 	"github.com/acpldev/gbx/internal/provider"
 	"github.com/acpldev/gbx/internal/providersession"
+	"github.com/tidwall/sjson"
 )
 
 const (
-	controlQuotaCacheTTL  = 45 * time.Second
-	controlQuotaTimeout   = 5 * time.Second
-	controlSwitchTimeout  = 25 * time.Second
-	controlStopTimeout    = 5 * time.Second
-	controlMaxBodyBytes   = 64 << 10
-	controlMaxQuotaBytes  = 512 << 10
-	controlLoopbackHost   = "127.0.0.1"
-	controlDefaultKeySize = 24
-	defaultBuiltinMCPName = "gbx-computer-use"
+	controlQuotaCacheTTL       = 45 * time.Second
+	controlQuotaTimeout        = 5 * time.Second
+	controlSwitchTimeout       = 25 * time.Second
+	controlStopTimeout         = 5 * time.Second
+	controlMaxBodyBytes        = 64 << 10
+	controlMaxQuotaBytes       = 512 << 10
+	controlMaxRewriteBodyBytes = 64 << 20
+	controlLoopbackHost        = "127.0.0.1"
+	controlDefaultKeySize      = 24
+	defaultBuiltinMCPName      = "gbx-computer-use"
+	defaultCompactThresholdPct = 0.85
 )
 
 type controlHTTPError struct {
@@ -96,25 +103,71 @@ type SessionUsage struct {
 
 // UsageResponse is served by GET /gbx/v1/usage.
 type UsageResponse struct {
-	Provider     UsageProviderInfo `json:"provider"`
-	Quotas       []QuotaWindow     `json:"quotas,omitempty"`
-	Credits      *CreditsInfo      `json:"credits,omitempty"`
-	Session      SessionUsage      `json:"session"`
-	ProxyLogPath string            `json:"proxy_log_path,omitempty"`
-	Error        string            `json:"error,omitempty"`
+	Provider     UsageProviderInfo               `json:"provider"`
+	Quotas       []QuotaWindow                   `json:"quotas,omitempty"`
+	Credits      *CreditsInfo                    `json:"credits,omitempty"`
+	Session      SessionUsage                    `json:"session"`
+	ProxyLogPath string                          `json:"proxy_log_path,omitempty"`
+	ProxyStatus  *oauthproxy.ProxyStatusSnapshot `json:"proxy_status,omitempty"`
+	Error        string                          `json:"error,omitempty"`
+}
+
+// HelperRoleBinding describes the effective model bound to one helper role.
+type HelperRoleBinding struct {
+	Model     string `json:"model,omitempty"`
+	ModelName string `json:"model_name,omitempty"`
+	Inherited bool   `json:"inherited,omitempty"`
+}
+
+// HelperModelResponse is returned by GET / POST /gbx/v1/helper-model.
+type HelperModelResponse struct {
+	Provider        string                       `json:"provider"`
+	HelperModel     string                       `json:"helper_model,omitempty"`
+	HelperModelName string                       `json:"helper_model_name,omitempty"`
+	Roles           map[string]HelperRoleBinding `json:"roles"`
+	Persisted       bool                         `json:"persisted,omitempty"`
+}
+
+// SetHelperModelRequest is accepted by POST /gbx/v1/helper-model.
+type SetHelperModelRequest struct {
+	Role    string `json:"role,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Clear   bool   `json:"clear,omitempty"`
+	Persist bool   `json:"persist,omitempty"`
+}
+
+// ProxyStatusResponse is served by GET /gbx/v1/status.
+type ProxyStatusResponse struct {
+	Provider           string                         `json:"provider"`
+	Status             oauthproxy.ProxyStatusSnapshot `json:"status"`
+	SuggestedProviders []string                       `json:"suggested_providers,omitempty"`
+}
+
+// LogStateResponse is returned by GET / POST /gbx/v1/log.
+type LogStateResponse struct {
+	Level string `json:"level"`
+	Path  string `json:"path,omitempty"`
+}
+
+// SetLogLevelRequest is accepted by POST /gbx/v1/log.
+type SetLogLevelRequest struct {
+	Level string `json:"level"`
 }
 
 // ModelOption carries human-facing display names, reasoning-effort metadata,
-// and optional provider credit multipliers for one selectable model inside a
-// provider (matching /v1/models and /model).
+// context/modality capabilities, and optional provider credit multipliers for
+// one selectable model inside a provider (matching /v1/models and /model).
 type ModelOption struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	SupportsEffort bool     `json:"supports_effort,omitempty"`
-	EffortLevels   []string `json:"effort_levels,omitempty"`
-	DefaultEffort  string   `json:"default_effort,omitempty"`
-	RateMultiplier *float64 `json:"rate_multiplier,omitempty"`
-	RateUnit       string   `json:"rate_unit,omitempty"`
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	SupportsEffort      bool     `json:"supports_effort,omitempty"`
+	EffortLevels        []string `json:"effort_levels,omitempty"`
+	DefaultEffort       string   `json:"default_effort,omitempty"`
+	RateMultiplier      *float64 `json:"rate_multiplier,omitempty"`
+	RateUnit            string   `json:"rate_unit,omitempty"`
+	ContextWindow       int      `json:"context_window,omitempty"`
+	CompactThresholdPct float64  `json:"compact_threshold_pct,omitempty"`
+	InputModalities     []string `json:"input_modalities,omitempty"`
 }
 
 // ProviderSummary is a credential-free provider entry served by GET /gbx/v1/providers.
@@ -181,6 +234,7 @@ type ControlGateway struct {
 	listener       net.Listener
 	mcpHandler     http.Handler
 	builtinMCPName string
+	sessionName    string
 
 	mu                  sync.RWMutex
 	switchMu            sync.Mutex
@@ -193,6 +247,10 @@ type ControlGateway struct {
 	archivedOrder       []string
 	quotaCache          map[string]cachedQuota
 	discoveredCatalog   map[string]discoveredProviderCatalog
+	activeStreams       int
+	proxyStatus         oauthproxy.ProxyStatusSnapshot
+	lastCacheHitPct     *float64
+	sessionCacheHitPct  *float64
 	closed              bool
 	closeOnce           sync.Once
 
@@ -201,6 +259,8 @@ type ControlGateway struct {
 	updateConfig      func(func(*provider.Config) error) error
 	prepareSession    func(context.Context, provider.Provider) (*providersession.Session, error)
 	fetchRuntimeQuota func(context.Context, *oauthproxy.Runtime) (*oauthproxy.RuntimeQuotaSnapshot, error)
+	getLogState       func() (string, string)
+	setLogLevel       func(string) (string, string, error)
 	httpClient        *http.Client
 	logFilePath       func() string
 	now               func() time.Time
@@ -212,11 +272,14 @@ type ControlOptions struct {
 	UpdateConfig      func(func(*provider.Config) error) error
 	PrepareSession    func(context.Context, provider.Provider) (*providersession.Session, error)
 	FetchRuntimeQuota func(context.Context, *oauthproxy.Runtime) (*oauthproxy.RuntimeQuotaSnapshot, error)
+	GetLogState       func() (string, string)
+	SetLogLevel       func(string) (string, string, error)
 	HTTPClient        *http.Client
 	LogFilePath       func() string
 	Now               func() time.Time
 	MCPHandler        http.Handler
 	BuiltinMCPName    string
+	SessionName       string
 }
 
 // StartControlGateway starts a per-session loopback control gateway wrapping session.
@@ -264,6 +327,10 @@ func StartControlGateway(configured provider.Provider, session *providersession.
 	if builtinMCPName == "" {
 		builtinMCPName = defaultBuiltinMCPName
 	}
+	sessionName := strings.TrimSpace(opt.SessionName)
+	if sessionName == "" {
+		sessionName = newGrokSessionName()
+	}
 
 	gw := &ControlGateway{
 		apiKey:            key,
@@ -271,6 +338,7 @@ func StartControlGateway(configured provider.Provider, session *providersession.
 		listener:          listener,
 		mcpHandler:        opt.MCPHandler,
 		builtinMCPName:    builtinMCPName,
+		sessionName:       sessionName,
 		session:           session,
 		configured:        configured.Clone(),
 		initialProvider:   configured.Name,
@@ -278,13 +346,22 @@ func StartControlGateway(configured provider.Provider, session *providersession.
 		archivedUsage:     make(map[string]oauthproxy.UsageTotals),
 		quotaCache:        make(map[string]cachedQuota),
 		discoveredCatalog: map[string]discoveredProviderCatalog{configured.Name: snapshotRuntimeCatalog(session.Runtime)},
+		proxyStatus:       oauthproxy.ProxyStatusSnapshot{State: oauthproxy.ProxyStateIdle},
 		loadConfig:        opt.LoadConfig,
 		updateConfig:      opt.UpdateConfig,
 		prepareSession:    opt.PrepareSession,
 		fetchRuntimeQuota: opt.FetchRuntimeQuota,
+		getLogState:       opt.GetLogState,
+		setLogLevel:       opt.SetLogLevel,
 		httpClient:        opt.HTTPClient,
 		logFilePath:       opt.LogFilePath,
 		now:               opt.Now,
+	}
+	if gw.getLogState == nil {
+		gw.getLogState = defaultControlGetLogState
+	}
+	if gw.setLogLevel == nil {
+		gw.setLogLevel = gw.defaultControlSetLogLevel
 	}
 	gw.server = &http.Server{
 		Handler:           gw,
@@ -530,6 +607,30 @@ func (g *ControlGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		g.handleSwitchProvider(w, r)
+	case "/gbx/v1/helper-model":
+		switch r.Method {
+		case http.MethodGet:
+			writeControlJSON(w, http.StatusOK, g.HelperModels())
+		case http.MethodPost:
+			g.handleSetHelperModel(w, r)
+		default:
+			writeControlJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	case "/gbx/v1/status":
+		if r.Method != http.MethodGet {
+			writeControlJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		writeControlJSON(w, http.StatusOK, g.Status(r.Context()))
+	case "/gbx/v1/log":
+		switch r.Method {
+		case http.MethodGet:
+			writeControlJSON(w, http.StatusOK, g.LogState())
+		case http.MethodPost:
+			g.handleSetLogLevel(w, r)
+		default:
+			writeControlJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
 	default:
 		g.handleProxy(w, r)
 	}
@@ -564,14 +665,16 @@ func (g *ControlGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	role := strings.ToLower(strings.TrimSpace(r.Header.Get("x-gbx-role")))
 	if oauthproxy.LogEnabled() {
 		sessionID := strings.TrimSpace(r.Header.Get("x-grok-session-id"))
 		reqID := strings.TrimSpace(r.Header.Get("x-grok-req-id"))
-		if sessionID != "" || reqID != "" {
+		if sessionID != "" || reqID != "" || role != "" {
 			oauthproxy.LogDebugEvent("runtime_request",
 				"provider", providerName,
 				"method", r.Method,
 				"path", r.URL.Path,
+				"role", role,
 				"grok_session_id", sessionID,
 				"grok_req_id", reqID)
 		}
@@ -583,7 +686,333 @@ func (g *ControlGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if forwarded.Header.Get("x-api-key") != "" {
 		forwarded.Header.Set("x-api-key", active.Runtime.APIKey())
 	}
-	active.Runtime.Handler().ServeHTTP(w, forwarded)
+
+	isInference := isControlInferenceRequest(r)
+	if isInference && r.Body != nil {
+		if targetModel := g.targetHelperModelForRole(role); targetModel != "" {
+			if body, contentLen, ok := rewriteJSONTopLevelModel(r.Body, targetModel); ok {
+				forwarded.Body = body
+				forwarded.ContentLength = contentLen
+				forwarded.Header.Del("Content-Length")
+				if contentLen >= 0 {
+					if seeker, ok := body.(interface{ Bytes() []byte }); ok {
+						raw := seeker.Bytes()
+						forwarded.GetBody = func() (io.ReadCloser, error) {
+							return io.NopCloser(bytes.NewReader(raw)), nil
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !isInference {
+		active.Runtime.Handler().ServeHTTP(w, forwarded)
+		return
+	}
+
+	beforeIn, beforeCacheRead := sumUsageInputAndCache(g.UsageSnapshot())
+	beforeRetries := active.Runtime.RetryCount()
+	g.beginInferenceStatus(active.Runtime)
+
+	rw := &statusCapturingResponseWriter{
+		ResponseWriter: w,
+		onBeforeHeader: func(code int, hdr http.Header) {
+			if retryDelta := active.Runtime.RetryCount() - beforeRetries; retryDelta > 0 {
+				hdr.Set("X-GBX-Retry-Count", strconv.FormatInt(retryDelta, 10))
+			}
+			if code >= 200 && code < 300 {
+				curIn, curCacheRead := sumUsageInputAndCache(g.UsageSnapshot())
+				if pct, ok := computeCacheHitPct(curIn-beforeIn, curCacheRead-beforeCacheRead); ok && pct > 0 {
+					hdr.Set("X-GBX-Cache-Hit-Pct", formatCacheHitPctHeader(pct))
+				}
+			}
+		},
+	}
+
+	active.Runtime.Handler().ServeHTTP(rw, forwarded)
+
+	statusCode := rw.statusCode()
+	afterIn, afterCacheRead := sumUsageInputAndCache(g.UsageSnapshot())
+	g.finishInferenceStatus(active.Runtime, statusCode, rw.Header().Get("Retry-After"), rw.errBody.String(), beforeIn, beforeCacheRead, afterIn, afterCacheRead)
+}
+
+func isControlInferenceRequest(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost {
+		return false
+	}
+	p := strings.TrimSpace(r.URL.Path)
+	return strings.HasPrefix(p, "/v1/responses") ||
+		strings.HasPrefix(p, "/v1/chat/completions") ||
+		p == "/responses" ||
+		p == "/responses/compact" ||
+		p == "/chat/completions"
+}
+
+type bufferedReadCloser struct {
+	*bytes.Reader
+	raw []byte
+}
+
+func (b *bufferedReadCloser) Close() error  { return nil }
+func (b *bufferedReadCloser) Bytes() []byte { return b.raw }
+
+type multiReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (m *multiReadCloser) Close() error {
+	if m.closer == nil {
+		return nil
+	}
+	return m.closer.Close()
+}
+
+func rewriteJSONTopLevelModel(body io.ReadCloser, targetModel string) (io.ReadCloser, int64, bool) {
+	if body == nil || strings.TrimSpace(targetModel) == "" {
+		return nil, 0, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, controlMaxRewriteBodyBytes+1))
+	if int64(len(raw)) > controlMaxRewriteBodyBytes {
+		// Body exceeds rewrite limit: preserve the entire original stream without truncation.
+		return &multiReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(raw), body),
+			closer: body,
+		}, -1, true
+	}
+	_ = body.Close()
+	if err != nil {
+		if len(raw) == 0 {
+			return nil, 0, false
+		}
+		return &bufferedReadCloser{Reader: bytes.NewReader(raw), raw: raw}, int64(len(raw)), true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return &bufferedReadCloser{Reader: bytes.NewReader(raw), raw: raw}, int64(len(raw)), true
+	}
+	updated, err := sjson.SetBytes(raw, "model", targetModel)
+	if err != nil {
+		return &bufferedReadCloser{Reader: bytes.NewReader(raw), raw: raw}, int64(len(raw)), true
+	}
+	return &bufferedReadCloser{Reader: bytes.NewReader(updated), raw: updated}, int64(len(updated)), true
+}
+
+type statusCapturingResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader    bool
+	status         int
+	errBody        bytes.Buffer
+	onBeforeHeader func(code int, hdr http.Header)
+}
+
+func (w *statusCapturingResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.status = code
+	if w.onBeforeHeader != nil {
+		w.onBeforeHeader(code, w.ResponseWriter.Header())
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCapturingResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.status >= 400 && w.errBody.Len() < 2048 {
+		remain := 2048 - w.errBody.Len()
+		if len(p) > remain {
+			w.errBody.Write(p[:remain])
+		} else {
+			w.errBody.Write(p)
+		}
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusCapturingResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusCapturingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *statusCapturingResponseWriter) statusCode() int {
+	if !w.wroteHeader {
+		return http.StatusOK
+	}
+	return w.status
+}
+
+func sumUsageInputAndCache(totals []oauthproxy.UsageModelTotals) (input int64, cacheRead int64) {
+	for _, t := range totals {
+		input += t.InputTokens
+		cacheRead += t.CacheReadTokens
+	}
+	return input, cacheRead
+}
+
+func computeCacheHitPct(input, cacheRead int64) (float64, bool) {
+	if input < 0 {
+		input = 0
+	}
+	if cacheRead <= 0 {
+		return 0, false
+	}
+	denom := input + cacheRead
+	if denom <= 0 {
+		return 0, false
+	}
+	pct := (float64(cacheRead) / float64(denom)) * 100.0
+	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct <= 0 {
+		return 0, false
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return math.Round(pct*10) / 10, true
+}
+
+func formatCacheHitPctHeader(pct float64) string {
+	return strconv.FormatFloat(pct, 'f', 1, 64)
+}
+
+func (g *ControlGateway) beginInferenceStatus(rt *oauthproxy.Runtime) {
+	nowStr := g.now().UTC().Format(time.RFC3339)
+	streaming := oauthproxy.ProxyStatusSnapshot{
+		State:     oauthproxy.ProxyStateStreaming,
+		UpdatedAt: nowStr,
+	}
+	if rt != nil {
+		rt.SetProxyStatus(streaming)
+	}
+	g.mu.Lock()
+	g.activeStreams++
+	g.proxyStatus = streaming
+	g.mu.Unlock()
+}
+
+func (g *ControlGateway) finishInferenceStatus(rt *oauthproxy.Runtime, statusCode int, retryAfterHeader, errBody string, beforeIn, beforeCacheRead, afterIn, afterCacheRead int64) {
+	nowStr := g.now().UTC().Format(time.RFC3339)
+
+	lastPct, hasLast := computeCacheHitPct(afterIn-beforeIn, afterCacheRead-beforeCacheRead)
+	sessPct, hasSess := computeCacheHitPct(afterIn, afterCacheRead)
+
+	var next oauthproxy.ProxyStatusSnapshot
+	if statusCode >= 200 && statusCode < 300 {
+		next = oauthproxy.ProxyStatusSnapshot{
+			State:     oauthproxy.ProxyStateIdle,
+			UpdatedAt: nowStr,
+		}
+	} else {
+		next = classifyControlErrorStatus(statusCode, retryAfterHeader, errBody, nowStr)
+	}
+
+	g.mu.Lock()
+	if g.activeStreams > 0 {
+		g.activeStreams--
+	}
+	if hasLast {
+		v := lastPct
+		g.lastCacheHitPct = &v
+	}
+	if hasSess {
+		v := sessPct
+		g.sessionCacheHitPct = &v
+	}
+	if next.State == oauthproxy.ProxyStateIdle && g.activeStreams > 0 {
+		next.State = oauthproxy.ProxyStateStreaming
+	}
+	if g.lastCacheHitPct != nil {
+		v := *g.lastCacheHitPct
+		next.LastCacheHitPct = &v
+	}
+	if g.sessionCacheHitPct != nil {
+		v := *g.sessionCacheHitPct
+		next.SessionCacheHitPct = &v
+	}
+	g.proxyStatus = next.Clone()
+	g.mu.Unlock()
+
+	if rt != nil {
+		rt.SetProxyStatus(next)
+	}
+}
+
+func classifyControlErrorStatus(statusCode int, retryAfterHeader, errBody, updatedAt string) oauthproxy.ProxyStatusSnapshot {
+	lowerBody := strings.ToLower(errBody)
+	retrySec := parseRetryAfterSeconds(retryAfterHeader)
+	isQuota := strings.Contains(lowerBody, "insufficient_quota") ||
+		strings.Contains(lowerBody, "quota_exceeded") ||
+		strings.Contains(lowerBody, "usage_limit") ||
+		strings.Contains(lowerBody, "monthly_request_count") ||
+		strings.Contains(lowerBody, "out of credits") ||
+		strings.Contains(lowerBody, "billing") ||
+		(strings.Contains(lowerBody, "quota") && !strings.Contains(lowerBody, "rate_limit"))
+
+	switch {
+	case statusCode == http.StatusUnauthorized:
+		return oauthproxy.ProxyStatusSnapshot{
+			State:         oauthproxy.ProxyStateAuthExpired,
+			StatusCode:    statusCode,
+			Message:       "Authentication expired (HTTP 401)",
+			LastErrorKind: oauthproxy.ProxyErrorAuthExpired,
+			UpdatedAt:     updatedAt,
+		}
+	case statusCode == http.StatusTooManyRequests && isQuota, statusCode == http.StatusForbidden && isQuota:
+		return oauthproxy.ProxyStatusSnapshot{
+			State:         oauthproxy.ProxyStateQuotaExceeded,
+			StatusCode:    statusCode,
+			RetryAfterSec: retrySec,
+			Message:       fmt.Sprintf("Quota exceeded (HTTP %d)", statusCode),
+			LastErrorKind: oauthproxy.ProxyErrorQuotaExceeded,
+			UpdatedAt:     updatedAt,
+		}
+	case statusCode == http.StatusTooManyRequests:
+		return oauthproxy.ProxyStatusSnapshot{
+			State:         oauthproxy.ProxyStateRateLimited,
+			StatusCode:    statusCode,
+			RetryAfterSec: retrySec,
+			Message:       "Rate limited (HTTP 429)",
+			LastErrorKind: oauthproxy.ProxyErrorRateLimit,
+			UpdatedAt:     updatedAt,
+		}
+	default:
+		return oauthproxy.ProxyStatusSnapshot{
+			State:         oauthproxy.ProxyStateUpstreamError,
+			StatusCode:    statusCode,
+			RetryAfterSec: retrySec,
+			Message:       fmt.Sprintf("Upstream error (HTTP %d)", statusCode),
+			LastErrorKind: oauthproxy.ProxyErrorUpstream,
+			UpdatedAt:     updatedAt,
+		}
+	}
+}
+
+func parseRetryAfterSeconds(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return n
+	}
+	if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+		return int(math.Ceil(f))
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(when); d > 0 {
+			return int(math.Ceil(d.Seconds()))
+		}
+	}
+	return 0
 }
 
 // Usage returns provider plan/quota info, wrapped display model names,
@@ -612,6 +1041,7 @@ func (g *ControlGateway) Usage(ctx context.Context, refresh bool) UsageResponse 
 		plan = strings.TrimSpace(configured.Usage.Plan)
 	}
 
+	statusCopy := g.currentProxyStatusSnapshot()
 	return UsageResponse{
 		Provider: UsageProviderInfo{
 			Name:         configured.Name,
@@ -624,8 +1054,412 @@ func (g *ControlGateway) Usage(ctx context.Context, refresh bool) UsageResponse 
 		Credits:      quota.credits,
 		Session:      sessionUsage,
 		ProxyLogPath: g.logFilePath(),
+		ProxyStatus:  &statusCopy,
 		Error:        quota.errMsg,
 	}
+}
+
+// Status returns live proxy transport status (retries, account switching,
+// cache hit rate, error kind) plus alternative configured providers when an
+// error occurred. Shared in-process by GET /gbx/v1/status and gbx serve.
+func (g *ControlGateway) Status(_ context.Context) ProxyStatusResponse {
+	if g == nil {
+		return ProxyStatusResponse{Status: oauthproxy.ProxyStatusSnapshot{State: oauthproxy.ProxyStateIdle}}
+	}
+	g.mu.RLock()
+	activeName := g.configured.Name
+	g.mu.RUnlock()
+
+	snap := g.currentProxyStatusSnapshot()
+	var suggested []string
+	if snap.LastErrorKind != "" {
+		if cfg, err := g.loadConfig(); err == nil && cfg != nil {
+			names := make([]string, 0, len(cfg.Providers))
+			for name, p := range cfg.Providers {
+				if name == activeName {
+					continue
+				}
+				p.Name = name
+				if provider.ValidateRuntime(p) != nil {
+					continue
+				}
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			suggested = names
+		}
+	}
+	return ProxyStatusResponse{
+		Provider:           activeName,
+		Status:             snap,
+		SuggestedProviders: suggested,
+	}
+}
+
+func (g *ControlGateway) currentProxyStatusSnapshot() oauthproxy.ProxyStatusSnapshot {
+	if g == nil {
+		return oauthproxy.ProxyStatusSnapshot{State: oauthproxy.ProxyStateIdle}
+	}
+	g.mu.RLock()
+	active := g.session
+	activeStreams := g.activeStreams
+	snap := g.proxyStatus.Clone()
+	lastPct := g.lastCacheHitPct
+	sessPct := g.sessionCacheHitPct
+	g.mu.RUnlock()
+
+	// Prefer live runtime retrying / switching_account transitions while a request is in flight.
+	if active != nil && active.Runtime != nil {
+		rtSnap := active.Runtime.ProxyStatus()
+		switch rtSnap.State {
+		case oauthproxy.ProxyStateRetrying, oauthproxy.ProxyStateSwitchingAccount:
+			snap = rtSnap
+		default:
+			if activeStreams > 0 && snap.State == oauthproxy.ProxyStateIdle {
+				snap.State = oauthproxy.ProxyStateStreaming
+			}
+			if snap.LastErrorKind == "" && rtSnap.LastErrorKind != "" {
+				snap = rtSnap
+			}
+		}
+	}
+
+	if snap.LastCacheHitPct == nil && lastPct != nil {
+		v := *lastPct
+		snap.LastCacheHitPct = &v
+	}
+	if snap.SessionCacheHitPct == nil {
+		if sessPct != nil {
+			v := *sessPct
+			snap.SessionCacheHitPct = &v
+		} else {
+			in, cacheRead := sumUsageInputAndCache(g.UsageSnapshot())
+			if pct, ok := computeCacheHitPct(in, cacheRead); ok {
+				snap.SessionCacheHitPct = &pct
+			}
+		}
+	}
+	if snap.State == "" {
+		snap.State = oauthproxy.ProxyStateIdle
+	}
+	return snap
+}
+
+// HelperModels returns the active provider's global helper model and effective
+// per-role bindings ("summary", "compact", "classifier", "subagent").
+func (g *ControlGateway) HelperModels() HelperModelResponse {
+	if g == nil {
+		return HelperModelResponse{Roles: emptyHelperRoleMap()}
+	}
+	g.mu.RLock()
+	configured := g.configured.Clone()
+	g.mu.RUnlock()
+
+	return g.buildHelperModelResponse(configured, false)
+}
+
+func (g *ControlGateway) buildHelperModelResponse(configured provider.Provider, persisted bool) HelperModelResponse {
+	globalWire := strings.TrimSpace(provider.NormalizeModelID(configured.HelperModel))
+	globalName := ""
+	if globalWire != "" {
+		globalName = g.DisplayModelName(globalWire)
+	}
+	normalized := provider.NormalizeHelperModels(configured.HelperModels)
+	roles := make(map[string]HelperRoleBinding, len(provider.AllowedHelperRoles()))
+	for _, role := range provider.AllowedHelperRoles() {
+		if explicit := strings.TrimSpace(normalized[role]); explicit != "" {
+			roles[role] = HelperRoleBinding{
+				Model:     explicit,
+				ModelName: g.DisplayModelName(explicit),
+				Inherited: false,
+			}
+			continue
+		}
+		if role != provider.HelperRoleSubagent && globalWire != "" {
+			roles[role] = HelperRoleBinding{
+				Model:     globalWire,
+				ModelName: globalName,
+				Inherited: true,
+			}
+			continue
+		}
+		roles[role] = HelperRoleBinding{}
+	}
+	return HelperModelResponse{
+		Provider:        configured.Name,
+		HelperModel:     globalWire,
+		HelperModelName: globalName,
+		Roles:           roles,
+		Persisted:       persisted,
+	}
+}
+
+func emptyHelperRoleMap() map[string]HelperRoleBinding {
+	roles := make(map[string]HelperRoleBinding, len(provider.AllowedHelperRoles()))
+	for _, role := range provider.AllowedHelperRoles() {
+		roles[role] = HelperRoleBinding{}
+	}
+	return roles
+}
+
+// SetHelperModel updates or clears the active provider's global helper model or
+// a specific role override ("summary", "compact", "classifier", "subagent"),
+// optionally persisting the change through config.Update.
+func (g *ControlGateway) SetHelperModel(_ context.Context, req SetHelperModelRequest) (*HelperModelResponse, error) {
+	if g == nil {
+		return nil, &controlHTTPError{status: http.StatusServiceUnavailable, msg: "control gateway is nil"}
+	}
+	rawRole := strings.TrimSpace(req.Role)
+	role := ""
+	if rawRole != "" {
+		normalizedRole, ok := provider.NormalizeHelperRole(rawRole)
+		if !ok {
+			return nil, &controlHTTPError{
+				status: http.StatusBadRequest,
+				msg:    fmt.Sprintf("unsupported helper role %q (allowed: summary, compact, classifier, subagent)", rawRole),
+			}
+		}
+		role = normalizedRole
+	}
+
+	resolvedModel := ""
+	if !req.Clear {
+		requested := strings.TrimSpace(req.Model)
+		if requested == "" {
+			return nil, &controlHTTPError{status: http.StatusBadRequest, msg: "model is required unless clear is true"}
+		}
+		resolvedModel = g.resolveActiveWireModel(requested)
+	}
+
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return nil, &controlHTTPError{status: http.StatusServiceUnavailable, msg: "gateway closed"}
+	}
+	targetName := g.configured.Name
+	if role == "" {
+		g.configured.HelperModel = resolvedModel
+	} else {
+		if resolvedModel == "" {
+			delete(g.configured.HelperModels, role)
+			if len(g.configured.HelperModels) == 0 {
+				g.configured.HelperModels = nil
+			}
+		} else {
+			if g.configured.HelperModels == nil {
+				g.configured.HelperModels = make(map[string]string)
+			}
+			g.configured.HelperModels[role] = resolvedModel
+		}
+	}
+	updated := g.configured.Clone()
+	g.mu.Unlock()
+
+	persisted := false
+	if req.Persist && targetName != "" {
+		if err := g.updateConfig(func(c *provider.Config) error {
+			existing, ok := c.Providers[targetName]
+			if !ok {
+				return fmt.Errorf("provider %q no longer exists", targetName)
+			}
+			if role == "" {
+				existing.HelperModel = resolvedModel
+			} else {
+				existing.HelperModels = provider.NormalizeHelperModels(existing.HelperModels)
+				if resolvedModel == "" {
+					delete(existing.HelperModels, role)
+					if len(existing.HelperModels) == 0 {
+						existing.HelperModels = nil
+					}
+				} else {
+					if existing.HelperModels == nil {
+						existing.HelperModels = make(map[string]string)
+					}
+					existing.HelperModels[role] = resolvedModel
+				}
+			}
+			c.Providers[targetName] = existing
+			return nil
+		}); err != nil {
+			oauthproxy.LogWarnEvent("helper_model_persist_failed", "provider", targetName, "role", role, "error", err)
+		} else {
+			persisted = true
+		}
+	}
+
+	resp := g.buildHelperModelResponse(updated, persisted)
+	return &resp, nil
+}
+
+func (g *ControlGateway) handleSetHelperModel(w http.ResponseWriter, r *http.Request) {
+	var req SetHelperModelRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, controlMaxBodyBytes)).Decode(&req); err != nil {
+		writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body: " + err.Error()})
+		return
+	}
+	resp, err := g.SetHelperModel(r.Context(), req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		var httpErr *controlHTTPError
+		if errors.As(err, &httpErr) && httpErr.status > 0 {
+			status = httpErr.status
+		}
+		writeControlJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeControlJSON(w, http.StatusOK, resp)
+}
+
+func (g *ControlGateway) targetHelperModelForRole(role string) string {
+	normalizedRole, ok := provider.NormalizeHelperRole(role)
+	if !ok {
+		return ""
+	}
+	g.mu.RLock()
+	configured := g.configured.Clone()
+	g.mu.RUnlock()
+
+	raw := strings.TrimSpace(provider.NormalizeHelperModels(configured.HelperModels)[normalizedRole])
+	if raw == "" && normalizedRole != provider.HelperRoleSubagent {
+		raw = strings.TrimSpace(provider.NormalizeModelID(configured.HelperModel))
+	}
+	if raw == "" {
+		return ""
+	}
+	return g.resolveActiveWireModel(raw)
+}
+
+func (g *ControlGateway) resolveActiveWireModel(requested string) string {
+	g.mu.RLock()
+	activeName := g.configured.Name
+	configured := g.configured.Clone()
+	activeSession := g.session
+	discovered := g.discoveredCatalog[activeName]
+	g.mu.RUnlock()
+
+	var models []string
+	names := make(map[string]string)
+	if activeSession != nil && activeSession.Runtime != nil {
+		live := snapshotRuntimeCatalog(activeSession.Runtime)
+		models = append(models, live.models...)
+		for k, v := range live.labels {
+			names[k] = v
+		}
+	}
+	models = append(models, discovered.models...)
+	for k, v := range discovered.labels {
+		if _, exists := names[k]; !exists {
+			names[k] = v
+		}
+	}
+	staticModels, staticLabels, _, _ := oauthproxy.StaticProviderModelDetails(configured)
+	models = append(models, staticModels...)
+	for k, v := range staticLabels {
+		if _, exists := names[k]; !exists {
+			names[k] = v
+		}
+	}
+	models = append(models, modelrouting.SplitCSV(provider.RuntimeModelSpec(configured))...)
+	return resolveRequestedModel(requested, models, names)
+}
+
+// LogState returns the current live session log level ("off"|"info"|"debug")
+// and active log file path.
+func (g *ControlGateway) LogState() LogStateResponse {
+	if g == nil || g.getLogState == nil {
+		return LogStateResponse{Level: "off"}
+	}
+	level, path := g.getLogState()
+	level = strings.ToLower(strings.TrimSpace(level))
+	if level == "" {
+		level = "off"
+	}
+	return LogStateResponse{Level: level, Path: strings.TrimSpace(path)}
+}
+
+// SetLogLevel dynamically toggles live session logging ("off"|"info"|"debug",
+// accepting "on" as an alias for "debug").
+func (g *ControlGateway) SetLogLevel(rawLevel string) (LogStateResponse, error) {
+	if g == nil {
+		return LogStateResponse{}, &controlHTTPError{status: http.StatusServiceUnavailable, msg: "control gateway is nil"}
+	}
+	normalized, ok := normalizeControlLogLevel(rawLevel)
+	if !ok {
+		return LogStateResponse{}, &controlHTTPError{
+			status: http.StatusBadRequest,
+			msg:    fmt.Sprintf("invalid log level %q (allowed: off, info, debug, on)", rawLevel),
+		}
+	}
+	level, path, err := g.setLogLevel(normalized)
+	if err != nil {
+		return LogStateResponse{}, &controlHTTPError{status: http.StatusInternalServerError, msg: err.Error()}
+	}
+	return LogStateResponse{Level: level, Path: strings.TrimSpace(path)}, nil
+}
+
+func (g *ControlGateway) handleSetLogLevel(w http.ResponseWriter, r *http.Request) {
+	var req SetLogLevelRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, controlMaxBodyBytes)).Decode(&req); err != nil {
+		writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body: " + err.Error()})
+		return
+	}
+	resp, err := g.SetLogLevel(req.Level)
+	if err != nil {
+		status := http.StatusInternalServerError
+		var httpErr *controlHTTPError
+		if errors.As(err, &httpErr) && httpErr.status > 0 {
+			status = httpErr.status
+		}
+		writeControlJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeControlJSON(w, http.StatusOK, resp)
+}
+
+func normalizeControlLogLevel(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off":
+		return "off", true
+	case "info":
+		return "info", true
+	case "debug", "on":
+		return "debug", true
+	default:
+		return "", false
+	}
+}
+
+func defaultControlGetLogState() (string, string) {
+	if !oauthproxy.LogEnabled() {
+		return "off", ""
+	}
+	level := strings.ToLower(strings.TrimSpace(string(oauthproxy.CurrentLogLevel())))
+	if level == "" || level == "off" {
+		return "off", ""
+	}
+	return level, oauthproxy.LogFilePath()
+}
+
+func (g *ControlGateway) defaultControlSetLogLevel(normalized string) (string, string, error) {
+	if normalized == "off" {
+		if err := oauthproxy.SetLogLevel(oauthproxy.LogLevelOff, ""); err != nil {
+			return "", "", err
+		}
+		return "off", "", nil
+	}
+	path := strings.TrimSpace(oauthproxy.LogFilePath())
+	if path == "" {
+		oauthproxy.PruneSessionLogs(oauthproxy.DefaultLogMaxAge, oauthproxy.DefaultLogMaxFiles)
+		path = oauthproxy.SessionLogPath(g.sessionName)
+	}
+	level := oauthproxy.LogLevelInfo
+	if normalized == "debug" {
+		level = oauthproxy.LogLevelDebug
+	}
+	if err := oauthproxy.SetLogLevel(level, path); err != nil {
+		return "", "", err
+	}
+	return normalized, oauthproxy.LogFilePath(), nil
 }
 
 func (g *ControlGateway) handleUsage(w http.ResponseWriter, r *http.Request) {
@@ -815,6 +1649,12 @@ func (g *ControlGateway) SwitchProvider(ctx context.Context, req SwitchProviderR
 		g.mergeSessionUsageLocked(oldSession)
 		g.session = nextSession
 		delete(g.quotaCache, targetName)
+		g.proxyStatus = oauthproxy.ProxyStatusSnapshot{
+			State:              oauthproxy.ProxyStateIdle,
+			SessionCacheHitPct: g.sessionCacheHitPct,
+			UpdatedAt:          g.now().UTC().Format(time.RFC3339),
+		}
+		g.lastCacheHitPct = nil
 	}
 	g.configured = target.Clone()
 	g.defaultModel = defaultModel
@@ -1347,7 +2187,25 @@ func buildProviderModelOptions(p provider.Provider, defaultModel string, live di
 	}
 	rawOrder = append(rawOrder, live.models...)
 	rawOrder = append(rawOrder, staticModels...)
-	rawOrder = append(rawOrder, modelrouting.SplitCSV(provider.RuntimeModelSpec(p))...)
+	configuredModels := modelrouting.SplitCSV(provider.RuntimeModelSpec(p))
+	rawOrder = append(rawOrder, configuredModels...)
+
+	hasOneM := make(map[string]bool, len(rawOrder))
+	for _, entry := range rawOrder {
+		trimmed := strings.TrimSpace(entry)
+		if strings.HasSuffix(strings.ToLower(trimmed), "[1m]") {
+			if bare := strings.ToLower(strings.TrimSpace(provider.StripContextSuffix(trimmed))); bare != "" {
+				hasOneM[bare] = true
+			}
+		}
+	}
+	presetContextWindow := 0
+	switch provider.ProviderContextPreset(p) {
+	case provider.ContextPresetBalanced800K:
+		presetContextWindow = 800_000
+	case provider.ContextPresetBalanced500K:
+		presetContextWindow = 500_000
+	}
 
 	explicitEffort := NormalizeReasoningEffort(p.EffortLevel)
 	seen := make(map[string]struct{}, len(rawOrder))
@@ -1384,6 +2242,39 @@ func buildProviderModelOptions(p provider.Provider, defaultModel string, live di
 			opt.RateMultiplier = &rate
 			opt.RateUnit = strings.TrimSpace(detail.RateUnit)
 		}
+
+		contextWindow := 0
+		if hasDetail && detail.ContextWindow > 0 {
+			contextWindow = detail.ContextWindow
+		}
+		if contextWindow <= 0 && index != nil {
+			if cw, found := index.ContextWindow(mdProviderID, id, name); found && cw > 0 {
+				contextWindow = cw
+			}
+		}
+		if hasOneM[key] && contextWindow < 1_000_000 {
+			contextWindow = 1_000_000
+		}
+		if contextWindow <= 0 && presetContextWindow > 0 {
+			contextWindow = presetContextWindow
+		}
+		if contextWindow > 0 {
+			opt.ContextWindow = contextWindow
+			opt.CompactThresholdPct = defaultCompactThresholdPct
+		}
+
+		var modalities []string
+		if hasDetail && len(detail.InputModalities) > 0 {
+			modalities = slices.Clone(detail.InputModalities)
+		} else if index != nil {
+			if mod, found := index.InputModalities(mdProviderID, id, name); found && len(mod) > 0 {
+				modalities = mod
+			}
+		}
+		if len(modalities) > 0 {
+			opt.InputModalities = modalities
+		}
+
 		supports, levels, resolvedDefault := oauthproxy.ResolveGrokModelEffort(index, mdProviderID, id, name, detail, hasDetail)
 		if supports && len(levels) > 0 {
 			opt.SupportsEffort = true

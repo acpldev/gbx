@@ -38,19 +38,24 @@ func startLoopbackServer(parent context.Context, label string, handler http.Hand
 		return nil, fmt.Errorf("listen for %s: %w", label, err)
 	}
 	runCtx, cancel := context.WithCancel(parent)
+	status := NewProxyStatusTracker()
+	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r.WithContext(withProxyStatusTracker(r.Context(), status)))
+	})
 	server := &http.Server{
-		Handler:           handler,
+		Handler:           wrappedHandler,
 		ReadHeaderTimeout: 15 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return runCtx },
 	}
 	rt := &Runtime{
 		endpoint:   "http://" + listener.Addr().String() + "/v1",
 		apiKey:     apiKey,
-		handler:    handler,
+		handler:    wrappedHandler,
 		httpServer: server,
 		cancel:     cancel,
 		done:       make(chan struct{}),
 		usage:      usage,
+		status:     status,
 	}
 	go func() {
 		err := server.Serve(listener)

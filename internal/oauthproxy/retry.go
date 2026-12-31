@@ -3,6 +3,7 @@ package oauthproxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -65,20 +66,45 @@ func isFastRetryStatus(status int) bool {
 // (status, body, Retry-After) stays intact.
 func retryUpstream(ctx context.Context, component string, attempt func() (*http.Response, error)) (*http.Response, error) {
 	backoff := upstreamFastRetryBackoff
+	maxAttempts := len(backoff) + 1
 	for index := 0; ; index++ {
 		response, err := attempt()
-		if !retryableUpstreamOutcome(response, err) || index >= len(backoff) {
+		status := outcomeStatus(response, err)
+		if !retryableUpstreamOutcome(response, err) {
+			if status == http.StatusTooManyRequests && err != nil {
+				var bodyErr upstreamBodyError
+				if errors.As(err, &bodyErr) && isNonRetryableQuotaBody(bodyErr.upstreamErrorBody()) {
+					recordContextError(ctx, ProxyStateQuotaExceeded, ProxyErrorQuotaExceeded, status, 0, "Quota exceeded (HTTP 429)")
+				}
+			} else if status == http.StatusUnauthorized {
+				recordContextError(ctx, ProxyStateAuthExpired, ProxyErrorAuthExpired, status, 0, "Authentication expired (HTTP 401)")
+			}
+			return response, err
+		}
+		if index >= len(backoff) {
+			if status == http.StatusTooManyRequests {
+				hint, _ := outcomeRetryAfterDelay(response, err)
+				recordContextError(ctx, ProxyStateRateLimited, ProxyErrorRateLimit, status, hint, "Rate limited (HTTP 429)")
+			} else if status >= 500 {
+				recordContextError(ctx, ProxyStateUpstreamError, ProxyErrorUpstream, status, 0, fmt.Sprintf("Upstream error (HTTP %d)", status))
+			}
 			return response, err
 		}
 		baseDelay := backoff[index]
 		if hint, ok := outcomeRetryAfterDelay(response, err); ok && hint > baseDelay {
 			LogWarnEvent("upstream_retry", "component", component, "request_id", requestLogID(ctx),
-				"status", outcomeStatus(response, err), "action", "relay_retry_after")
+				"status", status, "action", "relay_retry_after")
+			if status == http.StatusTooManyRequests {
+				recordContextError(ctx, ProxyStateRateLimited, ProxyErrorRateLimit, status, hint, "Rate limited (HTTP 429)")
+			}
 			return response, err
 		}
 		delay := jitterBackoffDelay(baseDelay)
+		nextAttempt := index + 2
+		recordContextRetry(ctx, nextAttempt, maxAttempts, status, delay,
+			fmt.Sprintf("Retrying %d/%d (HTTP %d)", nextAttempt, maxAttempts, status))
 		LogWarnEvent("upstream_retry", "component", component, "request_id", requestLogID(ctx),
-			"status", outcomeStatus(response, err), "retry", index+1, "retry_limit", len(backoff),
+			"status", status, "retry", index+1, "retry_limit", len(backoff),
 			"wait", delay, "action", "fast_retry")
 		if waitErr := sleepContext(ctx, delay); waitErr != nil {
 			// The client gave up mid-backoff: hand back the untouched outcome —

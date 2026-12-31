@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/acpldev/gbx/internal/grokbundle"
+	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/modelrouting"
 	"github.com/acpldev/gbx/internal/oauthproxy"
 	"github.com/acpldev/gbx/internal/process"
@@ -240,10 +241,17 @@ func NormalizeReasoningEffort(level string) string {
 }
 
 // resolveGrokHelperModel returns the model for Grok's side calls (titles and
-// prompt suggestions): the provider's HelperModel matched case-insensitively
-// against the runtime catalog, or the default model when none is configured.
+// prompt suggestions): the provider's summary role override or HelperModel
+// matched case-insensitively against the runtime catalog, or the default model
+// when none is configured.
 func resolveGrokHelperModel(p provider.Provider, defaultModel string, runtimeModels []string) string {
-	helper := provider.StripContextSuffix(provider.NormalizeModelID(p.HelperModel))
+	helper := ""
+	if summary := strings.TrimSpace(provider.NormalizeHelperModels(p.HelperModels)[provider.HelperRoleSummary]); summary != "" {
+		helper = provider.StripContextSuffix(provider.NormalizeModelID(summary))
+	}
+	if helper == "" {
+		helper = provider.StripContextSuffix(provider.NormalizeModelID(p.HelperModel))
+	}
 	if helper == "" {
 		return defaultModel
 	}
@@ -345,11 +353,80 @@ var reservedEnv = map[string]struct{}{
 }
 
 // gbxSideCallDefaults turns off Grok Build helper requests that would bill
-// the user's provider on every turn: next-prompt suggestions and the
-// dashboard turn summary. The user's environment or provider env wins.
+// the user's provider on every turn when no dedicated helper model is set:
+// next-prompt suggestions and the dashboard turn summary. When a helper model
+// (or summary role override) is configured, side calls default on. The user's
+// environment or provider env always wins.
 var gbxSideCallDefaults = [][2]string{
 	{"GBX_GROK_PROMPT_SUGGESTIONS", "false"},
 	{"GBX_GROK_TURN_SUMMARY", "0"},
+}
+
+var gbxSideCallHelperDefaults = [][2]string{
+	{"GBX_GROK_PROMPT_SUGGESTIONS", "true"},
+	{"GBX_GROK_TURN_SUMMARY", "1"},
+}
+
+func defaultGBXLang() string {
+	if locale.IsChinese() {
+		return "zh"
+	}
+	return "en"
+}
+
+func defaultGBXSkillsDirs() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	dirs := []string{
+		filepath.Join(home, ".gbx", "skills"),
+		filepath.Join(home, ".agents", "skills"),
+		filepath.Join(home, ".grok", "skills"),
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
+func ensureGBXLocaleAndSkillsEnv(env []string) []string {
+	hasLang := false
+	hasSkills := false
+	cleaned := make([]string, 0, len(env)+2)
+	for _, entry := range env {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			cleaned = append(cleaned, entry)
+			continue
+		}
+		if sameEnvKey(key, "GBX_LANG") {
+			if strings.TrimSpace(val) == "" {
+				continue
+			}
+			hasLang = true
+		}
+		if sameEnvKey(key, "GBX_SKILLS_DIRS") {
+			if strings.TrimSpace(val) == "" {
+				continue
+			}
+			hasSkills = true
+		}
+		cleaned = append(cleaned, entry)
+	}
+	if !hasLang {
+		cleaned = append(cleaned, "GBX_LANG="+defaultGBXLang())
+	}
+	if !hasSkills {
+		if dirs := defaultGBXSkillsDirs(); dirs != "" {
+			cleaned = append(cleaned, "GBX_SKILLS_DIRS="+dirs)
+		}
+	}
+	return cleaned
+}
+
+func providerHasSummaryHelper(p provider.Provider) bool {
+	if strings.TrimSpace(provider.NormalizeModelID(p.HelperModel)) != "" {
+		return true
+	}
+	return strings.TrimSpace(provider.NormalizeHelperModels(p.HelperModels)[provider.HelperRoleSummary]) != ""
 }
 
 // ReservedEnvKey reports whether Grok routing owns a variable.
@@ -404,7 +481,11 @@ func buildGrokProcessEnvWithBuiltinMCP(inherited []string, p provider.Provider, 
 	if p.Endpoint != "" {
 		env = append(env, "GBX_GROK_MODELS_BASE_URL="+p.Endpoint)
 		env = append(env, "GBX_GROK_XAI_API_BASE_URL="+p.Endpoint)
-		for _, kv := range gbxSideCallDefaults {
+		sideDefaults := gbxSideCallDefaults
+		if providerHasSummaryHelper(p) {
+			sideDefaults = gbxSideCallHelperDefaults
+		}
+		for _, kv := range sideDefaults {
 			if _, set := suppressedProcessEnvKey(present, kv[0]); !set {
 				env = append(env, kv[0]+"="+kv[1])
 			}
@@ -427,7 +508,7 @@ func buildGrokProcessEnvWithBuiltinMCP(inherited []string, p provider.Provider, 
 		env = append(env, "GBX_BUILTIN_MCP_URL="+urlStr)
 		env = append(env, "GBX_BUILTIN_MCP_NAME="+name)
 	}
-	return env
+	return ensureGBXLocaleAndSkillsEnv(env)
 }
 
 func envSliceKeyTruthy(env []string, key string) bool {
@@ -604,7 +685,7 @@ func NativeBrowserEnv(inherited []string, permissionMode string) []string {
 		}
 		env = append(env, entry)
 	}
-	return WithNoUpdateEnv(append(env, "GBX_GROK_SANDBOX=workspace"))
+	return ensureGBXLocaleAndSkillsEnv(WithNoUpdateEnv(append(env, "GBX_GROK_SANDBOX=workspace")))
 }
 
 // PrepareOptions customizes how PrepareWithOptions prepares a Grok Build
@@ -764,6 +845,7 @@ func buildLaunchFromSessionWithOptions(grokPath string, configured provider.Prov
 		gw, gwErr := StartControlGateway(configured, session, defaultModel, ControlOptions{
 			MCPHandler:     opts.MCPHandler,
 			BuiltinMCPName: opts.BuiltinMCPName,
+			SessionName:    opts.SessionName,
 		})
 		if gwErr != nil {
 			_ = os.Remove(authPath)
@@ -832,7 +914,44 @@ func browserEnvironment(inherited []string, overrides map[string]string, profile
 	if profile != "" {
 		env = append(env, "GBX_GROK_HOME="+profile)
 	}
-	return WithNoUpdateEnv(append(env, "GBX_GROK_SANDBOX=workspace")), filtered
+	hasLangOverride := false
+	hasSkillsOverride := false
+	for k, v := range filtered {
+		if sameEnvKey(k, "GBX_LANG") && strings.TrimSpace(v) != "" {
+			hasLangOverride = true
+		}
+		if sameEnvKey(k, "GBX_SKILLS_DIRS") && strings.TrimSpace(v) != "" {
+			hasSkillsOverride = true
+		}
+	}
+	outEnv := WithNoUpdateEnv(append(env, "GBX_GROK_SANDBOX=workspace"))
+	if !hasLangOverride || !hasSkillsOverride {
+		enriched := ensureGBXLocaleAndSkillsEnv(outEnv)
+		// Drop default injection for any key that will be supplied by filtered overrides.
+		if hasLangOverride || hasSkillsOverride {
+			trimmed := make([]string, 0, len(enriched))
+			for _, entry := range enriched {
+				k, _, ok := strings.Cut(entry, "=")
+				if ok && ((hasLangOverride && sameEnvKey(k, "GBX_LANG") && !slicesContainsKey(outEnv, "GBX_LANG")) ||
+					(hasSkillsOverride && sameEnvKey(k, "GBX_SKILLS_DIRS") && !slicesContainsKey(outEnv, "GBX_SKILLS_DIRS"))) {
+					continue
+				}
+				trimmed = append(trimmed, entry)
+			}
+			enriched = trimmed
+		}
+		outEnv = enriched
+	}
+	return outEnv, filtered
+}
+
+func slicesContainsKey(env []string, key string) bool {
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok && sameEnvKey(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldSilenceBanner(args []string) bool {

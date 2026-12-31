@@ -185,6 +185,7 @@ func (service *qoderService) handleModels(writer http.ResponseWriter, request *h
 		if model.ContextWindow > 0 {
 			item["max_input_tokens"] = model.ContextWindow
 			item["context_window"] = model.ContextWindow
+			item["compact_threshold_pct"] = 0.85
 		}
 		if model.MaxTokens > 0 {
 			item["max_output_tokens"] = model.MaxTokens
@@ -441,6 +442,8 @@ func (service *qoderService) callUpstream(ctx context.Context, converted *qoderC
 			action := "return_last_response"
 			if attempt < len(credentials) {
 				action = "try_next_credential"
+				recordContextAccountSwitch(ctx, attempt+1, len(credentials),
+					fmt.Sprintf("Switching account (%d/%d)", attempt+1, len(credentials)))
 			}
 			LogUpstreamEvent(response.StatusCode, "upstream_retry_decision", "component", "qoder", "request_id", requestLogID(ctx),
 				"attempt", attempt, "credential_count", len(credentials), "credential", credential.fileName,

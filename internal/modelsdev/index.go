@@ -16,6 +16,7 @@ type Index struct {
 type reasoningEntry struct {
 	efforts             []string
 	modalities          []string
+	contextWindow       int
 	maxOutput           int
 	priority            int
 	thinking            bool
@@ -25,6 +26,7 @@ type reasoningEntry struct {
 	thinkingAmbiguous   bool
 	modeAmbiguous       bool
 	modalitiesAmbiguous bool
+	contextAmbiguous    bool
 	outputAmbiguous     bool
 }
 
@@ -50,6 +52,7 @@ func newIndexFromProviders(providers map[string]Provider) (*Index, error) {
 			// catalog does not withdraw a model from another provider's catalog.
 			efforts := model.Efforts()
 			modalities := model.InputModalities()
+			contextWindow := model.Limit.Context
 			maxOutput := model.Limit.Output
 			thinking := model.Reasoning
 			hasEffort := model.HasEffortOption()
@@ -70,15 +73,15 @@ func newIndexFromProviders(providers map[string]Provider) (*Index, error) {
 				if strings.TrimSpace(alias) == "" {
 					continue
 				}
-				addModelAlias(local, alias, efforts, modalities, maxOutput, thinking, hasEffort, hasBudget, 0)
-				addModelAlias(index.aliases, alias, efforts, modalities, maxOutput, thinking, hasEffort, hasBudget, priority*2)
-				addModelAlias(index.aliases, providerID+"/"+alias, efforts, modalities, maxOutput, thinking, hasEffort, hasBudget, priority*2)
+				addModelAlias(local, alias, efforts, modalities, contextWindow, maxOutput, thinking, hasEffort, hasBudget, 0)
+				addModelAlias(index.aliases, alias, efforts, modalities, contextWindow, maxOutput, thinking, hasEffort, hasBudget, priority*2)
+				addModelAlias(index.aliases, providerID+"/"+alias, efforts, modalities, contextWindow, maxOutput, thinking, hasEffort, hasBudget, priority*2)
 			}
 			if _, bare, ok := strings.Cut(model.CanonicalID, "/"); ok {
-				addModelAlias(index.aliases, bare, efforts, modalities, maxOutput, thinking, hasEffort, hasBudget, priority*2)
+				addModelAlias(index.aliases, bare, efforts, modalities, contextWindow, maxOutput, thinking, hasEffort, hasBudget, priority*2)
 			}
-			addModelAlias(local, model.Name, efforts, modalities, maxOutput, thinking, hasEffort, hasBudget, 1)
-			addModelAlias(index.aliases, model.Name, efforts, modalities, maxOutput, thinking, hasEffort, hasBudget, priority*2+1)
+			addModelAlias(local, model.Name, efforts, modalities, contextWindow, maxOutput, thinking, hasEffort, hasBudget, 1)
+			addModelAlias(index.aliases, model.Name, efforts, modalities, contextWindow, maxOutput, thinking, hasEffort, hasBudget, priority*2+1)
 		}
 	}
 	if len(index.aliases) == 0 {
@@ -87,7 +90,7 @@ func newIndexFromProviders(providers map[string]Provider) (*Index, error) {
 	return index, nil
 }
 
-func addModelAlias(index map[string]reasoningEntry, alias string, efforts, modalities []string, maxOutput int, thinking, hasEffort, hasBudget bool, priority int) {
+func addModelAlias(index map[string]reasoningEntry, alias string, efforts, modalities []string, contextWindow, maxOutput int, thinking, hasEffort, hasBudget bool, priority int) {
 	alias = normalizeAlias(alias)
 	if alias == "" {
 		return
@@ -95,13 +98,14 @@ func addModelAlias(index map[string]reasoningEntry, alias string, efforts, modal
 	previous, exists := index[alias]
 	if !exists || priority < previous.priority {
 		index[alias] = reasoningEntry{
-			efforts:    efforts,
-			modalities: modalities,
-			maxOutput:  maxOutput,
-			thinking:   thinking,
-			hasEffort:  hasEffort,
-			hasBudget:  hasBudget,
-			priority:   priority,
+			efforts:       efforts,
+			modalities:    modalities,
+			contextWindow: contextWindow,
+			maxOutput:     maxOutput,
+			thinking:      thinking,
+			hasEffort:     hasEffort,
+			hasBudget:     hasBudget,
+			priority:      priority,
 		}
 		return
 	}
@@ -120,6 +124,13 @@ func addModelAlias(index map[string]reasoningEntry, alias string, efforts, modal
 				previous.modalities = modalities
 			} else if !slices.Equal(previous.modalities, modalities) {
 				previous.modalitiesAmbiguous = true
+			}
+		}
+		if contextWindow > 0 {
+			if previous.contextWindow == 0 {
+				previous.contextWindow = contextWindow
+			} else if previous.contextWindow != contextWindow {
+				previous.contextAmbiguous = true
 			}
 		}
 		if maxOutput > 0 {
@@ -174,6 +185,16 @@ func (index *Index) InputModalities(providerID, modelID, displayName string) ([]
 		return slices.Clone(entry.modalities), true
 	}
 	return nil, false
+}
+
+// ContextWindow resolves the advertised context window (in tokens) when known.
+func (index *Index) ContextWindow(providerID, modelID, displayName string) (int, bool) {
+	if entry, ok := index.lookupWithPolicy(providerID, modelID, displayName, func(e reasoningEntry) bool {
+		return !e.contextAmbiguous && e.contextWindow > 0
+	}, false); ok {
+		return entry.contextWindow, true
+	}
+	return 0, false
 }
 
 // MaxOutputTokens resolves the advertised maximum output token budget when known.

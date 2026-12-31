@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -869,4 +871,461 @@ func controlEnvMap(env []string) map[string]string {
 		}
 	}
 	return out
+}
+
+func TestControlGatewayHelperModelRoutingAndAPI(t *testing.T) {
+	var seenModels []string
+	var mu sync.Mutex
+	fakeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"main-m","object":"model"},{"id":"cheap-m","object":"model"},{"id":"compact-m","object":"model"},{"id":"sub-m","object":"model"}]}`))
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			model, _ := body["model"].(string)
+			mu.Lock()
+			seenModels = append(seenModels, model)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(fakeUpstream.Close)
+
+	prov := provider.Provider{
+		Name:        "helper-prov",
+		Type:        "openai",
+		Endpoint:    fakeUpstream.URL + "/v1",
+		APIKey:      "key-helper",
+		Model:       "main-m,cheap-m,compact-m,sub-m",
+		HelperModel: "cheap-m",
+		HelperModels: map[string]string{
+			"compact": "compact-m",
+		},
+		ModelLabels: map[string]string{
+			"main-m":    "Main Model",
+			"cheap-m":   "Cheap Flash",
+			"compact-m": "Compact Mini",
+			"sub-m":     "Subagent Fast",
+		},
+	}
+	cfg := &provider.Config{
+		ActiveProvider: "helper-prov",
+		Providers:      map[string]provider.Provider{"helper-prov": prov},
+	}
+	sess, err := providersession.Prepare(t.Context(), prov)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+
+	gw, err := StartControlGateway(prov, sess, "main-m", ControlOptions{
+		LoadConfig: func() (*provider.Config, error) { return cfg, nil },
+		UpdateConfig: func(fn func(*provider.Config) error) error {
+			return fn(cfg)
+		},
+		PrepareSession: providersession.Prepare,
+	})
+	if err != nil {
+		t.Fatalf("StartControlGateway: %v", err)
+	}
+	defer gw.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	postResponses := func(role string) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.Endpoint()+"/responses", strings.NewReader(`{"model":"main-m","input":"hi","stream":false}`))
+		req.Header.Set("Authorization", "Bearer "+gw.APIKey())
+		req.Header.Set("Content-Type", "application/json")
+		if role != "" {
+			req.Header.Set("x-gbx-role", role)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			var b bytes.Buffer
+			_, _ = b.ReadFrom(resp.Body)
+			t.Fatalf("role %q status=%d body=%s", role, resp.StatusCode, b.String())
+		}
+	}
+
+	// 1. Verify role rewriting rules:
+	// - main: NEVER rewritten -> main-m
+	// - summary: inherits HelperModel -> cheap-m
+	// - compact: uses explicit HelperModels["compact"] -> compact-m
+	// - classifier: inherits HelperModel -> cheap-m
+	// - subagent: NEVER inherits global HelperModel -> main-m
+	postResponses("main")
+	postResponses("summary")
+	postResponses("compact")
+	postResponses("classifier")
+	postResponses("subagent")
+
+	wantModels := []string{"main-m", "cheap-m", "compact-m", "cheap-m", "main-m"}
+	mu.Lock()
+	gotModels := append([]string(nil), seenModels...)
+	seenModels = nil
+	mu.Unlock()
+	if len(gotModels) != len(wantModels) {
+		t.Fatalf("seenModels = %v, want %v", gotModels, wantModels)
+	}
+	for i := range wantModels {
+		if gotModels[i] != wantModels[i] {
+			t.Fatalf("role call %d routed to %q, want %q (all=%v)", i, gotModels[i], wantModels[i], gotModels)
+		}
+	}
+
+	// 2. GET /gbx/v1/helper-model returns all 4 roles with display names and inherited flags.
+	getReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, gw.ControlBaseURL()+"/helper-model", nil)
+	getReq.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	getResp, err := client.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var helperState HelperModelResponse
+	if err := json.NewDecoder(getResp.Body).Decode(&helperState); err != nil {
+		getResp.Body.Close()
+		t.Fatal(err)
+	}
+	getResp.Body.Close()
+	if helperState.HelperModel != "cheap-m" || helperState.HelperModelName != "Cheap Flash" {
+		t.Fatalf("unexpected helper model header: %+v", helperState)
+	}
+	if s := helperState.Roles["summary"]; s.Model != "cheap-m" || s.ModelName != "Cheap Flash" || !s.Inherited {
+		t.Fatalf("unexpected summary role: %+v", s)
+	}
+	if c := helperState.Roles["compact"]; c.Model != "compact-m" || c.ModelName != "Compact Mini" || c.Inherited {
+		t.Fatalf("unexpected compact role: %+v", c)
+	}
+	if sub := helperState.Roles["subagent"]; sub.Model != "" || sub.Inherited {
+		t.Fatalf("expected empty uninherited subagent role, got %+v", sub)
+	}
+
+	// 3. POST /gbx/v1/helper-model sets explicit subagent override using display name and persists it.
+	setReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.ControlBaseURL()+"/helper-model",
+		strings.NewReader(`{"role":"subagent","model":"Subagent Fast","persist":true}`))
+	setReq.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	setResp, err := client.Do(setReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var setOut HelperModelResponse
+	if err := json.NewDecoder(setResp.Body).Decode(&setOut); err != nil {
+		setResp.Body.Close()
+		t.Fatal(err)
+	}
+	setResp.Body.Close()
+	if setResp.StatusCode != http.StatusOK || !setOut.Persisted || setOut.Roles["subagent"].Model != "sub-m" || setOut.Roles["subagent"].ModelName != "Subagent Fast" {
+		t.Fatalf("unexpected set subagent response: status=%d body=%+v", setResp.StatusCode, setOut)
+	}
+	if cfg.Providers["helper-prov"].HelperModels["subagent"] != "sub-m" {
+		t.Fatalf("persisted config HelperModels = %+v", cfg.Providers["helper-prov"].HelperModels)
+	}
+
+	// Now subagent requests rewrite to sub-m!
+	postResponses("subagent")
+	mu.Lock()
+	gotSub := append([]string(nil), seenModels...)
+	mu.Unlock()
+	if len(gotSub) != 1 || gotSub[0] != "sub-m" {
+		t.Fatalf("expected subagent routed to sub-m after explicit binding, got %v", gotSub)
+	}
+
+	// Invalid role returns 400.
+	badReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.ControlBaseURL()+"/helper-model",
+		strings.NewReader(`{"role":"main","model":"cheap-m"}`))
+	badReq.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	badResp, err := client.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid role status = %d, want 400", badResp.StatusCode)
+	}
+
+	// Clear global helper model with persist=true.
+	clearReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.ControlBaseURL()+"/helper-model",
+		strings.NewReader(`{"clear":true,"persist":true}`))
+	clearReq.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	clearResp, err := client.Do(clearReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cleared HelperModelResponse
+	if err := json.NewDecoder(clearResp.Body).Decode(&cleared); err != nil {
+		clearResp.Body.Close()
+		t.Fatal(err)
+	}
+	clearResp.Body.Close()
+	if cleared.HelperModel != "" || cfg.Providers["helper-prov"].HelperModel != "" || cleared.Roles["summary"].Model != "" {
+		t.Fatalf("expected cleared global helper model, got resp=%+v cfg=%q", cleared, cfg.Providers["helper-prov"].HelperModel)
+	}
+}
+
+func TestControlGatewayStatusCacheHitRetryHeadersAndLogAPI(t *testing.T) {
+	var mode atomic.Int32
+	var retryHits atomic.Int32
+	fakeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m1","object":"model"}]}`))
+		case "/v1/chat/completions":
+			switch mode.Load() {
+			case 0: // Success with 80% prompt cache hit (200 fresh + 800 cached = 1000 prompt tokens).
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":800}}}`))
+			case 1: // Quota exceeded 429.
+				w.Header().Set("Retry-After", "30")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`))
+			case 2: // Auth expired 401.
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"code":"invalid_api_key","message":"expired"}}`))
+			case 3: // Transient 503 on first attempt, then 200 OK on retry.
+				if retryHits.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":{"message":"transient overload"}}`))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"c-retry","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(fakeUpstream.Close)
+
+	provA := provider.Provider{Name: "prov-a", Type: "openai", Endpoint: fakeUpstream.URL + "/v1", APIKey: "sk-a", Model: "m1"}
+	provB := provider.Provider{Name: "prov-b", Type: "openai", Endpoint: fakeUpstream.URL + "/v1", APIKey: "sk-b", Model: "m1"}
+	provC := provider.Provider{Name: "prov-c", Type: "openai", Endpoint: fakeUpstream.URL + "/v1", APIKey: "sk-c", Model: "m1"}
+	cfg := &provider.Config{
+		ActiveProvider: "prov-a",
+		Providers: map[string]provider.Provider{
+			"prov-a": provA,
+			"prov-b": provB,
+			"prov-c": provC,
+		},
+	}
+
+	sess, err := providersession.Prepare(t.Context(), provA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logMu sync.Mutex
+	curLogLevel := "off"
+	curLogPath := ""
+	gw, err := StartControlGateway(provA, sess, "m1", ControlOptions{
+		LoadConfig:     func() (*provider.Config, error) { return cfg, nil },
+		PrepareSession: providersession.Prepare,
+		GetLogState: func() (string, string) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			return curLogLevel, curLogPath
+		},
+		SetLogLevel: func(level string) (string, string, error) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			curLogLevel = level
+			if level == "off" {
+				curLogPath = ""
+			} else {
+				curLogPath = "/tmp/fake-gbx-session.log"
+			}
+			return curLogLevel, curLogPath, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Successful call with prompt cache hit attaches X-GBX-Cache-Hit-Pct header and populates /gbx/v1/status & /gbx/v1/usage.
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.Endpoint()+"/responses", strings.NewReader(`{"model":"m1","input":"hi","stream":false}`))
+	req1.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	resp1, err := client.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("call 1 status = %d", resp1.StatusCode)
+	}
+	if gotHdr := resp1.Header.Get("X-GBX-Cache-Hit-Pct"); gotHdr != "80.0" {
+		t.Fatalf("X-GBX-Cache-Hit-Pct = %q, want 80.0", gotHdr)
+	}
+
+	getStatus := func() ProxyStatusResponse {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, gw.ControlBaseURL()+"/status", nil)
+		req.Header.Set("Authorization", "Bearer "+gw.APIKey())
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out ProxyStatusResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	st := getStatus()
+	if st.Provider != "prov-a" || st.Status.State != oauthproxy.ProxyStateIdle || st.Status.LastErrorKind != "" {
+		t.Fatalf("unexpected idle status: %+v", st)
+	}
+	if st.Status.LastCacheHitPct == nil || *st.Status.LastCacheHitPct != 80.0 || st.Status.SessionCacheHitPct == nil || *st.Status.SessionCacheHitPct != 80.0 {
+		t.Fatalf("unexpected cache hit stats: %+v", st.Status)
+	}
+	if len(st.SuggestedProviders) != 0 {
+		t.Fatalf("expected no suggested_providers when healthy, got %v", st.SuggestedProviders)
+	}
+	usage := gw.Usage(context.Background(), false)
+	if usage.ProxyStatus == nil || usage.ProxyStatus.SessionCacheHitPct == nil || *usage.ProxyStatus.SessionCacheHitPct != 80.0 {
+		t.Fatalf("expected UsageResponse.ProxyStatus populated, got %+v", usage.ProxyStatus)
+	}
+
+	// 2. Quota 429 sets quota_exceeded and suggests prov-b, prov-c (excluding active prov-a).
+	mode.Store(1)
+	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.Endpoint()+"/responses", strings.NewReader(`{"model":"m1","input":"hi","stream":false}`))
+	req2.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	stQuota := getStatus()
+	if stQuota.Status.State != oauthproxy.ProxyStateQuotaExceeded || stQuota.Status.LastErrorKind != oauthproxy.ProxyErrorQuotaExceeded || stQuota.Status.RetryAfterSec != 30 {
+		t.Fatalf("unexpected quota error status: %+v", stQuota)
+	}
+	if len(stQuota.SuggestedProviders) != 2 || stQuota.SuggestedProviders[0] != "prov-b" || stQuota.SuggestedProviders[1] != "prov-c" {
+		t.Fatalf("suggested_providers = %v, want [prov-b prov-c]", stQuota.SuggestedProviders)
+	}
+
+	// 3. Auth 401 sets auth_expired.
+	mode.Store(2)
+	req3, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.Endpoint()+"/responses", strings.NewReader(`{"model":"m1","input":"hi","stream":false}`))
+	req3.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	resp3, err := client.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	stAuth := getStatus()
+	if stAuth.Status.State != oauthproxy.ProxyStateAuthExpired || stAuth.Status.LastErrorKind != oauthproxy.ProxyErrorAuthExpired {
+		t.Fatalf("unexpected auth error status: %+v", stAuth)
+	}
+
+	// Switching provider clears stale LastErrorKind.
+	if _, err := gw.SwitchProvider(context.Background(), SwitchProviderRequest{Provider: "prov-b"}); err != nil {
+		t.Fatalf("SwitchProvider: %v", err)
+	}
+	stSwitched := getStatus()
+	if stSwitched.Provider != "prov-b" || stSwitched.Status.LastErrorKind != "" || stSwitched.Status.State != oauthproxy.ProxyStateIdle {
+		t.Fatalf("expected clean status after switch, got %+v", stSwitched)
+	}
+
+	// 3b. Transient upstream 503 retries once and attaches X-GBX-Retry-Count: 1 header.
+	mode.Store(3)
+	reqRetry, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gw.Endpoint()+"/responses", strings.NewReader(`{"model":"m1","input":"retry me","stream":false}`))
+	reqRetry.Header.Set("Authorization", "Bearer "+gw.APIKey())
+	respRetry, err := client.Do(reqRetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respRetry.Body.Close()
+	if respRetry.StatusCode != http.StatusOK {
+		t.Fatalf("retried call status = %d, want 200", respRetry.StatusCode)
+	}
+	if gotRetry := respRetry.Header.Get("X-GBX-Retry-Count"); gotRetry != "1" {
+		t.Fatalf("X-GBX-Retry-Count = %q, want 1 (attempts=%d)", gotRetry, retryHits.Load())
+	}
+
+	// 4. Dynamic /gbx/v1/log GET and POST (on -> debug, info, off, invalid -> 400).
+	logReq := func(method, body string) (*http.Response, LogStateResponse) {
+		t.Helper()
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(context.Background(), method, gw.ControlBaseURL()+"/log", reader)
+		req.Header.Set("Authorization", "Bearer "+gw.APIKey())
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out LogStateResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		return resp, out
+	}
+
+	r0, l0 := logReq(http.MethodGet, "")
+	if r0.StatusCode != http.StatusOK || l0.Level != "off" || l0.Path != "" {
+		t.Fatalf("initial /log = %d %+v", r0.StatusCode, l0)
+	}
+	rOn, lOn := logReq(http.MethodPost, `{"level":"on"}`)
+	if rOn.StatusCode != http.StatusOK || lOn.Level != "debug" || lOn.Path != "/tmp/fake-gbx-session.log" {
+		t.Fatalf("POST /log on = %d %+v", rOn.StatusCode, lOn)
+	}
+	rInfo, lInfo := logReq(http.MethodPost, `{"level":"info"}`)
+	if rInfo.StatusCode != http.StatusOK || lInfo.Level != "info" || lInfo.Path == "" {
+		t.Fatalf("POST /log info = %d %+v", rInfo.StatusCode, lInfo)
+	}
+	rOff, lOff := logReq(http.MethodPost, `{"level":"off"}`)
+	if rOff.StatusCode != http.StatusOK || lOff.Level != "off" || lOff.Path != "" {
+		t.Fatalf("POST /log off = %d %+v", rOff.StatusCode, lOff)
+	}
+	rBad, _ := logReq(http.MethodPost, `{"level":"verbose"}`)
+	if rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /log invalid status = %d, want 400", rBad.StatusCode)
+	}
+}
+
+func TestModelOptionCapabilitiesContextWindowAndModalities(t *testing.T) {
+	prov := provider.Provider{
+		Name:          "caps-prov",
+		Type:          "openai",
+		Model:         "vision-256k,long-1m[1m],preset-model",
+		ContextPreset: provider.ContextPresetNameBalanced500K,
+	}
+	live := discoveredProviderCatalog{
+		models: []string{"vision-256k", "long-1m[1m]", "preset-model"},
+		details: map[string]protocol.ModelInfo{
+			"vision-256k": {
+				ID:              "vision-256k",
+				DisplayName:     "Vision 256K",
+				ContextWindow:   256000,
+				InputModalities: []string{"text", "image"},
+			},
+		},
+	}
+	opts := buildProviderModelOptions(prov, "long-1m", live, nil)
+	byID := make(map[string]ModelOption, len(opts))
+	for _, opt := range opts {
+		byID[opt.ID] = opt
+	}
+
+	if v := byID["vision-256k"]; v.ContextWindow != 256000 || v.CompactThresholdPct != 0.85 || len(v.InputModalities) != 2 || v.InputModalities[1] != "image" {
+		t.Fatalf("unexpected vision-256k capabilities: %+v", v)
+	}
+	// Even when defaultModel stripped [1m], hasOneM preserves 1_000_000 window!
+	if m := byID["long-1m"]; m.ContextWindow != 1_000_000 || m.CompactThresholdPct != 0.85 {
+		t.Fatalf("unexpected long-1m capabilities: %+v", m)
+	}
+	if pOpt := byID["preset-model"]; pOpt.ContextWindow != 500_000 || pOpt.CompactThresholdPct != 0.85 {
+		t.Fatalf("unexpected balanced-500k preset capabilities: %+v", pOpt)
+	}
 }

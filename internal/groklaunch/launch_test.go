@@ -2,12 +2,14 @@ package groklaunch
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/acpldev/gbx/internal/locale"
 	"github.com/acpldev/gbx/internal/provider"
 )
 
@@ -139,6 +141,87 @@ func TestBuildGrokProcessEnvKeepsSideCallsLocalAndOptIn(t *testing.T) {
 		if _, ok := got[key]; ok {
 			t.Fatalf("default provider env sets %s: %v", key, got)
 		}
+	}
+
+	// Configuring HelperModel or HelperModels["summary"] defaults side calls on
+	// while still honoring explicit overrides.
+	pHelper := provider.Provider{Name: "gw", Endpoint: "http://127.0.0.1:4321/v1", APIKey: "sk-session", HelperModel: "cheap-m"}
+	gotHelper := envMap(buildGrokProcessEnv(nil, pHelper, "", ""))
+	if gotHelper["GBX_GROK_PROMPT_SUGGESTIONS"] != "true" || gotHelper["GBX_GROK_TURN_SUMMARY"] != "1" {
+		t.Fatalf("expected side calls enabled with HelperModel, got %v", gotHelper)
+	}
+	gotHelperOverride := envMap(buildGrokProcessEnv([]string{"GBX_GROK_PROMPT_SUGGESTIONS=false"}, pHelper, "", ""))
+	if gotHelperOverride["GBX_GROK_PROMPT_SUGGESTIONS"] != "false" || gotHelperOverride["GBX_GROK_TURN_SUMMARY"] != "1" {
+		t.Fatalf("explicit env override must win over HelperModel default, got %v", gotHelperOverride)
+	}
+	pSummaryRole := provider.Provider{
+		Name:         "gw",
+		Endpoint:     "http://127.0.0.1:4321/v1",
+		APIKey:       "sk-session",
+		HelperModels: map[string]string{"summary": "mini-m"},
+	}
+	gotSummary := envMap(buildGrokProcessEnv(nil, pSummaryRole, "", ""))
+	if gotSummary["GBX_GROK_PROMPT_SUGGESTIONS"] != "true" || gotSummary["GBX_GROK_TURN_SUMMARY"] != "1" {
+		t.Fatalf("expected side calls enabled with HelperModels[summary], got %v", gotSummary)
+	}
+}
+
+func TestBuildGrokProcessEnvInjectsGBXLangAndSkillsDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	origLang := locale.Current()
+	t.Cleanup(func() { locale.SetLanguage(origLang) })
+
+	envMap := func(env []string) map[string]string {
+		out := make(map[string]string, len(env))
+		for _, entry := range env {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+
+	wantDirs := strings.Join([]string{
+		filepath.Join(home, ".gbx", "skills"),
+		filepath.Join(home, ".agents", "skills"),
+		filepath.Join(home, ".grok", "skills"),
+	}, string(os.PathListSeparator))
+
+	locale.SetLanguage("zh")
+	p := provider.Provider{Name: "gw", Endpoint: "http://127.0.0.1:4321/v1", APIKey: "sk-session"}
+	zhEnv := envMap(buildGrokProcessEnv(nil, p, "", ""))
+	if zhEnv["GBX_LANG"] != "zh" {
+		t.Fatalf("GBX_LANG = %q, want zh", zhEnv["GBX_LANG"])
+	}
+	if zhEnv["GBX_SKILLS_DIRS"] != wantDirs {
+		t.Fatalf("GBX_SKILLS_DIRS = %q, want %q", zhEnv["GBX_SKILLS_DIRS"], wantDirs)
+	}
+
+	locale.SetLanguage("en")
+	enEnv := envMap(buildGrokProcessEnv(nil, p, "", ""))
+	if enEnv["GBX_LANG"] != "en" {
+		t.Fatalf("GBX_LANG = %q, want en", enEnv["GBX_LANG"])
+	}
+
+	// Explicit inherited env and provider overrides win.
+	overrideEnv := envMap(buildGrokProcessEnv([]string{"GBX_LANG=zh", "GBX_SKILLS_DIRS=/custom/skills"}, p, "", ""))
+	if overrideEnv["GBX_LANG"] != "zh" || overrideEnv["GBX_SKILLS_DIRS"] != "/custom/skills" {
+		t.Fatalf("inherited overrides lost: lang=%q dirs=%q", overrideEnv["GBX_LANG"], overrideEnv["GBX_SKILLS_DIRS"])
+	}
+	p.Env = map[string]string{"GBX_LANG": "zh", "GBX_SKILLS_DIRS": "/prov/skills"}
+	provEnv := envMap(buildGrokProcessEnv(nil, p, "", ""))
+	if provEnv["GBX_LANG"] != "zh" || provEnv["GBX_SKILLS_DIRS"] != "/prov/skills" {
+		t.Fatalf("provider env overrides lost: lang=%q dirs=%q", provEnv["GBX_LANG"], provEnv["GBX_SKILLS_DIRS"])
+	}
+
+	// browserEnvironment also injects GBX_LANG and GBX_SKILLS_DIRS cleanly.
+	bEnvSlice, _ := browserEnvironment([]string{"PATH=/usr/bin"}, nil, "")
+	bEnv := envMap(bEnvSlice)
+	if bEnv["GBX_LANG"] != "en" || bEnv["GBX_SKILLS_DIRS"] != wantDirs {
+		t.Fatalf("browserEnvironment missing defaults: lang=%q dirs=%q", bEnv["GBX_LANG"], bEnv["GBX_SKILLS_DIRS"])
 	}
 }
 

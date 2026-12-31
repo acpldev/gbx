@@ -232,6 +232,7 @@ func (s *kiroService) handleModels(writer http.ResponseWriter, request *http.Req
 			if model.TokenLimits.MaxInputTokens > 0 {
 				item["max_input_tokens"] = model.TokenLimits.MaxInputTokens
 				item["context_window"] = model.TokenLimits.MaxInputTokens
+				item["compact_threshold_pct"] = 0.85
 			}
 			if model.TokenLimits.MaxOutputTokens > 0 {
 				item["max_output_tokens"] = model.TokenLimits.MaxOutputTokens
@@ -260,6 +261,21 @@ func (s *kiroService) handleModels(writer http.ResponseWriter, request *http.Req
 				if maxOut, found := index.MaxOutputTokens("anthropic", mapped, displayName); found && maxOut > 0 {
 					item["max_output_tokens"] = maxOut
 				}
+			}
+			if _, ok := item["context_window"]; !ok {
+				if ctxWin, found := index.ContextWindow("anthropic", mapped, displayName); found && ctxWin > 0 {
+					item["context_window"] = ctxWin
+					item["max_input_tokens"] = ctxWin
+					item["compact_threshold_pct"] = 0.85
+				}
+			}
+		}
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(model.ModelID)), "[1m]") {
+			existing, _ := item["context_window"].(int64)
+			if existing < 1_000_000 {
+				item["context_window"] = 1_000_000
+				item["max_input_tokens"] = 1_000_000
+				item["compact_threshold_pct"] = 0.85
 			}
 		}
 		var levels []protocol.ReasoningLevel
@@ -576,23 +592,44 @@ func (s *kiroService) callUpstream(ctx context.Context, converted *kiroConverted
 	if backoff == nil {
 		backoff = kiroRateLimitBackoff
 	}
+	maxAttempts := len(backoff) + 1
 	for attempt := 0; ; attempt++ {
 		response, err := s.callUpstreamOnce(ctx, converted, attempt+1)
 		if err == nil {
 			return response, nil
 		}
+		status := outcomeStatus(nil, err)
 		if !isKiroRetryableError(err) || attempt >= len(backoff) {
+			if status == http.StatusTooManyRequests {
+				var upstreamErr *kiroUpstreamError
+				if errors.As(err, &upstreamErr) && isNonRetryableQuotaBody(upstreamErr.body) {
+					recordContextError(ctx, ProxyStateQuotaExceeded, ProxyErrorQuotaExceeded, status, 0, "Quota exceeded (HTTP 429)")
+				} else {
+					hint, _ := outcomeRetryAfterDelay(nil, err)
+					recordContextError(ctx, ProxyStateRateLimited, ProxyErrorRateLimit, status, hint, "Rate limited (HTTP 429)")
+				}
+			} else if status == http.StatusUnauthorized {
+				recordContextError(ctx, ProxyStateAuthExpired, ProxyErrorAuthExpired, status, 0, "Authentication expired (HTTP 401)")
+			} else if status >= 500 {
+				recordContextError(ctx, ProxyStateUpstreamError, ProxyErrorUpstream, status, 0, fmt.Sprintf("Upstream error (HTTP %d)", status))
+			}
 			return nil, err
 		}
 		baseDelay := backoff[attempt]
 		if hint, ok := outcomeRetryAfterDelay(nil, err); ok && hint > baseDelay {
 			LogWarnEvent("upstream_retry", "component", "kiro", "request_id", requestLogID(ctx),
-				"model", converted.model, "status", outcomeStatus(nil, err), "action", "relay_retry_after")
+				"model", converted.model, "status", status, "action", "relay_retry_after")
+			if status == http.StatusTooManyRequests {
+				recordContextError(ctx, ProxyStateRateLimited, ProxyErrorRateLimit, status, hint, "Rate limited (HTTP 429)")
+			}
 			return nil, err
 		}
 		delay := jitterBackoffDelay(baseDelay)
+		nextAttempt := attempt + 2
+		recordContextRetry(ctx, nextAttempt, maxAttempts, status, delay,
+			fmt.Sprintf("Retrying %d/%d (HTTP %d)", nextAttempt, maxAttempts, status))
 		LogWarnEvent("upstream_retry", "component", "kiro", "request_id", requestLogID(ctx),
-			"model", converted.model, "status", outcomeStatus(nil, err),
+			"model", converted.model, "status", status,
 			"retry", attempt+1, "retry_limit", len(backoff), "wait", delay, "action", "retry_all_credentials")
 		if waitErr := sleepContext(ctx, delay); waitErr != nil {
 			// The client gave up: report the upstream error, not the cancellation.
@@ -632,6 +669,10 @@ func (s *kiroService) callUpstreamOnce(ctx context.Context, converted *kiroConve
 	otherFailure := false
 	for index, candidate := range credentials {
 		attempt := index + 1
+		if index > 0 {
+			recordContextAccountSwitch(ctx, attempt, len(credentials),
+				fmt.Sprintf("Switching account (%d/%d)", attempt, len(credentials)))
+		}
 		credential, err := s.pool.usableCredential(ctx, candidate, false)
 		if err != nil {
 			LogWarnEvent("credential_unavailable", "component", "kiro", "request_id", requestLogID(ctx),

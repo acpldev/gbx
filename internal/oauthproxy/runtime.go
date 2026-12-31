@@ -55,6 +55,8 @@ type Runtime struct {
 	// StartProvider always installs one, even when the backend cannot report
 	// usage, so callers do not need a nil check.
 	usage *UsageTracker
+	// status tracks live transport status (retries, account switching, errors).
+	status *ProxyStatusTracker
 }
 
 // Usage returns the token usage accumulated by this runtime so far. Safe to
@@ -64,6 +66,30 @@ func (r *Runtime) Usage() *UsageTracker {
 		return nil
 	}
 	return r.usage
+}
+
+// ProxyStatus returns the runtime's latest live transport status snapshot.
+func (r *Runtime) ProxyStatus() ProxyStatusSnapshot {
+	if r == nil || r.status == nil {
+		return ProxyStatusSnapshot{State: ProxyStateIdle}
+	}
+	return r.status.Snapshot()
+}
+
+// SetProxyStatus updates the runtime's live transport status snapshot.
+func (r *Runtime) SetProxyStatus(snap ProxyStatusSnapshot) {
+	if r == nil || r.status == nil {
+		return
+	}
+	r.status.Set(snap)
+}
+
+// RetryCount returns the monotonic upstream retry count observed by this runtime.
+func (r *Runtime) RetryCount() int64 {
+	if r == nil || r.status == nil {
+		return 0
+	}
+	return r.status.RetryCount()
 }
 
 // Handler returns the in-process HTTP handler backing this loopback runtime.
