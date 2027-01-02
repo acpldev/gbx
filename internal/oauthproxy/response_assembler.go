@@ -584,8 +584,8 @@ func (a *responseAssembler) addOpaqueReasoning(data string) error {
 	return a.emit("response.output_item.done", map[string]any{"output_index": index, "item": a.item(index, true)})
 }
 
-// validateToolUseName checks whether name resolves to a declared tool before
-// any tool block in a batch is emitted.
+// validateToolUseName checks whether name strictly resolves to a declared tool
+// before any tool block in a batch is emitted (used by Cursor exec_mcp).
 func (a *responseAssembler) validateToolUseName(name string) error {
 	if original := a.request.toolNameMap[name]; original != "" {
 		name = original
@@ -593,6 +593,25 @@ func (a *responseAssembler) validateToolUseName(name string) error {
 	if a.request.tools != nil {
 		if _, declared := a.request.tools[name]; !declared {
 			return fmt.Errorf("provider called a tool outside the declared tool list: %q", safeToolNameForError(name))
+		}
+	}
+	return nil
+}
+
+// validateToolUseNameForStream matches validateToolUse's tool-name policy
+// before emitting a buffered stream tool batch: reject malformed identifiers
+// and truncated declared-tool prefixes, while allowing clean undeclared tool
+// names (such as a hallucinated "write_file") to pass through so the runtime
+// can reply with a normal Tool-not-found result instead of aborting SSE.
+func (a *responseAssembler) validateToolUseNameForStream(name string) error {
+	if original := a.request.toolNameMap[name]; original != "" {
+		name = original
+	}
+	if a.request.tools != nil {
+		if _, declared := a.request.tools[name]; !declared {
+			if !isValidToolNameIdentifier(name) || isTruncatedDeclaredToolSpecPrefix(name, a.request.tools) {
+				return fmt.Errorf("provider called a tool outside the declared tool list: %q", safeToolNameForError(name))
+			}
 		}
 	}
 	return nil

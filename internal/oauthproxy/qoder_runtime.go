@@ -331,6 +331,11 @@ func (service *qoderService) handleResponses(writer http.ResponseWriter, request
 			writeProxyErrorWithCode(writer, status, proxyErrorType(status), "invalid_api_key", authErr.Error())
 			return
 		}
+		if errors.Is(err, context.Canceled) && requestCtx.Err() != nil {
+			LogDebugEvent("request_canceled", "component", "qoder", "request_id", requestID,
+				"model", converted.model.ID, "stream", converted.stream, "duration", logDuration(started))
+			return
+		}
 		LogErrorEvent("request_failed", "component", "qoder", "request_id", requestID,
 			"model", converted.model.ID, "returned_status", http.StatusBadGateway,
 			"stream", converted.stream, "duration", logDuration(started), "error", err)
@@ -447,6 +452,9 @@ func (service *qoderService) callUpstream(ctx context.Context, converted *qoderC
 				"model", converted.model.ID)
 			response, requestErr := service.doUpstreamRequest(ctx, converted, credential)
 			if requestErr != nil {
+				if errors.Is(requestErr, context.Canceled) && ctx.Err() != nil {
+					return nil, requestErr
+				}
 				LogWarnEvent("upstream_attempt_failed", "component", "qoder", "request_id", requestLogID(ctx),
 					"attempt", attempt, "credential_count", len(credentials), "credential", credential.fileName,
 					"model", converted.model.ID, "error", requestErr)
@@ -470,6 +478,9 @@ func (service *qoderService) callUpstream(ctx context.Context, converted *qoderC
 				}
 				response, requestErr = service.doUpstreamRequest(ctx, converted, credential)
 				if requestErr != nil {
+					if errors.Is(requestErr, context.Canceled) && ctx.Err() != nil {
+						return nil, requestErr
+					}
 					LogWarnEvent("upstream_attempt_failed", "component", "qoder", "request_id", requestLogID(ctx),
 						"attempt", attempt, "credential_count", len(credentials), "credential", credential.fileName,
 						"model", converted.model.ID, "phase", "after_refresh", "error", requestErr)
@@ -1237,7 +1248,7 @@ func processQoderEventStream(ctx context.Context, reader io.Reader, assembler *r
 	truncated := assembler.isTruncatedStop()
 	if !truncated {
 		for _, entry := range ordered {
-			if err := assembler.validateToolUseName(entry.state.name); err != nil {
+			if err := assembler.validateToolUseNameForStream(entry.state.name); err != nil {
 				return usage, err
 			}
 		}

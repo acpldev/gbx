@@ -970,3 +970,210 @@ func TestQoderConvertCapsLargeMergedUserTurnInChatContext(t *testing.T) {
 		t.Fatalf("business.name rune count = %d, want 30", gotNameRunes)
 	}
 }
+
+func TestQoderAndAnthropicStreamPassCleanUndeclaredToolNamesAndRejectTruncated(t *testing.T) {
+	reqJSON := []byte(`{"model":"efficient","stream":true,"input":"hi","tools":[{"type":"function","name":"write","parameters":{"type":"object"}},{"type":"function","name":"read_file","parameters":{"type":"object"}}]}`)
+	reqParsed, err := parseResponsesRequest(reqJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Qoder stream: clean undeclared "write_file" passes through cleanly so runtime returns Tool-not-found.
+	qoderChunk := func(toolName string) string {
+		inner, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{
+				"delta": map[string]any{
+					"tool_calls": []map[string]any{{
+						"index": 0,
+						"id":    "call_1",
+						"function": map[string]any{
+							"name":      toolName,
+							"arguments": "{}",
+						},
+					}},
+				},
+				"finish_reason": "tool_calls",
+			}},
+		})
+		env, _ := json.Marshal(map[string]any{"statusCodeValue": 200, "body": string(inner)})
+		return "data: " + string(env) + "\n\ndata: [DONE]\n\n"
+	}
+	adapter1 := reqParsed.adapter("efficient")
+	rec1 := httptest.NewRecorder()
+	asm1 := newResponseAssembler(&adapter1, rec1)
+	if _, err := processQoderEventStream(context.Background(), strings.NewReader(qoderChunk("write_file")), asm1); err != nil {
+		t.Fatalf("Qoder stream should pass clean undeclared tool name write_file, got err: %v", err)
+	}
+	if !strings.Contains(rec1.Body.String(), `"name":"write_file"`) {
+		t.Fatalf("expected write_file in Qoder SSE response, got: %s", rec1.Body.String())
+	}
+
+	// Qoder stream must still reject truncated declared prefix ("read" vs "read_file") and malformed names.
+	qoderBadCases := []struct {
+		name    string
+		wantSub string
+	}{
+		{name: "read", wantSub: "outside the declared tool list"},
+		{name: "bad tool <DSML>", wantSub: "malformed"},
+	}
+	for _, tc := range qoderBadCases {
+		adapterBad := reqParsed.adapter("efficient")
+		asmBad := newResponseAssembler(&adapterBad, httptest.NewRecorder())
+		if _, err := processQoderEventStream(context.Background(), strings.NewReader(qoderChunk(tc.name)), asmBad); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Fatalf("Qoder stream for %q err = %v, want substring %q", tc.name, err, tc.wantSub)
+		}
+	}
+
+	// 2. Anthropic Messages stream: same policy.
+	anthChunk := func(toolName string) string {
+		return strings.Join([]string{
+			`data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10}}}`,
+			fmt.Sprintf(`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":%q}}`, toolName),
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
+			`data: {"type":"content_block_stop","index":0}`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`,
+			`data: {"type":"message_stop"}`,
+			"",
+		}, "\n\n")
+	}
+	adapter2 := reqParsed.adapter("efficient")
+	rec2 := httptest.NewRecorder()
+	asm2 := newResponseAssembler(&adapter2, rec2)
+	if err := processAnthropicMessagesStream(strings.NewReader(anthChunk("write_file")), asm2); err != nil {
+		t.Fatalf("Anthropic stream should pass clean undeclared tool name write_file, got err: %v", err)
+	}
+	if !strings.Contains(rec2.Body.String(), `"name":"write_file"`) {
+		t.Fatalf("expected write_file in Anthropic SSE response, got: %s", rec2.Body.String())
+	}
+	for _, bad := range []string{"read", "bad tool <DSML>"} {
+		adapterBad := reqParsed.adapter("efficient")
+		asmBad := newResponseAssembler(&adapterBad, httptest.NewRecorder())
+		if err := processAnthropicMessagesStream(strings.NewReader(anthChunk(bad)), asmBad); err == nil || !strings.Contains(err.Error(), "outside the declared tool list") {
+			t.Fatalf("Anthropic stream for %q err = %v, want outside the declared tool list", bad, err)
+		}
+	}
+}
+
+func TestQoderClientCancelBeforeResponseLogsDebugWithoutErrorOrRetry(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GBX_CONFIG_DIR", t.TempDir())
+	t.Setenv("GBX_OAUTH_MODEL_CACHE", "0")
+
+	logPath := filepath.Join(t.TempDir(), "qoder-cancel.log")
+	if err := SetLogLevel(LogLevelDebug, logPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(CloseLog)
+
+	var upstreamHits atomic.Int32
+	upstreamStarted := make(chan struct{}, 1)
+	releaseUpstream := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/models"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"chat": []any{map[string]any{"name": "efficient", "display_name": "Efficient"}},
+			})
+		case strings.Contains(r.URL.Path, "agent_chat_generation"):
+			upstreamHits.Add(1)
+			select {
+			case upstreamStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseUpstream:
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer close(releaseUpstream)
+
+	origAPI, origCenter := qoderAPIBaseURL, qoderCenterBaseURL
+	qoderAPIBaseURL, qoderCenterBaseURL = server.URL, server.URL
+	t.Cleanup(func() { qoderAPIBaseURL, qoderCenterBaseURL = origAPI, origCenter })
+
+	authDir, err := ensureAuthDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCred, err := json.Marshal(map[string]any{
+		"type":          ProviderQoder,
+		"access_token":  "qoder-tok",
+		"refresh_token": "qoder-ref",
+		"user_id":       "user-cancel-1",
+		"machine_id":    "machine-cancel-1",
+		"email":         "cancel-test@example.test",
+		"expires_at":    time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile := "qoder-cancel-test.json"
+	if err := os.WriteFile(filepath.Join(authDir, credFile), rawCred, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := StartOAuth(context.Background(), ProviderQoder, "", credFile)
+	if err != nil {
+		t.Fatalf("StartOAuth: %v", err)
+	}
+	defer rt.Stop()
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, rt.Endpoint()+"/responses", strings.NewReader(`{"model":"efficient","stream":true,"input":"hello"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+rt.APIKey())
+	req.Header.Set("Content-Type", "application/json")
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+
+	select {
+	case <-upstreamStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream request")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Wait briefly for server handler to finish logging before closing logger.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b, _ := os.ReadFile(logPath)
+		if strings.Contains(string(b), "msg=request_canceled") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := upstreamHits.Load(); got != 1 {
+		t.Fatalf("upstreamHits = %d, want 1 (must not retry after client cancel)", got)
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(logBytes)
+	if !strings.Contains(logText, "level=DEBUG msg=request_canceled") {
+		t.Fatalf("expected DEBUG request_canceled in log, got:\n%s", logText)
+	}
+	if strings.Contains(logText, "level=ERROR") || strings.Contains(logText, "msg=upstream_attempt_failed") {
+		t.Fatalf("unexpected ERROR or upstream_attempt_failed on client cancel:\n%s", logText)
+	}
+}

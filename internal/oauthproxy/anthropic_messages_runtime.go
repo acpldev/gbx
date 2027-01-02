@@ -177,6 +177,11 @@ func (s *anthropicMessagesService) handleResponses(writer http.ResponseWriter, r
 			writeProxyErrorDetail(writer, norm.Status, norm.Type, norm.Code, norm.Param, norm.Message)
 			return
 		}
+		if errors.Is(err, context.Canceled) && requestCtx.Err() != nil {
+			LogDebugEvent("request_canceled", "component", "anthropic_messages", "request_id", requestID,
+				"model", converted.model, "duration", logDuration(started))
+			return
+		}
 		LogErrorEvent("request_failed", "component", "anthropic_messages", "request_id", requestID,
 			"model", converted.model, "returned_status", http.StatusBadGateway, "duration", logDuration(started), "error", err)
 		writeProxyErrorDetail(writer, http.StatusBadGateway, "api_error", "server_error", "", err.Error())

@@ -64,7 +64,7 @@ func (s *anthropicStreamState) flushPendingTools(allowTruncated bool) error {
 	s.pendingTools = nil
 	if !allowTruncated {
 		for _, tool := range pending {
-			if err := s.assembler.validateToolUseName(tool.name); err != nil {
+			if err := s.assembler.validateToolUseNameForStream(tool.name); err != nil {
 				return err
 			}
 		}

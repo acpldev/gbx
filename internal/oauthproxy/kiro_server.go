@@ -492,6 +492,11 @@ func (s *kiroService) handleResponses(writer http.ResponseWriter, request *http.
 			writeProxyErrorWithCode(writer, status, proxyErrorType(status), "invalid_api_key", authErr.Error())
 			return
 		}
+		if errors.Is(err, context.Canceled) && requestCtx.Err() != nil {
+			LogDebugEvent("request_canceled", "component", "kiro", "request_id", requestID,
+				"model", converted.model, "stream", converted.stream, "duration", logDuration(started))
+			return
+		}
 		// Everything else is a proxy-side or upstream server failure.
 		LogErrorEvent("request_failed", "component", "kiro", "request_id", requestID,
 			"model", converted.model, "returned_status", http.StatusBadGateway, "stream", converted.stream,
@@ -698,6 +703,9 @@ func (s *kiroService) callUpstreamOnce(ctx context.Context, converted *kiroConve
 			"credential", credential.fileName, "model", converted.model)
 		response, err := s.doUpstreamRequest(ctx, converted, credential)
 		if err != nil {
+			if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+				return nil, err
+			}
 			LogWarnEvent("upstream_attempt_failed", "component", "kiro", "request_id", requestLogID(ctx),
 				"round", round, "attempt", attempt, "credential_count", len(credentials),
 				"credential", credential.fileName, "model", converted.model, "error", err)

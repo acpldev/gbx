@@ -338,6 +338,11 @@ func (s *chatCompletionsService) handleResponses(writer http.ResponseWriter, req
 			writeProxyErrorWithCode(writer, status, proxyErrorType(status), "invalid_api_key", authErr.Error())
 			return
 		}
+		if errors.Is(err, context.Canceled) && requestCtx.Err() != nil {
+			LogDebugEvent("request_canceled", "component", "openai_chat", "request_id", requestID,
+				"model", converted.model, "duration", logDuration(started))
+			return
+		}
 		LogErrorEvent("request_failed", "component", "openai_chat", "request_id", requestID,
 			"model", converted.model, "returned_status", http.StatusBadGateway, "duration", logDuration(started), "error", err)
 		writeProxyErrorDetail(writer, http.StatusBadGateway, "api_error", "server_error", "", err.Error())
